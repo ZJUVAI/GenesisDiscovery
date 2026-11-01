@@ -221,11 +221,8 @@ __marimo__/
 
 # Local research material and generated results
 /papers/
-/reports/
 /research_notes/
 /results/
-/RESULTS.md
-/PLAN.md
 
 # Local assistant settings
 /.claude/

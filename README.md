@@ -1,31 +1,39 @@
 # GenesisDiscovery
 
-Experiments in automated mathematical discovery. The main project is the **Relation Discovery
-Engine (RDE)**, which searches for equations and inequalities among algebraic expressions, and
-for integer relations among constants via continued fractions (in the spirit of the Ramanujan
-Machine).
+A discovery engine for new mathematical equations and inequalities.
+
+- **Version 1 (in progress):** integer relations among constants and new formulas for constants
+  such as ζ(3), ζ(5) and Catalan's constant, in the spirit of the
+  [Ramanujan Machine](https://ramanujanmachine.com/publications/).
+- **Later:** algebraic identities and inequalities, on the same shared core.
+
+Every result carries an evidence level: `candidate`, `numeric`, `equivalent_to_known`, `proved`,
+`literature_checked`. A result is called new only after a literature check.
 
 ## Status
 
-Early, proof-of-concept stage. The engine rediscovers known results (Schur's inequality, Nesbitt's
-inequality, classical continued fractions for e, π and log 2) and produces a few candidate
-inequalities that are not yet checked against the literature.
+Rewrite started 2026-11-01. Milestone M0 (project skeleton) is done. See `PLAN.md`.
 
 ## Quick start
 
+Requires [uv](https://docs.astral.sh/uv/). uv installs Python 3.12 for you.
+
 ```
-PYTHONPATH=. python3 -m pytest -q tests
-PYTHONPATH=. python3 scripts/run_algebraic.py
-PYTHONPATH=. python3 scripts/run_constants.py 5 results/constants_hits.json
+uv sync
+uv run genesis doctor
+uv run pytest
 ```
 
-Requires Python 3 with mpmath, sympy, numpy, scipy and pytest. The large scans
-(`scripts/scan_*_parallel.py`) take hours and are meant for a multi-core machine.
+## Development
 
-## Layout
+```
+uv run ruff format . && uv run ruff check .
+uv run mypy
+uv run pre-commit install    # run the checks on each commit
+```
 
-- `rde/`: the engine (expression language, algebra, constants search).
-- `scripts/`: experiment drivers. Results are written to `results/`.
-- `tests/`: automated tests.
+See `AGENTS.md` for the project rules.
 
-See `AGENTS.md` for conventions when working on the code.
+## License
+
+MIT. See `LICENSE`.

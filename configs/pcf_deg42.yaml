@@ -1,0 +1,13 @@
+schema_version: 1
+name: catalan_control
+generator:
+  kind: fast
+  k: 2
+  cmax: 2
+  amax: 4
+  low_range: 4
+  bound: 6
+targets: ["catalan"]
+workers: 2
+budget_cpu_hours: "0.1"
+workspace: results

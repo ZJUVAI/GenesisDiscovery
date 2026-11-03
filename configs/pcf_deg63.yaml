@@ -1,0 +1,12 @@
+schema_version: 1
+name: apery_control
+generator:
+  kind: apery
+  k: 3
+  cmax: 1
+  amax: 17
+  low_range: 5
+targets: ["zeta(3)"]
+workers: 2
+budget_cpu_hours: "0.1"
+workspace: results

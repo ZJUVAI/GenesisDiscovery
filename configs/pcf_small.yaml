@@ -1,0 +1,12 @@
+schema_version: 1
+name: pcf_small
+generator:
+  kind: pcf_box
+  deg_a: 2
+  deg_b: 1
+  range_a: 2
+  range_b: 2
+targets: ["sqrt(2)"]
+workers: 2
+budget_cpu_hours: "0.1"
+workspace: results

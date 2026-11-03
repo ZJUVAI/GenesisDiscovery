@@ -1,0 +1,13 @@
+name: cmf_nonhomogeneous_degree3
+generator:
+  kind: cmf
+  degree: 3
+  coeff_range: 1
+  sample_size: 10000
+  seed: 20261103
+targets: ["catalan", "zeta(3)", "zeta(5)"]
+search_dps: 60
+maxcoeff: 1000000
+workers: 1
+budget_cpu_hours: "0.5"
+workspace: results/cmf_pilot_degree3

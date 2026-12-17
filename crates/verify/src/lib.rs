@@ -48,11 +48,13 @@ mod tests {
                     var: "ra".into(),
                     radicand: parse("a")?,
                     nonneg_step: 0,
+                    degree: 2,
                 },
                 RadicalLift {
                     var: "rb".into(),
                     radicand: parse("b")?,
                     nonneg_step: 1,
+                    degree: 2,
                 },
             ],
             homogenization: None,

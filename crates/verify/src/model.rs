@@ -26,13 +26,19 @@ pub struct Problem {
     pub goal: Relation,
 }
 
-/// Auxiliary variable introduction for `sqrt(radicand)`:
+fn default_radical_degree() -> u32 {
+    2
+}
+
+/// Auxiliary variable introduction for `radicand^(1/degree)` (default `degree = 2` for `sqrt`):
 /// requires a verified step proving `radicand >= 0`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RadicalLift {
     pub var: String,
     pub radicand: Expr,
     pub nonneg_step: usize,
+    #[serde(default = "default_radical_degree")]
+    pub degree: u32,
 }
 
 /// Homogenization normalization `scale_sum = 1`.

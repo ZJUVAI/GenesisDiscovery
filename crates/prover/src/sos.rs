@@ -1554,18 +1554,25 @@ pub fn prove_inequality_sos(
     let mut builder = CertBuilder::new(limits);
     builder.seed_assumptions(problem);
 
-    // Handle square-root radical lifting.
+    // Handle square-root and fractional-power (`^(1/3)`, `^(2/3)`, `^(3/2)`, `^(1/4)`) lifting.
     let mut lifted_lhs = problem.goal.lhs.clone();
     let mut lifted_rhs = problem.goal.rhs.clone();
     let mut all_vars = problem.variables.clone();
 
-    let mut radicands: Vec<Expr> = lifted_lhs.sqrt_radicands();
-    radicands.extend(lifted_rhs.sqrt_radicands());
-    let mut seen_rad = BTreeSet::new();
+    let mut radicands: Vec<(Expr, u32)> = lifted_lhs
+        .sqrt_radicands()
+        .into_iter()
+        .chain(lifted_rhs.sqrt_radicands())
+        .map(|r| (r, 2u32))
+        .collect();
+    radicands.extend(lifted_lhs.frac_power_radicands());
+    radicands.extend(lifted_rhs.frac_power_radicands());
+
+    let mut seen_rad: BTreeSet<(Expr, u32)> = BTreeSet::new();
     let mut lift_idx = 0usize;
     let mut lifted_any_radical = false;
-    for rad in radicands {
-        if !seen_rad.insert(rad.clone()) {
+    for (rad, deg) in radicands {
+        if !seen_rad.insert((rad.clone(), deg)) {
             continue;
         }
         // Guard denominators inside `rad` (e.g., `sqrt((a^2+b^2)/2)` or `sqrt(a/b)`).
@@ -1585,6 +1592,7 @@ pub fn prove_inequality_sos(
             var: fresh_var.clone(),
             radicand: rad.clone(),
             nonneg_step,
+            degree: deg,
         });
         let r_nonneg = builder.push_step(L0Rule::RadicalNonNeg(lift_id));
         let r_eq = builder.push_step(L0Rule::RadicalEq(lift_id));
@@ -1592,15 +1600,14 @@ pub fn prove_inequality_sos(
         if is_strict_pos {
             builder.pos_steps.insert(Poly::var(&fresh_var), r_nonneg);
         }
-        if let Ok(r_sq) = Poly::var(&fresh_var).pow(2, limits)
-            && let Ok(dr_sq) = rad_d.mul(&r_sq, limits)
-            && let Ok(eq_p) = dr_sq.sub(&rad_n, limits)
+        if let Ok(r_pow) = Poly::var(&fresh_var).pow(deg, limits)
+            && let Ok(dr_pow) = rad_d.mul(&r_pow, limits)
+            && let Ok(eq_p) = dr_pow.sub(&rad_n, limits)
         {
             builder.eq_steps.insert(eq_p, r_eq);
         }
-        let sqrt_expr = Expr::Call("sqrt".to_string(), vec![rad]);
-        lifted_lhs = lifted_lhs.replace_subtree(&sqrt_expr, &Expr::Var(fresh_var.clone()));
-        lifted_rhs = lifted_rhs.replace_subtree(&sqrt_expr, &Expr::Var(fresh_var.clone()));
+        lifted_lhs = lifted_lhs.replace_frac_power(&rad, deg, &fresh_var);
+        lifted_rhs = lifted_rhs.replace_frac_power(&rad, deg, &fresh_var);
         all_vars.push(fresh_var);
         lift_idx += 1;
         lifted_any_radical = true;
@@ -1870,13 +1877,15 @@ pub fn prove_inequality_sos(
         }
     }
 
-    // UPGRADE B2: For product-constrained inequalities (e.g. `abc = 1 |- a+b+c >= 3`),
+    // UPGRADE B2: For product-constrained inequalities (e.g. `abc = 1 |- a+b+c >= 3`)
+    // OR cube-root lifted inequalities (e.g. `a+b+c >= 3*(abc)^(1/3)`),
     // try cubic conjugate multiplier `L^2 + L*R + R^2 > 0` (pure L0 via DivPosFactor!).
     let has_prod_eq = eq_constraints
         .iter()
         .any(|(p, _)| p.num_terms() == 2 && p.degree() >= 2);
-    if has_prod_eq
-        && !lifted_any_radical
+    let has_cube_root = builder.radical_lifts.iter().any(|l| l.degree == 3);
+    if (has_prod_eq || has_cube_root)
+        && (!lifted_any_radical || has_cube_root)
         && lhs_cleared.degree() <= 2
         && rhs_cleared.degree() <= 2
         && let (Some(lp_step), Some(rp_step)) = (

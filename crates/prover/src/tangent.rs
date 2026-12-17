@@ -436,6 +436,7 @@ pub fn prove_via_tangent_line(problem: &Problem, limits: PolyLimits) -> Option<P
                             var: rad_rename[&old_lift.var].clone(),
                             radicand: old_lift.radicand.substitute(&sub_map),
                             nonneg_step: step_remap[old_lift.nonneg_step],
+                            degree: old_lift.degree,
                         });
                         lift_registered[*ridx] = Some(id);
                         id
@@ -453,6 +454,7 @@ pub fn prove_via_tangent_line(problem: &Problem, limits: PolyLimits) -> Option<P
                             var: rad_rename[&old_lift.var].clone(),
                             radicand: old_lift.radicand.substitute(&sub_map),
                             nonneg_step: step_remap[old_lift.nonneg_step],
+                            degree: old_lift.degree,
                         });
                         lift_registered[*ridx] = Some(id);
                         id

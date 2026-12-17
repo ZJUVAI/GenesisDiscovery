@@ -69,22 +69,31 @@ and **100% independent `bench replay`** verification.
 | **v0.2** | `6329481` | Auto-homogenization (`S = K`), non-strict `HomogUnit`, radical conjugate multiplier, boundary witnesses, 512-bit $LDL^T$ guard | 320 (29.8%) | 137 (20.6%) | 57 | 27 | 77 | 365 ms |
 | **Iter 1** | `967a869` | **Leak-free L1 discovery** (`bench discover`: **22 L0-verified lemmas** in `library/l1_lemmas.jsonl`) + automatic univariate tangent-line decomposition (`tangent.rs`) | 324 (30.1%) | 141 (21.2%) | 61 | 29 | 79 | 393 ms |
 | **Iter 2** | `01c1289` | Strict `>` / `<` L0 margin proofs, cubic conjugate ($L^2+LR+R^2$) & $e_2$ multipliers, triple-product weights, multi-start `bound` optimizer | 326 (30.3%) | 142 (21.4%) | 68 | 30 | 81 | 366 ms |
-| **Iter 3** | *(this commit)* | **Exact Facial Reduction at $(1,\dots,1)$** in `sos.rs`, degree-2 homogenization (`a^2+b^2+c^2=K`), **L1 radical upper-bound inline expansion** (`l1_apply.rs`), **grammar-based L1 discovery** (`22 → 104` L0-verified lemmas) | **364 (33.9%)** | **177 (26.6%)** | **82** | **42** | **100** | 440 ms |
+| **Iter 3** | `dce570d` | **Exact Facial Reduction at $(1,\dots,1)$**, deg-2 homogenization (`a^2+b^2+c^2=K`), L1 radical upper-bound inline expansion, grammar L1 discovery (`22 → 104`) | 364 (33.9%) | 177 (26.6%) | 82 | 42 | 100 | 440 ms |
+| **Iter 4** | `6d11337` | Product-based strict margins $\prod x_i (\sum x_i)^{d-n}$, deg-3 homogenization (`abc=K`), quadratic tangent bounds (`S - t^2 >= 0` & strict slack), general 1D scaling projection in `bound` | 368 (34.2%) | 181 (27.2%) | 85 | 44 | 102 | 933 ms |
+| **Iter 5** | `bf85fa8` | Strict `RadicalNonNeg` ($A>0 \implies \sqrt{A}>0$), rational radicands $\sqrt{N/D}$, reciprocal-radical L1 inline expansion, `DiscoveryBudget` + canonical/subsumption pruning (`107` lemmas), 2-var Putinar lift | 370 (34.4%) | 182 (27.4%) | 85 | 44 | 103 | 994 ms |
+| **Iter 6** | `40272a7` | **Exact Rational Linear Projection** (Peyrl-Parrilo RREF residual repair), `Ne*Ne -> Ne` product denominator guards, balanced `Poly::to_expr()` tree | 377 (35.1%) | 187 (28.1%) | 91 | 45 | 105 | 976 ms |
+| **Iter 7** | *(this commit)* | Nested rational denominator guards (`Suite 1 = 150/150 = 100%`), unit-sphere homogenization $\sum x_i^2 = 1$ + Artin $\sum x_i^2$ multiplier | **378 (35.2%)** | **187 (28.1%)** | **91** | **45** | **105** | 1,102 ms |
 
-### Leak-Free L1 Discovery Summary (`library/l1_lemmas.jsonl`)
-- **104 reusable L1 lemmas** discovered and proved purely from L0 axioms (zero benchmark access):
-  - **13** general 2-var and 3-var homogeneous/ratio bounds (e.g., $x/y + y/x \ge 2$, Nesbitt $\ge 3/2$, AM-HM $\ge 9$, Engel $\ge 1$, cyclic pair ratio $\le 1/2$).
-  - **10** classic univariate tangent-line bounds on $t > 0$ around $t = 1$.
-  - **55** grammar-enumerated univariate rational tangent bounds $t^p / (a + bt + ct^2)$ on $t > 0$ (exact rational $f(1), f'(1)$ + numerical global sign filter + L0 proof).
-  - **4** grammar-enumerated univariate radical tangent upper bounds $\sqrt{at + b} \le c + \frac{a}{2c}(t-1)$ where $a + b = c^2$.
-  - **22** grammar-enumerated 3-variable symmetric homogeneous ratio bounds $N(x,y,z)/D(x,y,z)$ with discovered exact rational optimum $C^*$ + L0 proof.
+### Current Suite Status (584 / 1,075 Verified Solutions, 100% `bench replay`, 0% False Proofs)
+- **Suite 0 (Soundness, 210 items)**: **205 / 205** disprovable traps disproved (100%); 5 intentional $0/0$ undefined traps safely `Unknown`; **0 false proofs**.
+- **Suite 1 (Algebraic, 150 items)**: **150 / 150 (100.0% proved!)** (`Equiv` 40/40, `conditional` 34/34, `lagrange` 33/33, `lagrange_interp` 1/1).
+- **Suite 2 (Inequalities, 715 items)**: **229 / 715** verified (`187 / 665 = 28.1%` IneqMath, more than $2\times$ v0.1 baseline `13.7%`; 491 remaining `Unknown`: 249 `relation_undetermined`, 128 `bound_not_proved`, 76 `non_sos_or_high_degree`, 32 `radical_not_sos`, 3 `proved_nonstrict_only`, 3 `equality_not_proved`).
+
+### Leak-Free L1 Discovery & Enumeration-Space Control (`library/l1_lemmas.jsonl`)
+- **Explicit Budget (`DiscoveryBudget`)**: caps per-family grammar candidates (`120`) and total library size (`128`), with canonical pre-filtering (pruned **44 / 108 = 40.7%** of raw grammar candidates before numeric/L0 checks), numerical fast-reject (**8 / 108**), and subsumption/size pruning.
+- **107 reusable L1 lemmas** discovered and L0-verified (zero benchmark access):
+  - **13** general 2-var/3-var homogeneous/ratio bounds, **12** parametric univariate tangent & radical schemas (incl. $\sqrt{t} \le (t+1)/2$, $\sqrt{t} \ge 2t/(t+1)$, $1/\sqrt{t} \ge 2/(t+1)$), **56** grammar-enumerated univariate rational tangent bounds, **4** univariate radical tangent bounds, and **22** grammar-enumerated 3-var symmetric ratio bounds.
 
 ---
 
-## 5. Next Breakthroughs
+## 5. Next Breakthroughs (Phase 2 — Beyond Pure Deterministic SOS)
 
-1. **Iter 4**:
-   - **Homogeneous 2-var/3-var L1 radical reduction**: apply $\sqrt{XY} \le (X+Y)/2$ with L0 inline expansion to homogeneous radical sums (unlocking `sqrt(a/(b+c))` and cyclic radical inequalities).
-   - **Multi-point Facial Reduction**: extend Facial Reduction beyond $(1,\dots,1)$ to boundary equality points (e.g., $(1,1,0)$ for Schur-type and boundary-tight inequalities).
-2. **Next L0 Minimal Extensions**: `PowerRootLift` ($r^k - A = 0$ for cube/higher roots) and `CaseSplit` ($P \ge 0 \lor -P \ge 0$ for `abs(x)` and WLOG $a \ge b \ge c$).
-3. **Phase 2**: Constants & RCF/PCF symbolic proving (Bauer-Muir, Euler, Creative Telescoping) and AI `Strategy` integration (MCTS / GNN / LLM) trained on `benchmarks/*_solution.jsonl`.
+1. **Minimal L0 Extensions for Remaining Suite 2 Bottlenecks**:
+   - `PowerRootLift` ($r^k - A = 0$ for cube/fractional powers `^(1/3)`, `^(3/2)`: currently 36 unsolved items).
+   - `CaseSplit` ($P \ge 0 \lor -P \ge 0$ for `abs(x)` and WLOG $a \ge b \ge c$ / $u,v,w$ reduction).
+   - Irrational optimal constants in `bound` (e.g., $\sqrt{3}$, $3\sqrt{2}/2$ via radical-lifted constant search).
+2. **AI-Guided `Strategy` (Solving the Enumeration-Space Ceiling)**:
+   - Train/plug MCTS + neural/LLM policy into `prover::Strategy` using `benchmarks/*_solution.jsonl` proof traces to select substitutions, Cauchy-Schwarz/AM-GM decompositions, and multipliers instead of blind grammar enumeration.
+3. **Constants & RCF/PCF Engine (Suite 3)**:
+   - Port/integrate symbolic constant proving (Bauer-Muir, Euler, Creative Telescoping) on top of the L0 verifier.

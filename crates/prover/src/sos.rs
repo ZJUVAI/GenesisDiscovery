@@ -1680,6 +1680,37 @@ pub fn prove_inequality_sos(
         });
         builder.pos_steps.insert(scale_poly, sum_pos);
         homogenization = Some(cand_homog);
+    } else if problem.assumptions.is_empty()
+        && !problem.variables.is_empty()
+        && problem.variables.len() <= 3
+        && !lifted_any_radical
+        && matches!(problem.goal.op, RelOp::Ge | RelOp::Le)
+        && let Some(d) = target_poly.is_homogeneous()
+        && d >= 4
+        && d.is_multiple_of(2)
+        && let Some(sum_sq_expr) = problem
+            .variables
+            .iter()
+            .map(|v| Expr::mk_pow(Expr::Var(v.clone()), Expr::int(2)))
+            .reduce(Expr::mk_add)
+    {
+        // Unit-sphere homogenization `sum(x_i^2) = 1` (with origin check) for unconstrained
+        // homogeneous real polynomials (e.g., Motzkin's non-SOS degree-6 polynomial!).
+        homogenization = Some(Homogenization {
+            scale_sum: sum_sq_expr.clone(),
+            pos_sum_step: None,
+            check_origin: true,
+        });
+        let unit_eq = builder.push_step(L0Rule::HomogUnit);
+        let one_pos = builder.push_step(L0Rule::ConstPos(BigRational::one()));
+        let sum_sq_pos = builder.push_step(L0Rule::PolyIdentity {
+            target: sum_sq_expr.clone(),
+            base: Some(one_pos),
+            ideal_terms: vec![(Expr::int(1), unit_eq)],
+        });
+        if let Ok(sp) = Poly::from_expr(&sum_sq_expr, limits) {
+            builder.pos_steps.insert(sp, sum_sq_pos);
+        }
     }
 
     let base_nonneg: Vec<(Poly, usize)> = builder
@@ -1905,6 +1936,20 @@ pub fn prove_inequality_sos(
                         let a1 = builder.push_step(L0Rule::AddNonNeg(m01, m12));
                         let a2 = builder.push_step(L0Rule::AddNonNeg(a1, m20));
                         multipliers.push((e2, Some(a2)));
+                    }
+                    // Also try Artin `p_2 = a^2 + b^2 + c^2 > 0` multiplier!
+                    if let (Ok(q0), Ok(q1), Ok(q2)) = (
+                        Poly::var(v0).pow(2, limits),
+                        Poly::var(v1).pow(2, limits),
+                        Poly::var(v2).pow(2, limits),
+                    ) && let Ok(p2) = q0.add(&q1, limits).and_then(|s| s.add(&q2, limits))
+                    {
+                        let m0 = builder.push_step(L0Rule::MulPos(s0, s0));
+                        let m1 = builder.push_step(L0Rule::MulPos(s1, s1));
+                        let m2 = builder.push_step(L0Rule::MulPos(s2, s2));
+                        let a1 = builder.push_step(L0Rule::AddNonNeg(m0, m1));
+                        let a2 = builder.push_step(L0Rule::AddNonNeg(a1, m2));
+                        multipliers.push((p2, Some(a2)));
                     }
                 }
             }

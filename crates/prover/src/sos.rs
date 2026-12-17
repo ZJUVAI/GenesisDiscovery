@@ -1,5 +1,7 @@
 //! Pure-L0 exact rational SOS prover backed by untrusted `clarabel` SDP +
 //! exact rational projection + pivoted square-root-free rational LDL^T decomposition +
+//! automatic homogenization (`sum(x_i) = k` & non-strict `HomogUnit`) +
+//! radical lifting with conjugate positive multipliers +
 //! positive-orthant product SOS and `(sum x_i)^k` multipliers.
 //! Every generated certificate is independently verified by `verify::verify_proof`.
 
@@ -12,7 +14,9 @@ use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::collections::{BTreeMap, BTreeSet};
-use verify::{L0Rule, Problem, ProofCert, RadicalLift, verify_proof};
+use verify::{Homogenization, L0Rule, Problem, ProofCert, RadicalLift, verify_proof};
+
+type SosBlocks = Vec<(Option<usize>, Vec<(BigRational, Poly)>)>;
 
 struct WeightBlock {
     poly: Poly,
@@ -57,8 +61,7 @@ fn gen_monomials(vars: &[String], min_deg: u32, max_deg: u32) -> Vec<Monomial> {
 }
 
 /// Pivoted exact rational LDL^T decomposition of a symmetric matrix `q` (n x n).
-/// Handles zero eigenvalues on the PSD boundary natively without square roots!
-/// Returns `Some(Vec<(d_k > 0, linear_poly_k)>)` if `q` is PSD, or `None` if indefinite.
+/// Handles zero eigenvalues on the PSD boundary natively without square roots.
 fn rational_ldlt(
     q: &[Vec<BigRational>],
     basis: &[Monomial],
@@ -70,7 +73,6 @@ fn rational_ldlt(
     let mut terms = Vec::new();
 
     for k in 0..n {
-        // Find pivot with largest diagonal among k..n.
         let mut pivot = k;
         let mut best = a[k][k].clone();
         for (i, row) in a.iter().enumerate().skip(k + 1) {
@@ -90,8 +92,10 @@ fn rational_ldlt(
             perm.swap(k, pivot);
         }
         let d = a[k][k].clone();
+        if d.numer().bits() > 512 || d.denom().bits() > 512 {
+            return None;
+        }
         if d.is_zero() {
-            // PSD boundary: all remaining entries in row/col k MUST be exactly zero.
             for entry in a[k].iter().skip(k + 1) {
                 if !entry.is_zero() {
                     return None;
@@ -99,7 +103,6 @@ fn rational_ldlt(
             }
             continue;
         }
-        // Build linear form l_k(x) = v[perm[k]] + sum_{j>k} (a[k][j] / d) * v[perm[j]].
         let mut l_poly = monomial_to_poly(&basis[perm[k]], limits)?;
         let mut col_ratios: Vec<BigRational> = vec![BigRational::zero(); n];
         for j in (k + 1)..n {
@@ -111,7 +114,6 @@ fn rational_ldlt(
             }
         }
         terms.push((d.clone(), l_poly));
-        // Schur complement update: a[i][j] -= a[k][i] * a[k][j] / d.
         for i in (k + 1)..n {
             if col_ratios[i].is_zero() {
                 continue;
@@ -123,6 +125,9 @@ fn rational_ldlt(
                 }
                 let delta = &a_ki * &col_ratios[j];
                 a[i][j] -= &delta;
+                if a[i][j].numer().bits() > 512 || a[i][j].denom().bits() > 512 {
+                    return None;
+                }
                 if i != j {
                     a[j][i] = a[i][j].clone();
                 }
@@ -141,12 +146,97 @@ fn monomial_to_poly(m: &Monomial, limits: PolyLimits) -> Option<Poly> {
     Some(p)
 }
 
+/// Detect a linear sum equality constraint `sum(c_i * x_i) - K = 0` with `K > 0`
+/// where all `c_i > 0` (e.g., `a + b + c - 1 = 0` or `a + b + c - 3 = 0`).
+/// Returns `(linear_part_S, K, eq_step, sign_of_eq_poly)` where `eq_poly = sign * (S - K)`.
+fn detect_linear_sum_eq(
+    eq_constraints: &[(Poly, usize)],
+    limits: PolyLimits,
+) -> Option<(Poly, BigRational, usize, BigRational)> {
+    for (eq_p, eq_step) in eq_constraints {
+        if eq_p.degree() != 1 {
+            continue;
+        }
+        let const_c = eq_p
+            .terms()
+            .get(&Monomial::one())
+            .cloned()
+            .unwrap_or_else(BigRational::zero);
+        if const_c.is_zero() {
+            continue;
+        }
+        // Normalize so constant term is `-K` with `K > 0`:
+        // if const_c < 0, eq_p = S - K (sign = +1, K = -const_c).
+        // if const_c > 0, -eq_p = S - K (sign = -1, K = const_c).
+        let (sign, norm_p, k_val) = if const_c.is_negative() {
+            (BigRational::one(), eq_p.clone(), -const_c)
+        } else {
+            (-BigRational::one(), eq_p.neg(), const_c)
+        };
+        let s_poly = norm_p.add(&Poly::constant(k_val.clone()), limits).ok()?;
+        if s_poly.is_homogeneous() == Some(1) && s_poly.terms().values().all(Signed::is_positive) {
+            return Some((s_poly, k_val, *eq_step, sign));
+        }
+    }
+    None
+}
+
+/// Homogenize `target` using `S = K` (where `eq_poly = sign * (S - K) = 0`),
+/// returning `(homog_target, ideal_quotient)` such that
+/// `target - homog_target == ideal_quotient * eq_poly` EXACTLY!
+fn homogenize_with_linear_eq(
+    target: &Poly,
+    s_poly: &Poly,
+    k_val: &BigRational,
+    eq_sign: &BigRational,
+    limits: PolyLimits,
+) -> Option<(Poly, Poly)> {
+    let max_d = target.degree();
+    if max_d == 0 || target.is_homogeneous().is_some() {
+        return None;
+    }
+    let u_poly = s_poly.scale(&k_val.recip()); // u = S / K, so u - 1 = (S - K) / K = eq_sign * eq_poly / K
+    let mut homog = Poly::zero();
+    let mut quotient = Poly::zero();
+    let inv_k_signed = eq_sign / k_val;
+
+    for (m, c) in target.terms() {
+        let d = m.degree();
+        let term_p = monomial_to_poly(m, limits)?.scale(c);
+        if d == max_d {
+            homog = homog.add(&term_p, limits).ok()?;
+            continue;
+        }
+        let gap = max_d - d;
+        // term * u^gap - term = term * (u - 1) * (1 + u + ... + u^(gap-1))
+        let u_pow = u_poly.pow(gap, limits).ok()?;
+        homog = homog.add(&term_p.mul(&u_pow, limits).ok()?, limits).ok()?;
+
+        // Compute geom = 1 + u + ... + u^(gap-1)
+        let mut geom = Poly::one();
+        let mut cur_u = Poly::one();
+        for _ in 1..gap {
+            cur_u = cur_u.mul(&u_poly, limits).ok()?;
+            geom = geom.add(&cur_u, limits).ok()?;
+        }
+        // target - homog = sum(term - term * u^gap) = -sum(term * geom) * (u - 1)
+        // Since u - 1 = inv_k_signed * eq_poly, quotient contribution is `-term * geom * inv_k_signed`.
+        let q_contrib = term_p
+            .mul(&geom, limits)
+            .ok()?
+            .scale(&(-inv_k_signed.clone()));
+        quotient = quotient.add(&q_contrib, limits).ok()?;
+    }
+    Some((homog, quotient))
+}
+
 /// Solve a pure-L0 weighted SOS problem using `clarabel` SDP + exact rational repair +
 /// pivoted rational LDL^T, returning `(weighted_sos_terms, eq_multipliers)` where
 /// `target == sum_k w_k * (sum_r d_{kr} l_{kr}^2) + sum_e h_e * eq_e`.
 #[allow(clippy::type_complexity)]
 fn solve_weighted_sos(
     target: &Poly,
+    sos_deg: u32,
     weights: &[WeightBlock],
     eq_constraints: &[(Poly, usize)],
     vars: &[String],
@@ -155,23 +245,20 @@ fn solve_weighted_sos(
     Vec<(Option<usize>, Vec<(BigRational, Poly)>)>,
     Vec<(Poly, usize)>,
 )> {
-    let target_deg = target.degree();
     let is_homog = target.is_homogeneous().is_some();
 
-    // Free polynomial multipliers for equality constraints `eq_e = 0`.
     let mut eq_bases: Vec<Vec<Monomial>> = Vec::new();
     for (eq_p, _) in eq_constraints {
         let eq_deg = eq_p.degree();
-        if eq_deg <= target_deg {
-            let max_m_deg = target_deg - eq_deg;
-            let basis = gen_monomials(vars, 0, max_m_deg.min(3));
+        if eq_deg <= sos_deg {
+            let max_m_deg = (sos_deg - eq_deg).min(if vars.len() <= 4 { 4 } else { 3 });
+            let basis = gen_monomials(vars, 0, max_m_deg);
             eq_bases.push(basis);
         } else {
             eq_bases.push(Vec::new());
         }
     }
 
-    // Collect all monomials that can appear in the identity.
     let mut all_monoms: BTreeSet<Monomial> = target.terms().keys().cloned().collect();
     for wb in weights {
         for wm in wb.poly.terms().keys() {
@@ -203,9 +290,6 @@ fn solve_weighted_sos(
         .collect();
     let n_eq_rows = monom_list.len();
 
-    // Variable layout in Clarabel:
-    // For each weight block k with basis size m_k: upper-triangular PSD entries (m_k*(m_k+1)/2).
-    // Plus free scalar variables for each equality multiplier monomial.
     let mut block_offsets = Vec::with_capacity(weights.len());
     let mut total_vars = 0usize;
     for wb in weights {
@@ -218,14 +302,10 @@ fn solve_weighted_sos(
         eq_var_offsets.push((total_vars, basis.len()));
         total_vars += basis.len();
     }
-    if total_vars == 0 || total_vars > 1500 {
+    if total_vars == 0 || total_vars > 900 {
         return None;
     }
 
-    // Build A matrix in triplet form:
-    // Rows 0..n_eq_rows: ZeroConeT(n_eq_rows) for polynomial coefficient matching: A_eq * x = b_eq
-    // (Clarabel: A*x + s = b, s in ZeroCone => A*x = b).
-    // Followed by one PSDTriangleConeT(m_k) per weight block: -svec(Q_k) + s_k = 0 => s_k = svec(Q_k) >= 0!
     let mut col_entries: Vec<Vec<(usize, f64)>> = vec![Vec::new(); total_vars];
     let mut b = vec![0.0f64; n_eq_rows];
     for (m, c) in target.terms() {
@@ -238,9 +318,6 @@ fn solve_weighted_sos(
     let mut cones: Vec<SupportedConeT<f64>> = vec![SupportedConeT::ZeroConeT(n_eq_rows)];
     let mut cur_row = n_eq_rows;
 
-    // Populate weight blocks.
-    // Clarabel PSDTriangleConeT(m) uses COLUMN-major upper triangle:
-    // (0,0), (0,1), (1,1), (0,2), (1,2), (2,2), ... with sqrt(2) on off-diagonals!
     for (bk, wb) in weights.iter().enumerate() {
         let (offset, m) = block_offsets[bk];
         if m == 0 {
@@ -254,9 +331,7 @@ fn solve_weighted_sos(
                 let var_id = offset + idx_in_block;
                 let mult = if row == col { 1.0 } else { 2.0 };
                 let svec_scale = if row == col { 1.0 } else { sqrt2 };
-                // PSD cone row: -svec_scale * x[var_id] + s = 0 => s = svec_scale * x[var_id].
                 col_entries[var_id].push((cur_row + idx_in_block, -svec_scale));
-                // Polynomial equality rows: w_k * basis[row] * basis[col] * mult.
                 if let Ok(b_prod) = wb.basis[row].mul(&wb.basis[col], limits) {
                     for (wm, wc) in wb.poly.terms() {
                         if let Ok(full_m) = b_prod.mul(wm, limits)
@@ -274,7 +349,6 @@ fn solve_weighted_sos(
         b.resize(cur_row, 0.0);
     }
 
-    // Populate equality multiplier columns.
     for (ei, ((eq_p, _), basis)) in eq_constraints.iter().zip(&eq_bases).enumerate() {
         let (offset, len) = eq_var_offsets[ei];
         for (bi, bm) in basis.iter().enumerate().take(len) {
@@ -289,7 +363,6 @@ fn solve_weighted_sos(
         }
     }
 
-    // Convert col_entries into CscMatrix (merging duplicate rows per column and sorting by row).
     let mut colptr = Vec::with_capacity(total_vars + 1);
     let mut rowval = Vec::new();
     let mut nzval = Vec::new();
@@ -320,7 +393,8 @@ fn solve_weighted_sos(
     let a_mat = CscMatrix::new(cur_row, total_vars, colptr, rowval, nzval);
     let settings = DefaultSettings {
         verbose: false,
-        max_iter: 200,
+        max_iter: 100,
+        time_limit: 1.5,
         tol_gap_abs: 1e-9,
         tol_gap_rel: 1e-9,
         tol_feas: 1e-9,
@@ -335,10 +409,8 @@ fn solve_weighted_sos(
         return None;
     }
 
-    // Reconstruct exact rational Q_k and equality multipliers from Clarabel's solution,
-    // trying multiple snapping denominators (clean small denominators first!).
     let sol = &solver.solution.x;
-    for max_denom in [120i64, 10_000, 1_000_000] {
+    for max_denom in [120i64, 2_520, 10_000] {
         if let Some(res) = extract_exact_rational_sos(
             target,
             weights,
@@ -411,7 +483,6 @@ fn extract_exact_rational_sos(
         }
     }
 
-    // Compute exact rational residual R = target - sum w_k v_k^T Q_k v_k - sum h_e eq_e.
     let mut approx = Poly::zero();
     for (bk, wb) in weights.iter().enumerate() {
         let m = wb.basis.len();
@@ -442,8 +513,6 @@ fn extract_exact_rational_sos(
 
     let residual = target.sub(&approx, limits).ok()?;
     if !residual.is_zero() {
-        // Exact rational repair: absorb small residual into matching entries of Q_k
-        // (preferring diagonal entries first, then off-diagonals).
         let mut rem_res = residual;
         let res_terms: Vec<(Monomial, BigRational)> = rem_res
             .terms()
@@ -451,7 +520,6 @@ fn extract_exact_rational_sos(
             .map(|(m, c)| (m.clone(), c.clone()))
             .collect();
         for (rm, rc) in res_terms {
-            // Find a single-term weight block entry (bk, i, j) whose product equals `rm`.
             let mut repaired = false;
             'search_diag: for (bk, wb) in weights.iter().enumerate() {
                 if wb.poly.num_terms() != 1 {
@@ -507,7 +575,6 @@ fn extract_exact_rational_sos(
         }
     }
 
-    // Run exact pivoted rational LDL^T on every Q_k!
     let mut out_blocks = Vec::new();
     for (bk, wb) in weights.iter().enumerate() {
         let ldlt = rational_ldlt(&q_mats[bk], &wb.basis, limits)?;
@@ -518,9 +585,160 @@ fn extract_exact_rational_sos(
     Some((out_blocks, eq_mults))
 }
 
-/// Attempt to prove an inequality `problem` via pure-L0 SOS (including radical lifting,
-/// denominator clearing with strict sign guards, positive-orthant product weights,
-/// and uniform multipliers `(sum x_i)^k`).
+/// Build weight blocks for polynomial `boosted` up to degree `sos_deg`.
+fn build_weight_blocks(
+    boosted: &Poly,
+    sos_deg: u32,
+    all_vars: &[String],
+    base_nonneg: &[(Poly, usize)],
+    base_step_len: usize,
+    limits: PolyLimits,
+) -> (Vec<WeightBlock>, Vec<L0Rule>) {
+    let is_homog = boosted.is_homogeneous().is_some() && sos_deg == boosted.degree();
+    let mut weights: Vec<WeightBlock> = Vec::new();
+    let mut local_steps: Vec<L0Rule> = Vec::new();
+
+    if !is_homog || sos_deg.is_multiple_of(2) {
+        let half = sos_deg / 2;
+        let min_d = if is_homog { half } else { 0 };
+        weights.push(WeightBlock {
+            poly: Poly::one(),
+            step_id: None,
+            basis: gen_monomials(all_vars, min_d, half),
+        });
+    }
+
+    for (gp, gs) in base_nonneg {
+        let gd = gp.degree();
+        if gd > sos_deg {
+            continue;
+        }
+        let rem = sos_deg - gd;
+        if is_homog && !rem.is_multiple_of(2) {
+            continue;
+        }
+        let half = rem / 2;
+        let min_d = if is_homog { half } else { 0 };
+        let basis = gen_monomials(all_vars, min_d, half);
+        if !basis.is_empty() {
+            weights.push(WeightBlock {
+                poly: gp.clone(),
+                step_id: Some(*gs),
+                basis,
+            });
+        }
+    }
+
+    if base_nonneg.len() <= 4 {
+        for i in 0..base_nonneg.len() {
+            for j in (i + 1)..base_nonneg.len() {
+                let Ok(prod) = base_nonneg[i].0.mul(&base_nonneg[j].0, limits) else {
+                    continue;
+                };
+                let gd = prod.degree();
+                if gd > sos_deg {
+                    continue;
+                }
+                let rem = sos_deg - gd;
+                if is_homog && !rem.is_multiple_of(2) {
+                    continue;
+                }
+                let half = rem / 2;
+                let min_d = if is_homog { half } else { 0 };
+                let basis = gen_monomials(all_vars, min_d, half);
+                if !basis.is_empty() {
+                    let prod_step = base_step_len + local_steps.len();
+                    local_steps.push(L0Rule::MulNonNeg(base_nonneg[i].1, base_nonneg[j].1));
+                    weights.push(WeightBlock {
+                        poly: prod,
+                        step_id: Some(prod_step),
+                        basis,
+                    });
+                }
+            }
+        }
+    }
+
+    (weights, local_steps)
+}
+
+/// Emit L0 DAG steps for a solved weighted SOS decomposition, returning the step ID for `boosted >= 0`.
+fn emit_sos_steps(
+    cert_steps: &mut Vec<L0Rule>,
+    boosted: &Poly,
+    sos_blocks: SosBlocks,
+    eq_mults: Vec<(Poly, usize)>,
+) -> usize {
+    let mut acc_step: Option<usize> = None;
+    for (w_step, terms) in sos_blocks {
+        let mut block_acc: Option<usize> = None;
+        for (d_coeff, l_poly) in terms {
+            let sq_id = cert_steps.len();
+            cert_steps.push(L0Rule::SquareNonNeg(l_poly.to_expr()));
+            let term_id = if d_coeff.is_one() {
+                sq_id
+            } else {
+                let c_id = cert_steps.len();
+                cert_steps.push(L0Rule::ConstPos(d_coeff));
+                let m_id = cert_steps.len();
+                cert_steps.push(L0Rule::MulNonNeg(c_id, sq_id));
+                m_id
+            };
+            block_acc = Some(match block_acc {
+                None => term_id,
+                Some(prev) => {
+                    let s_id = cert_steps.len();
+                    cert_steps.push(L0Rule::AddNonNeg(prev, term_id));
+                    s_id
+                }
+            });
+        }
+        if let Some(b_id) = block_acc {
+            let weighted_id = match w_step {
+                None => b_id,
+                Some(ws) => {
+                    let m_id = cert_steps.len();
+                    cert_steps.push(L0Rule::MulNonNeg(ws, b_id));
+                    m_id
+                }
+            };
+            acc_step = Some(match acc_step {
+                None => weighted_id,
+                Some(prev) => {
+                    let s_id = cert_steps.len();
+                    cert_steps.push(L0Rule::AddNonNeg(prev, weighted_id));
+                    s_id
+                }
+            });
+        }
+    }
+
+    let base_id = match acc_step {
+        Some(id) => id,
+        None => {
+            let id = cert_steps.len();
+            cert_steps.push(L0Rule::SquareNonNeg(Expr::int(0)));
+            id
+        }
+    };
+
+    let ideal_terms: Vec<(Expr, usize)> = eq_mults
+        .into_iter()
+        .map(|(h, eq_s)| (h.to_expr(), eq_s))
+        .collect();
+    let boosted_id = cert_steps.len();
+    cert_steps.push(L0Rule::PolyIdentity {
+        target: boosted.to_expr(),
+        base: Some(base_id),
+        ideal_terms,
+    });
+    boosted_id
+}
+
+/// Attempt to prove an inequality `problem` via pure-L0 SOS (including radical lifting +
+/// conjugate positive multipliers, denominator clearing with strict sign guards,
+/// automatic homogenization for `sum(x_i) = k` and non-strict `HomogUnit`,
+/// positive-orthant product weights, and uniform multipliers `(sum x_i)^k`).
 pub fn prove_inequality_sos(
     problem: &Problem,
     max_mult_deg: u32,
@@ -541,7 +759,7 @@ pub fn prove_inequality_sos(
     let mut builder = CertBuilder::new(limits);
     builder.seed_assumptions(problem);
 
-    // Handle square-root radical lifting: for each `sqrt(A)`, prove `A >= 0` and lift to `r >= 0, r^2 - A = 0`.
+    // Handle square-root radical lifting.
     let mut lifted_lhs = problem.goal.lhs.clone();
     let mut lifted_rhs = problem.goal.rhs.clone();
     let mut all_vars = problem.variables.clone();
@@ -550,6 +768,7 @@ pub fn prove_inequality_sos(
     radicands.extend(lifted_rhs.sqrt_radicands());
     let mut seen_rad = BTreeSet::new();
     let mut lift_idx = 0usize;
+    let mut lifted_any_radical = false;
     for rad in radicands {
         if !seen_rad.insert(rad.clone()) {
             continue;
@@ -576,6 +795,7 @@ pub fn prove_inequality_sos(
         lifted_rhs = lifted_rhs.replace_subtree(&sqrt_expr, &Expr::Var(fresh_var.clone()));
         all_vars.push(fresh_var);
         lift_idx += 1;
+        lifted_any_radical = true;
     }
 
     if all_vars.len() > max_sos_vars {
@@ -593,11 +813,9 @@ pub fn prove_inequality_sos(
 
     let (n1, d1) = Poly::rational_from_expr(&lifted_lhs, limits).ok()?;
     let (n2, d2) = Poly::rational_from_expr(&lifted_rhs, limits).ok()?;
-    let raw_diff = n1
-        .mul(&d2, limits)
-        .ok()?
-        .sub(&n2.mul(&d1, limits).ok()?, limits)
-        .ok()?;
+    let lhs_cleared = n1.mul(&d2, limits).ok()?;
+    let rhs_cleared = n2.mul(&d1, limits).ok()?;
+    let raw_diff = lhs_cleared.sub(&rhs_cleared, limits).ok()?;
     let target_poly = match problem.goal.op {
         RelOp::Ge | RelOp::Gt => raw_diff,
         RelOp::Le | RelOp::Lt => raw_diff.neg(),
@@ -612,7 +830,50 @@ pub fn prove_inequality_sos(
         }
     }
 
-    // Collect non-negative generator assumptions `g_i >= 0` (degree <= 2).
+    // Check if non-strict homogenization (`HomogUnit` with origin check) applies:
+    // useful when variables are `>= 0` (no strict `>`), e.g., Schur deg 3 or `a,b >= 0 |- (a+b)/2 >= sqrt(ab)`.
+    let mut homogenization: Option<Homogenization> = None;
+    let all_nonneg_only = !problem.variables.is_empty()
+        && problem
+            .variables
+            .iter()
+            .all(|v| builder.nonneg_steps.contains_key(&Poly::var(v)))
+        && problem
+            .variables
+            .iter()
+            .all(|v| !builder.pos_steps.contains_key(&Poly::var(v)))
+        && target_poly.is_homogeneous().is_some();
+
+    if all_nonneg_only
+        && builder
+            .eq_steps
+            .values()
+            .all(|_| !lifted_any_radical || target_poly.is_homogeneous().is_some())
+    {
+        // Build `scale_sum = x_1 + ... + x_n`.
+        let mut scale_expr = Expr::Var(problem.variables[0].clone());
+        let mut scale_poly = Poly::var(&problem.variables[0]);
+        for v in &problem.variables[1..] {
+            scale_expr = Expr::mk_add(scale_expr, Expr::Var(v.clone()));
+            scale_poly = scale_poly.add(&Poly::var(v), limits).ok()?;
+        }
+        let cand_homog = Homogenization {
+            scale_sum: scale_expr.clone(),
+            pos_sum_step: None,
+            check_origin: true,
+        };
+        // Quick probe: emit `HomogUnit` and `scale_sum > 0` in a trial context; verify_proof will validate origin!
+        let h_step = builder.push_step(L0Rule::HomogUnit);
+        let one_pos = builder.push_step(L0Rule::ConstPos(BigRational::one()));
+        let sum_pos = builder.push_step(L0Rule::PolyIdentity {
+            target: scale_expr,
+            base: Some(one_pos),
+            ideal_terms: vec![(Expr::int(1), h_step)],
+        });
+        builder.pos_steps.insert(scale_poly, sum_pos);
+        homogenization = Some(cand_homog);
+    }
+
     let base_nonneg: Vec<(Poly, usize)> = builder
         .nonneg_steps
         .iter()
@@ -625,11 +886,107 @@ pub fn prove_inequality_sos(
         .map(|(p, &s)| (p.clone(), s))
         .collect();
 
-    // Candidate positive multipliers `M(x)`:
-    // 1. M = 1 (no multiplier)
-    // 2. M = sum of strictly positive variables (e.g. a + b + c > 0)
-    // 3. M = (sum of strictly positive variables)^2
+    // --- UPGRADE A: Automatic Homogenization for linear sum constraints `S = K` (e.g. a+b+c = 1) ---
+    if !lifted_any_radical
+        && let Some((s_poly, k_val, eq_step, eq_sign)) =
+            detect_linear_sum_eq(&eq_constraints, limits)
+        && let Some((homog_target, homog_quot)) =
+            homogenize_with_linear_eq(&target_poly, &s_poly, &k_val, &eq_sign, limits)
+    {
+        // Try solving the homogenized target (often much smaller & cleaner!) with multipliers `1`, `S`, `S^2`.
+        let s_pos_step = builder.prove_pos(&s_poly.to_expr()).or_else(|| {
+            let k_pos = builder.push_step(L0Rule::ConstPos(k_val.clone()));
+            // S - K = eq_sign * eq_poly => S = K + eq_sign * eq_poly
+            let id = builder.push_step(L0Rule::PolyIdentity {
+                target: s_poly.to_expr(),
+                base: Some(k_pos),
+                ideal_terms: vec![(Expr::Num(eq_sign.clone()), eq_step)],
+            });
+            builder.pos_steps.insert(s_poly.clone(), id);
+            Some(id)
+        });
+        let mut h_mults: Vec<(Poly, Option<usize>)> = vec![(Poly::one(), None)];
+        if max_mult_deg >= 1
+            && let Some(sp) = s_pos_step
+        {
+            h_mults.push((s_poly.clone(), Some(sp)));
+            if max_mult_deg >= 2
+                && let Ok(s2) = s_poly.mul(&s_poly, limits)
+            {
+                let s2_step = builder.push_step(L0Rule::MulPos(sp, sp));
+                h_mults.push((s2, Some(s2_step)));
+            }
+        }
+        for (mp, ms) in h_mults {
+            let Ok(boosted) = homog_target.mul(&mp, limits) else {
+                continue;
+            };
+            let deg = boosted.degree();
+            if deg > max_sos_deg {
+                continue;
+            }
+            let (weights, local_steps) = build_weight_blocks(
+                &boosted,
+                deg,
+                &all_vars,
+                &base_nonneg,
+                builder.steps.len(),
+                limits,
+            );
+            if let Some((sos_blocks, eq_mults)) =
+                solve_weighted_sos(&boosted, deg, &weights, &[], &all_vars, limits)
+            {
+                let mut cert_steps = builder.steps.clone();
+                cert_steps.extend(local_steps);
+                let boosted_id = emit_sos_steps(&mut cert_steps, &boosted, sos_blocks, eq_mults);
+                let homog_id = match ms {
+                    None => boosted_id,
+                    Some(m_step) => {
+                        let d_id = cert_steps.len();
+                        cert_steps.push(L0Rule::DivPosFactor {
+                            product_step: boosted_id,
+                            pos_factor_step: m_step,
+                            quotient: homog_target.to_expr(),
+                        });
+                        d_id
+                    }
+                };
+                // Link back: target_poly - homog_target == homog_quot * eq_poly.
+                let concl = cert_steps.len();
+                cert_steps.push(L0Rule::PolyIdentity {
+                    target: target_poly.to_expr(),
+                    base: Some(homog_id),
+                    ideal_terms: vec![(homog_quot.to_expr(), eq_step)],
+                });
+                let cert = ProofCert {
+                    radical_lifts: builder.radical_lifts.clone(),
+                    homogenization: homogenization.clone(),
+                    steps: cert_steps,
+                    denom_guards: builder.denom_guards.clone(),
+                    conclusion: concl,
+                };
+                if verify_proof(problem, &cert, limits).is_ok() {
+                    return Some(cert);
+                }
+            }
+        }
+    }
+
+    // --- Build candidate positive multipliers `M(x)` ---
     let mut multipliers: Vec<(Poly, Option<usize>)> = vec![(Poly::one(), None)];
+
+    // UPGRADE B: For radical inequalities `L >= R` (or `L <= R`), try conjugate positive multiplier `L + R > 0`!
+    if lifted_any_radical {
+        let conj_poly = lhs_cleared.add(&rhs_cleared, limits).ok();
+        if let Some(cp) = conj_poly
+            && !cp.is_zero()
+            && cp.degree() <= 3
+            && let Some(cp_step) = builder.prove_pos(&cp.to_expr())
+        {
+            multipliers.insert(0, (cp, Some(cp_step)));
+        }
+    }
+
     if max_mult_deg >= 1 {
         let pos_vars: Vec<(String, usize)> = problem
             .variables
@@ -652,178 +1009,81 @@ pub fn prove_inequality_sos(
                 let sq_step = builder.push_step(L0Rule::MulPos(sum_step, sum_step));
                 multipliers.push((sq_poly, Some(sq_step)));
             }
+        } else if let Some(ref h) = homogenization
+            && let Ok(sp) = Poly::from_expr(&h.scale_sum, limits)
+            && let Some(&ss) = builder.pos_steps.get(&sp)
+        {
+            multipliers.push((sp.clone(), Some(ss)));
+            if max_mult_deg >= 2
+                && let Ok(s2) = sp.mul(&sp, limits)
+            {
+                let s2_step = builder.push_step(L0Rule::MulPos(ss, ss));
+                multipliers.push((s2, Some(s2_step)));
+            }
         }
     }
 
+    // Min SOS degree should be at least `min_eq_deg` when equality constraints exist (e.g. `r^2 - ab = 0` or `abc - 1 = 0`).
+    let min_eq_deg = eq_constraints
+        .iter()
+        .map(|(p, _)| p.degree())
+        .min()
+        .unwrap_or(0);
+
     for (mult_poly, mult_step) in multipliers {
         let boosted = target_poly.mul(&mult_poly, limits).ok()?;
-        let deg = boosted.degree();
-        if deg > max_sos_deg {
-            continue;
+        let base_deg = boosted.degree();
+        let mut try_degs = vec![base_deg];
+        if min_eq_deg > base_deg && min_eq_deg <= max_sos_deg {
+            try_degs.push(min_eq_deg);
         }
-        let is_homog = boosted.is_homogeneous().is_some();
-        let mut weights: Vec<WeightBlock> = Vec::new();
-
-        // Weight 0: global SOS (`w_0 = 1`).
-        if !is_homog || deg.is_multiple_of(2) {
-            let half = deg / 2;
-            let min_d = if is_homog { half } else { 0 };
-            weights.push(WeightBlock {
-                poly: Poly::one(),
-                step_id: None,
-                basis: gen_monomials(&all_vars, min_d, half),
-            });
-        }
-
-        // Weight 1: single positive-orthant factors `g_i >= 0`.
-        let mut local_builder_steps: Vec<L0Rule> = Vec::new();
-        let base_len = builder.steps.len();
-        for (gp, gs) in &base_nonneg {
-            let gd = gp.degree();
-            if gd > deg {
+        for sos_deg in try_degs {
+            if sos_deg > max_sos_deg {
                 continue;
             }
-            let rem = deg - gd;
-            if is_homog && !rem.is_multiple_of(2) {
-                continue;
-            }
-            let half = rem / 2;
-            let min_d = if is_homog { half } else { 0 };
-            let basis = gen_monomials(&all_vars, min_d, half);
-            if !basis.is_empty() {
-                weights.push(WeightBlock {
-                    poly: gp.clone(),
-                    step_id: Some(*gs),
-                    basis,
-                });
-            }
-        }
+            let (weights, local_steps) = build_weight_blocks(
+                &boosted,
+                sos_deg,
+                &all_vars,
+                &base_nonneg,
+                builder.steps.len(),
+                limits,
+            );
+            if let Some((sos_blocks, eq_mults)) = solve_weighted_sos(
+                &boosted,
+                sos_deg,
+                &weights,
+                &eq_constraints,
+                &all_vars,
+                limits,
+            ) {
+                let mut cert_steps = builder.steps.clone();
+                cert_steps.extend(local_steps);
+                let boosted_id = emit_sos_steps(&mut cert_steps, &boosted, sos_blocks, eq_mults);
 
-        // Weight 2: pairwise products `g_i * g_j >= 0` (when <= 4 generators and degree allows).
-        if base_nonneg.len() <= 4 {
-            for i in 0..base_nonneg.len() {
-                for j in (i + 1)..base_nonneg.len() {
-                    let Ok(prod) = base_nonneg[i].0.mul(&base_nonneg[j].0, limits) else {
-                        continue;
-                    };
-                    let gd = prod.degree();
-                    if gd > deg {
-                        continue;
-                    }
-                    let rem = deg - gd;
-                    if is_homog && !rem.is_multiple_of(2) {
-                        continue;
-                    }
-                    let half = rem / 2;
-                    let min_d = if is_homog { half } else { 0 };
-                    let basis = gen_monomials(&all_vars, min_d, half);
-                    if !basis.is_empty() {
-                        let prod_step = base_len + local_builder_steps.len();
-                        local_builder_steps
-                            .push(L0Rule::MulNonNeg(base_nonneg[i].1, base_nonneg[j].1));
-                        weights.push(WeightBlock {
-                            poly: prod,
-                            step_id: Some(prod_step),
-                            basis,
+                let conclusion = match mult_step {
+                    None => boosted_id,
+                    Some(ms) => {
+                        let div_id = cert_steps.len();
+                        cert_steps.push(L0Rule::DivPosFactor {
+                            product_step: boosted_id,
+                            pos_factor_step: ms,
+                            quotient: target_poly.to_expr(),
                         });
+                        div_id
                     }
+                };
+
+                let cert = ProofCert {
+                    radical_lifts: builder.radical_lifts.clone(),
+                    homogenization: homogenization.clone(),
+                    steps: cert_steps,
+                    denom_guards: builder.denom_guards.clone(),
+                    conclusion,
+                };
+                if verify_proof(problem, &cert, limits).is_ok() {
+                    return Some(cert);
                 }
-            }
-        }
-
-        if let Some((sos_blocks, eq_mults)) =
-            solve_weighted_sos(&boosted, &weights, &eq_constraints, &all_vars, limits)
-        {
-            // Assemble exact L0 DAG steps!
-            let mut cert_steps = builder.steps.clone();
-            cert_steps.extend(local_builder_steps);
-
-            let mut acc_step: Option<usize> = None;
-            for (w_step, terms) in sos_blocks {
-                let mut block_acc: Option<usize> = None;
-                for (d_coeff, l_poly) in terms {
-                    let sq_id = cert_steps.len();
-                    cert_steps.push(L0Rule::SquareNonNeg(l_poly.to_expr()));
-                    let term_id = if d_coeff.is_one() {
-                        sq_id
-                    } else {
-                        let c_id = cert_steps.len();
-                        cert_steps.push(L0Rule::ConstPos(d_coeff));
-                        let m_id = cert_steps.len();
-                        cert_steps.push(L0Rule::MulNonNeg(c_id, sq_id));
-                        m_id
-                    };
-                    block_acc = Some(match block_acc {
-                        None => term_id,
-                        Some(prev) => {
-                            let s_id = cert_steps.len();
-                            cert_steps.push(L0Rule::AddNonNeg(prev, term_id));
-                            s_id
-                        }
-                    });
-                }
-                if let Some(b_id) = block_acc {
-                    let weighted_id = match w_step {
-                        None => b_id,
-                        Some(ws) => {
-                            let m_id = cert_steps.len();
-                            cert_steps.push(L0Rule::MulNonNeg(ws, b_id));
-                            m_id
-                        }
-                    };
-                    acc_step = Some(match acc_step {
-                        None => weighted_id,
-                        Some(prev) => {
-                            let s_id = cert_steps.len();
-                            cert_steps.push(L0Rule::AddNonNeg(prev, weighted_id));
-                            s_id
-                        }
-                    });
-                }
-            }
-
-            let base_id = match acc_step {
-                Some(id) => id,
-                None => {
-                    let id = cert_steps.len();
-                    cert_steps.push(L0Rule::SquareNonNeg(Expr::int(0)));
-                    id
-                }
-            };
-
-            let ideal_terms: Vec<(Expr, usize)> = eq_mults
-                .into_iter()
-                .map(|(h, eq_s)| (h.to_expr(), eq_s))
-                .collect();
-            let boosted_id = cert_steps.len();
-            cert_steps.push(L0Rule::PolyIdentity {
-                target: boosted.to_expr(),
-                base: Some(base_id),
-                ideal_terms,
-            });
-
-            let conclusion = match mult_step {
-                None => boosted_id,
-                Some(ms) => {
-                    let div_id = cert_steps.len();
-                    cert_steps.push(L0Rule::DivPosFactor {
-                        product_step: boosted_id,
-                        pos_factor_step: ms,
-                        quotient: target_poly.to_expr(),
-                    });
-                    div_id
-                }
-            };
-
-            let cert = ProofCert {
-                radical_lifts: builder.radical_lifts.clone(),
-                homogenization: None,
-                steps: cert_steps,
-                denom_guards: builder.denom_guards.clone(),
-                conclusion,
-            };
-            if verify_proof(problem, &cert, limits).is_ok() {
-                return Some(cert);
             }
         }
     }

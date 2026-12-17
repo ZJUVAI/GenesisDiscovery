@@ -29,17 +29,41 @@ pub fn solve_bound(
         };
     }
 
-    // Collect candidate exact constants `C*` by evaluating `lhs` at canonical feasible witness points.
+    // Collect candidate exact constants `C*` by evaluating `lhs` at canonical symmetric & boundary witness points.
     let n = problem.variables.len();
+    let mut trial_points: Vec<Vec<BigRational>> = Vec::new();
+    let r = |num: i64, den: i64| BigRational::new(BigInt::from(num), BigInt::from(den));
+    let n_i = n.max(1) as i64;
+    // 1. Symmetric points: (k/n, ..., k/n) and (k, ..., k).
+    for k in [1i64, 2, 3, 4, n_i, 2 * n_i] {
+        trial_points.push(vec![r(k, n_i); n]);
+    }
+    for k in [0i64, -1, 1, 2] {
+        trial_points.push(vec![r(k, 1); n]);
+    }
+    // 2. Boundary points: (c, 0, ..., 0) and (c, c, 0, ..., 0) for common constraint scales.
+    for c in [1i64, 2, 3, 4] {
+        let mut p1 = vec![r(0, 1); n];
+        if n >= 1 {
+            p1[0] = r(c, 1);
+            trial_points.push(p1);
+        }
+        if n >= 2 {
+            let mut p2 = vec![r(0, 1); n];
+            p2[0] = r(c, 2);
+            p2[1] = r(c, 2);
+            trial_points.push(p2);
+            let mut p3 = vec![r(0, 1); n];
+            p3[0] = r(c, 1);
+            p3[1] = r(c, 1);
+            trial_points.push(p3);
+        }
+    }
+
     let mut candidates: Vec<(BigRational, BTreeMap<String, BigRational>)> = Vec::new();
-    // Try symmetric point (k/n, ..., k/n) for k = 1, 2, 3, n.
-    for k in [1i64, 2, 3, n.max(1) as i64] {
-        let val = BigRational::new(BigInt::from(k), BigInt::from(n.max(1) as i64));
-        let pt: BTreeMap<String, BigRational> = problem
-            .variables
-            .iter()
-            .map(|v| (v.clone(), val.clone()))
-            .collect();
+    for raw in trial_points {
+        let pt: BTreeMap<String, BigRational> =
+            problem.variables.iter().cloned().zip(raw).collect();
         // Check that `pt` satisfies all assumptions exactly!
         let feasible = problem.assumptions.iter().all(|a| {
             let (Ok(lv), Ok(rv)) = (a.lhs.eval_rational(&pt), a.rhs.eval_rational(&pt)) else {
@@ -61,6 +85,13 @@ pub fn solve_bound(
             candidates.push((c_val, pt));
         }
     }
+    // Sort candidates so tightest (smallest for `>=`, largest for `<=`) is tried first, and cap to top 2!
+    match problem.goal.op {
+        RelOp::Ge | RelOp::Gt => candidates.sort_by(|a, b| a.0.cmp(&b.0)),
+        RelOp::Le | RelOp::Lt => candidates.sort_by(|a, b| b.0.cmp(&a.0)),
+        _ => {}
+    }
+    candidates.truncate(2);
 
     for (cand, witness) in candidates {
         let mut sub = BTreeMap::new();

@@ -157,22 +157,23 @@ impl CertBuilder {
                 Some(id)
             }
             Expr::Add(a, b) => {
-                // Pos + Pos, Pos + NonNeg, or NonNeg + Pos.
-                if let (Some(sa), Some(sb)) = (
-                    self.prove_pos_inner(a, false),
-                    self.prove_pos_inner(b, false),
-                ) {
+                // Evaluate each child at most once to avoid exponential branching on deep sums.
+                let pos_a = self.prove_pos_inner(a, false);
+                let pos_b = self.prove_pos_inner(b, false);
+                if let (Some(sa), Some(sb)) = (pos_a, pos_b) {
                     let id = self.push_step(L0Rule::AddNonNeg(sa, sb));
                     self.pos_steps.insert(target_poly.clone(), id);
                     return Some(id);
                 }
-                if let (Some(sa), Some(sb)) = (self.prove_pos_inner(a, false), self.prove_nonneg(b))
+                if let Some(sa) = pos_a
+                    && let Some(sb) = self.prove_nonneg(b)
                 {
                     let id = self.push_step(L0Rule::AddNonNeg(sa, sb));
                     self.pos_steps.insert(target_poly.clone(), id);
                     return Some(id);
                 }
-                if let (Some(sa), Some(sb)) = (self.prove_nonneg(a), self.prove_pos_inner(b, false))
+                if let Some(sb) = pos_b
+                    && let Some(sa) = self.prove_nonneg(a)
                 {
                     let id = self.push_step(L0Rule::AddNonNeg(sa, sb));
                     self.pos_steps.insert(target_poly.clone(), id);

@@ -79,12 +79,11 @@ enum DenomSign {
     NonZero,
 }
 
-/// Apply all declared radical lifts to an expression (`sqrt(radicand)` -> `var`).
+/// Apply all declared radical/power-root lifts (`sqrt(A)` or `A^(p/k)` -> `var` or `var^p`).
 fn apply_radical_lifts(expr: &Expr, cert: &ProofCert) -> Expr {
     let mut current = expr.clone();
     for lift in &cert.radical_lifts {
-        let target = Expr::Call("sqrt".to_string(), vec![lift.radicand.clone()]);
-        current = current.replace_subtree(&target, &Expr::Var(lift.var.clone()));
+        current = current.replace_frac_power(&lift.radicand, lift.degree, &lift.var);
     }
     current
 }
@@ -545,6 +544,9 @@ pub fn verify_proof(
                     .radical_lifts
                     .get(*idx)
                     .ok_or(VerifyError::InvalidRadicalLift(*idx))?;
+                if !(2..=6).contains(&lift.degree) {
+                    return Err(VerifyError::InvalidRadicalLift(*idx));
+                }
                 let (rad_n, _rad_d, rad_sign) =
                     checked_rational_form(&lift.radicand, &facts, cert, limits, true)?;
                 let signed_num = match rad_sign {
@@ -563,6 +565,9 @@ pub fn verify_proof(
                     .radical_lifts
                     .get(*idx)
                     .ok_or(VerifyError::InvalidRadicalLift(*idx))?;
+                if !(2..=6).contains(&lift.degree) {
+                    return Err(VerifyError::InvalidRadicalLift(*idx));
+                }
                 let (rad_n, rad_d, rad_sign) =
                     checked_rational_form(&lift.radicand, &facts, cert, limits, true)?;
                 let (signed_num, signed_den) = match rad_sign {
@@ -572,9 +577,8 @@ pub fn verify_proof(
                 };
                 match get_fact(lift.nonneg_step, step_idx, &facts)? {
                     Fact::Ge(p) | Fact::Gt(p) if p == &signed_num => {
-                        let r = Poly::var(&lift.var);
-                        let r_sq = r.mul(&r, limits)?;
-                        Fact::Eq(signed_den.mul(&r_sq, limits)?.sub(&signed_num, limits)?)
+                        let r_pow = Poly::var(&lift.var).pow(lift.degree, limits)?;
+                        Fact::Eq(signed_den.mul(&r_pow, limits)?.sub(&signed_num, limits)?)
                     }
                     _ => return Err(VerifyError::RadicalNotNonNeg(*idx)),
                 }

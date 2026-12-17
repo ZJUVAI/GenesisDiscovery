@@ -363,6 +363,21 @@ mod tests {
             SolveOutcome::Proved(cert) => verify_proof(&p_even, &cert, PolyLimits::default())?,
             other => panic!("expected even-power deg-6 AM-GM to be proved, got {other:?}"),
         }
+
+        // Cube-root PowerRootLift: `a > 0, b > 0, c > 0 |- a + b + c >= 3*(a*b*c)^(1/3)`!
+        let p_cbrt = Problem {
+            variables: vec!["a".into(), "b".into(), "c".into()],
+            assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("c > 0")?,
+            ],
+            goal: parse_relation("a + b + c >= 3*(a*b*c)^(1/3)")?,
+        };
+        match BaselineStrategy.solve(&p_cbrt, &ProverConfig::default()) {
+            SolveOutcome::Proved(cert) => verify_proof(&p_cbrt, &cert, PolyLimits::default())?,
+            other => panic!("expected 3-var cube-root AM-GM to be proved, got {other:?}"),
+        }
         Ok(())
     }
 }

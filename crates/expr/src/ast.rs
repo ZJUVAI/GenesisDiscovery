@@ -239,6 +239,102 @@ impl Expr {
         }
     }
 
+    /// Collect all `(radicand, root_degree)` pairs for fractional powers `base^(p/k)`
+    /// where `p >= 1` and `2 <= k <= 4` (e.g., `^(1/3)`, `^(2/3)`, `^(3/2)`, `^(1/4)`).
+    pub fn frac_power_radicands(&self) -> Vec<(Expr, u32)> {
+        let mut out = Vec::new();
+        self.collect_frac_powers(&mut out);
+        out
+    }
+
+    fn collect_frac_powers(&self, out: &mut Vec<(Expr, u32)>) {
+        match self {
+            Self::Num(_) | Self::Var(_) => {}
+            Self::Neg(a) => a.collect_frac_powers(out),
+            Self::Add(a, b) | Self::Sub(a, b) | Self::Mul(a, b) | Self::Div(a, b) => {
+                a.collect_frac_powers(out);
+                b.collect_frac_powers(out);
+            }
+            Self::Pow(base, exp) => {
+                base.collect_frac_powers(out);
+                if let Ok(r) = exp.eval_rational(&BTreeMap::new())
+                    && !r.is_integer()
+                    && r.is_positive()
+                    && let Some(k) = r.denom().to_u32()
+                    && (2..=4).contains(&k)
+                {
+                    out.push((base.as_ref().clone(), k));
+                }
+            }
+            Self::Call(_, args) => {
+                for a in args {
+                    a.collect_frac_powers(out);
+                }
+            }
+        }
+    }
+
+    /// Replace all occurrences of `radicand^(p/deg)` (and `sqrt(radicand)` when `deg == 2`)
+    /// with `var` (when `p == 1`) or `var^p` (when `p > 1`).
+    pub fn replace_frac_power(&self, radicand: &Expr, deg: u32, var: &str) -> Self {
+        match self {
+            Self::Num(_) | Self::Var(_) => self.clone(),
+            Self::Neg(a) => Self::Neg(Box::new(a.replace_frac_power(radicand, deg, var))),
+            Self::Add(a, b) => Self::Add(
+                Box::new(a.replace_frac_power(radicand, deg, var)),
+                Box::new(b.replace_frac_power(radicand, deg, var)),
+            ),
+            Self::Sub(a, b) => Self::Sub(
+                Box::new(a.replace_frac_power(radicand, deg, var)),
+                Box::new(b.replace_frac_power(radicand, deg, var)),
+            ),
+            Self::Mul(a, b) => Self::Mul(
+                Box::new(a.replace_frac_power(radicand, deg, var)),
+                Box::new(b.replace_frac_power(radicand, deg, var)),
+            ),
+            Self::Div(a, b) => Self::Div(
+                Box::new(a.replace_frac_power(radicand, deg, var)),
+                Box::new(b.replace_frac_power(radicand, deg, var)),
+            ),
+            Self::Pow(base, exp) => {
+                let b_rep = base.replace_frac_power(radicand, deg, var);
+                if b_rep == *radicand
+                    && let Ok(r) = exp.eval_rational(&BTreeMap::new())
+                    && !r.is_integer()
+                    && r.is_positive()
+                    && r.denom().to_u32() == Some(deg)
+                    && let Some(p) = r.numer().to_u32()
+                    && (1..=8).contains(&p)
+                {
+                    return if p == 1 {
+                        Self::Var(var.to_string())
+                    } else {
+                        Self::mk_pow(Self::Var(var.to_string()), Self::int(p as i64))
+                    };
+                }
+                Self::Pow(
+                    Box::new(b_rep),
+                    Box::new(exp.replace_frac_power(radicand, deg, var)),
+                )
+            }
+            Self::Call(name, args) => {
+                if deg == 2 && name == "sqrt" && args.len() == 1 {
+                    let a_rep = args[0].replace_frac_power(radicand, deg, var);
+                    if a_rep == *radicand {
+                        return Self::Var(var.to_string());
+                    }
+                    return Self::Call(name.clone(), vec![a_rep]);
+                }
+                Self::Call(
+                    name.clone(),
+                    args.iter()
+                        .map(|a| a.replace_frac_power(radicand, deg, var))
+                        .collect(),
+                )
+            }
+        }
+    }
+
     pub fn substitute(&self, map: &BTreeMap<String, Expr>) -> Self {
         match self {
             Self::Num(_) => self.clone(),

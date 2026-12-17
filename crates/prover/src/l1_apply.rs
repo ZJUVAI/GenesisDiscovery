@@ -210,6 +210,7 @@ pub fn prove_radical_sum_via_l1(
             var: rt.fresh_var.clone(),
             radicand: rt.radicand.clone(),
             nonneg_step,
+            degree: 2,
         });
         let eq_step = builder.push_step(L0Rule::RadicalEq(lift_idx));
         rad_lift_map.insert(rt.radicand.clone(), (lift_idx, eq_step));
@@ -481,6 +482,7 @@ pub fn prove_recip_radical_sum_via_l1(
             var: rt.fresh_var.clone(),
             radicand: rt.radicand.clone(),
             nonneg_step: pos_step,
+            degree: 2,
         });
         let r_pos_step = builder.push_step(L0Rule::RadicalNonNeg(lift_idx));
         let r_eq_step = builder.push_step(L0Rule::RadicalEq(lift_idx));

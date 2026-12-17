@@ -213,3 +213,10 @@ Every run reports:
     - **Latency**: P50 = 12 ms, P95 = 1,460 ms.
     - **IneqMath (665 real Olympiad problems)**: **91 / 665 (13.7%)** strictly proved with pure-L0 certificates (`dev`: 2/44, `train`: 89/621).
   - **Suite numbering updated (2026-12-18)**: reordered from easy to hard — Suite 0 (`suite0_soundness.jsonl`, 210), Suite 1 (`suite1_algebraic.jsonl`, 150), Suite 2 (`suite2_inequalities.jsonl`, 715 incl. 665 IneqMath), Suite 3 (Constants, Phase 2).
+- **v0.2 Prover Upgrade (2026-12-18)**: Added pure-L0 automatic homogenization for linear sum constraints (`S = K`), non-strict `HomogUnit` origin normalization, radical lifting with conjugate positive multipliers (`L + R > 0`), boundary witness search in `bound`, 512-bit `BigInt` guard in `rational_ldlt`, 1.5s SDP `time_limit`, and fixed exponential recursion in `CertBuilder::prove_expr_pos_structural`. Zero new Olympiad black-box theorems added.
+  - **1,075-Item Full Benchmark Comparison (`--release`, 32 threads, `OPENBLAS_NUM_THREADS=1`)**:
+    - **False Proofs**: **0 / 1,075 (0.0%)** (red line held).
+    - **Total Proved**: **267 → 320 (+53, +19.9%)** | **Disproved**: 206 | **Unknown**: 602 → 549.
+    - **IneqMath (665 real Olympiad problems)**: **91 (13.7%) → 137 (20.6%)** (**+46 proved, +50.5% relative**).
+    - **Constrained (`constrained`, 370)**: **9 → 57 (6.3x)** | **Bound (173)**: **18 → 27** (Seed: 5/5) | **Relation (358)**: **50 → 77** | **Radical (151)**: **0 → 4**.
+    - **Latency**: P50 = 14 ms, **P95 = 365 ms** (down from 1,460 ms, 4x faster).

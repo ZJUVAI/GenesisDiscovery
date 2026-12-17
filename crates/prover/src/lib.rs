@@ -144,4 +144,55 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn prove_constrained_cubic_via_auto_homog() -> Result<(), Box<dyn std::error::Error>> {
+        let problem = Problem {
+            variables: vec!["a".into(), "b".into(), "c".into()],
+            assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("c > 0")?,
+                parse_relation("a + b + c = 1")?,
+            ],
+            goal: parse_relation("a^3 + b^3 + c^3 >= 1/9")?,
+        };
+        match BaselineStrategy.solve(&problem, &ProverConfig::default()) {
+            SolveOutcome::Proved(cert) => verify_proof(&problem, &cert, PolyLimits::default())?,
+            other => panic!("expected constrained cubic to be proved, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prove_nonstrict_schur_via_homog_origin() -> Result<(), Box<dyn std::error::Error>> {
+        let problem = Problem {
+            variables: vec!["a".into(), "b".into(), "c".into()],
+            assumptions: vec![
+                parse_relation("a >= 0")?,
+                parse_relation("b >= 0")?,
+                parse_relation("c >= 0")?,
+            ],
+            goal: parse_relation("a*(a - b)*(a - c) + b*(b - c)*(b - a) + c*(c - a)*(c - b) >= 0")?,
+        };
+        match BaselineStrategy.solve(&problem, &ProverConfig::default()) {
+            SolveOutcome::Proved(cert) => verify_proof(&problem, &cert, PolyLimits::default())?,
+            other => panic!("expected non-strict Schur to be proved, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prove_radical_am_gm_via_conjugate_multiplier() -> Result<(), Box<dyn std::error::Error>> {
+        let problem = Problem {
+            variables: vec!["a".into(), "b".into()],
+            assumptions: vec![parse_relation("a >= 0")?, parse_relation("b >= 0")?],
+            goal: parse_relation("(a + b)/2 >= sqrt(a*b)")?,
+        };
+        match BaselineStrategy.solve(&problem, &ProverConfig::default()) {
+            SolveOutcome::Proved(cert) => verify_proof(&problem, &cert, PolyLimits::default())?,
+            other => panic!("expected radical AM-GM to be proved, got {other:?}"),
+        }
+        Ok(())
+    }
 }

@@ -139,14 +139,14 @@ Each item has: `id`, `domain` (`algebraic` | `inequality` | `constants`), `task`
 ### 5.2 Two-Stage Benchmark Suites
 - **Stage 1 — Seed Benchmark (Milestone P1.5, ~130 hand-verified problems)** built immediately after `expr` + `verify` to drive P2 and P3 development:
   - 50 Suite 0 soundness & tamper traps (incl. $0/0$, denominator sign flips, non-strict homogenization origin traps, high-degree DoS bombs, irrational counterexamples).
-  - 50 Suite 1 stratified classic competition inequalities (polynomial, rational, radical, bound, relation).
-  - 30 Suite 2 algebraic identities & equivalence pairs.
-- **Stage 2 — Full Competition Benchmark (Milestone P4, 850–1,500+ problems)**:
-  - **Suite 0 (200+ items)**: expanded negative controls and tampered certificates (**0% false proof red line**).
-  - **Suite 1 (500–1,300+ items)**: public **IneqMath** (train 1,252 + dev 100) + IMO / USAMO / Putnam / OlympiadBench inequalities.
+  - 30 Suite 1 algebraic identities & equivalence pairs.
+  - 50 Suite 2 stratified classic competition inequalities (polynomial, rational, radical, bound, relation).
+- **Stage 2 — Full Competition Benchmark (Milestone P4, 1,075 items)**:
+  - **Suite 0 (210 items)**: soundness & negative controls (**0% false proof red line**).
+  - **Suite 1 (150 items)**: competition algebraic identities and equivalence pairs (stress-test `egglog` and exact polynomial reduction).
+  - **Suite 2 (715 items)**: competition inequalities = 50 Seed classics + 665 dual-gated public **IneqMath** (`dev` + `train`) problems.
     - **Dual-gate ingestion for IneqMath**: deterministic LaTeX → AST converter + 1,000-point random feasible-domain numerical fuzz test to catch missing assumptions automatically.
     - **No conflation of `arbitrary_n`**: original arbitrary-$n$ problems retain the `arbitrary_n` tag; any fixed-$n$ ($n=3, 4$) instances are stored as separate `derived_fixed_n` items and never counted as proving the general statement.
-  - **Suite 2 (150+ items)**: competition polynomial/rational/symmetric identities and equivalence pairs.
   - **Suite 3 (Constants & RCF/PCF, 300+ items)**: deferred to Phase 2.
 
 ### 5.3 Scoreboard Metrics
@@ -212,4 +212,4 @@ Every run reports:
     - **Proved**: 267 (24.8%) | **Disproved**: 206 (19.2%) | **Unknown**: 602 (56.0%).
     - **Latency**: P50 = 12 ms, P95 = 1,460 ms.
     - **IneqMath (665 real Olympiad problems)**: **91 / 665 (13.7%)** strictly proved with pure-L0 certificates (`dev`: 2/44, `train`: 89/621).
-    - **Headroom by Category**: `constrained` 9/370 (2.4%), `radical` 0/151 (0.0%), `bound` 18/173 (10.4%), `relation` 50/358 (14.0%), `Suite 2 Algebraic` 148/150 (98.7%).
+  - **Suite numbering updated (2026-12-18)**: reordered from easy to hard — Suite 0 (`suite0_soundness.jsonl`, 210), Suite 1 (`suite1_algebraic.jsonl`, 150), Suite 2 (`suite2_inequalities.jsonl`, 715 incl. 665 IneqMath), Suite 3 (Constants, Phase 2).

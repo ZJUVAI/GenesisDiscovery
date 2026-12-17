@@ -1,0 +1,19 @@
+[package]
+name = "bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+expr.workspace = true
+egraph.workspace = true
+verify.workspace = true
+prover.workspace = true
+clap.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

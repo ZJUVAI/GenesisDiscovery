@@ -1,48 +1,14 @@
-# Python bytecode and native extensions
-__pycache__/
-*.py[codz]
-*$py.class
-*.so
-
-# Build outputs
-/build/
-/dist/
-*.egg-info/
-*.egg
-
-# Local environments and settings
-.venv/
-venv/
-env/
-.env
-.env.*
-.envrc
-.pypirc
-/.claude/
-
-# Tool caches and test reports
-.pytest_cache/
-.hypothesis/
-.mypy_cache/
-.ruff_cache/
-.cache/
-.tox/
-.nox/
-.coverage
-.coverage.*
-htmlcov/
-coverage.xml
-*.log
+# Rust build outputs
+/target/
+**/*.rs.bk
 
 # Research sources and run outputs
 /papers/
 /results/
 /data/
 
-# Separate Sites checkout, including its generated research snapshot
-/sites/research-monitor/
-
-# Editor files
+# Editor & OS files
 .DS_Store
 *.swp
 *~
+*.log

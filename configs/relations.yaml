@@ -1,9 +1,0 @@
-schema_version: 1
-name: relation_control
-generator:
-  kind: relations
-  basis: ["atan(1/2)", "atan(1/3)", "pi"]
-method: pslq
-workers: 1
-budget_cpu_hours: "0.02"
-workspace: results

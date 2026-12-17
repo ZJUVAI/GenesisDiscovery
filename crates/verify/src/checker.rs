@@ -449,7 +449,12 @@ pub fn verify_proof(
                 let fb = get_fact(*b, step_idx, &facts)?;
                 match (fa, fb) {
                     (Fact::Gt(pa), Fact::Gt(pb)) => Fact::Gt(pa.mul(pb, limits)?),
-                    (Fact::Gt(_), _) => return Err(VerifyError::ExpectedStrictPos(*b)),
+                    (Fact::Gt(pa) | Fact::Ne(pa), Fact::Gt(pb) | Fact::Ne(pb)) => {
+                        Fact::Ne(pa.mul(pb, limits)?)
+                    }
+                    (Fact::Gt(_) | Fact::Ne(_), _) => {
+                        return Err(VerifyError::ExpectedStrictPos(*b));
+                    }
                     _ => return Err(VerifyError::ExpectedStrictPos(*a)),
                 }
             }

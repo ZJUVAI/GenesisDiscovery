@@ -401,11 +401,26 @@ impl Poly {
         if self.terms.is_empty() {
             return Expr::Num(BigRational::zero());
         }
-        let mut iter = self.terms.iter().map(|(m, c)| monomial_term_to_expr(m, c));
-        let Some(first) = iter.next() else {
-            return Expr::Num(BigRational::zero());
-        };
-        iter.fold(first, |acc, t| Expr::Add(Box::new(acc), Box::new(t)))
+        let terms: Vec<Expr> = self
+            .terms
+            .iter()
+            .map(|(m, c)| monomial_term_to_expr(m, c))
+            .collect();
+        balanced_add(&terms)
+    }
+}
+
+fn balanced_add(terms: &[Expr]) -> Expr {
+    match terms.len() {
+        0 => Expr::Num(BigRational::zero()),
+        1 => terms[0].clone(),
+        n => {
+            let mid = n / 2;
+            Expr::Add(
+                Box::new(balanced_add(&terms[..mid])),
+                Box::new(balanced_add(&terms[mid..])),
+            )
+        }
     }
 }
 

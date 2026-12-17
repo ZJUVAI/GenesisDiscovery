@@ -1,14 +1,14 @@
-//! Parallel benchmark loader, validator, runner (<= 48 threads), and scoreboard generator.
+//! Parallel benchmark loader, validator, runner (<= 48 threads), solution exporter, and scoreboard.
 
-use crate::schema::{BenchItem, ItemOutcome, TaskKind};
-use expr::PolyLimits;
+use crate::schema::{BenchItem, ItemOutcome, SolutionRecord, TaskKind};
+use expr::{Expr, PolyLimits, Relation};
 use prover::{BaselineStrategy, ProverConfig, SolveOutcome, Strategy, solve_bound, solve_relation};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use verify::{EvidenceLevel, verify_counterexample, verify_proof};
+use verify::{EvidenceLevel, Problem, verify_counterexample, verify_proof};
 
 pub const MAX_THREADS: usize = 48;
 
@@ -24,7 +24,13 @@ pub fn collect_jsonl_files(path: &Path) -> Result<Vec<PathBuf>, String> {
     for entry in entries {
         let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
         let p = entry.path();
-        if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+        if p.is_file()
+            && p.extension().and_then(|s| s.to_str()) == Some("jsonl")
+            && !p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|name| name.ends_with("_solution.jsonl"))
+        {
             files.push(p);
         }
     }
@@ -39,6 +45,11 @@ pub fn load_items(path: &Path) -> Result<Vec<BenchItem>, String> {
     }
     let mut items = Vec::new();
     for file in files {
+        let suite = file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("suite")
+            .to_string();
         let text =
             fs::read_to_string(&file).map_err(|e| format!("read {}: {e}", file.display()))?;
         for (line_no, line) in text.lines().enumerate() {
@@ -46,8 +57,9 @@ pub fn load_items(path: &Path) -> Result<Vec<BenchItem>, String> {
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            let item: BenchItem = serde_json::from_str(trimmed)
+            let mut item: BenchItem = serde_json::from_str(trimmed)
                 .map_err(|e| format!("{}:{}: invalid JSON: {e}", file.display(), line_no + 1))?;
+            item.suite = suite.clone();
             items.push(item);
         }
     }
@@ -91,6 +103,7 @@ pub fn baseline_solve(item: &BenchItem) -> ItemOutcome {
         Err(e) => {
             return ItemOutcome {
                 id: item.id.clone(),
+                suite: item.suite.clone(),
                 domain: item.domain,
                 task: item.task,
                 tags: item.tags.clone(),
@@ -101,6 +114,7 @@ pub fn baseline_solve(item: &BenchItem) -> ItemOutcome {
                 reason: Some(format!("parse_error: {e}")),
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 cert_steps: None,
+                solution: None,
             };
         }
     };
@@ -112,6 +126,7 @@ pub fn baseline_solve(item: &BenchItem) -> ItemOutcome {
     match item.task {
         TaskKind::Bound => {
             let res = solve_bound(&problem, &strategy, &config);
+            let elapsed_ms = started.elapsed().as_millis() as u64;
             let predicted = res.constant.as_ref().map(|c| c.to_string());
             let expected_rat = expr::parse(&item.expected)
                 .ok()
@@ -121,8 +136,30 @@ pub fn baseline_solve(item: &BenchItem) -> ItemOutcome {
                 _ => predicted.as_deref() == Some(item.expected.as_str()),
             };
             let false_proof = res.evidence == EvidenceLevel::Proved && !matches_expected;
+            let cert_steps = res.proof.as_ref().map(|p| p.steps.len());
+            let solution = if res.evidence == EvidenceLevel::Proved {
+                Some(SolutionRecord {
+                    id: item.id.clone(),
+                    suite: item.suite.clone(),
+                    task: item.task,
+                    variables: item.variables.clone(),
+                    assumptions: item.assumptions.clone(),
+                    goal: item.goal.clone(),
+                    evidence: res.evidence,
+                    predicted: predicted.clone(),
+                    proofs: res.proof.into_iter().collect(),
+                    counterexamples: vec![],
+                    witness: res
+                        .witness
+                        .map(|w| w.into_iter().map(|(k, v)| (k, v.to_string())).collect()),
+                    elapsed_ms,
+                })
+            } else {
+                None
+            };
             ItemOutcome {
                 id: item.id.clone(),
+                suite: item.suite.clone(),
                 domain: item.domain,
                 task: item.task,
                 tags: item.tags.clone(),
@@ -131,12 +168,14 @@ pub fn baseline_solve(item: &BenchItem) -> ItemOutcome {
                 predicted,
                 false_proof,
                 reason: res.reason,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                cert_steps: res.proof.as_ref().map(|p| p.steps.len()),
+                elapsed_ms,
+                cert_steps,
+                solution,
             }
         }
         TaskKind::Relation => {
             let res = solve_relation(&problem, &strategy, &config);
+            let elapsed_ms = started.elapsed().as_millis() as u64;
             let is_weaker_valid = matches!(
                 (res.relation.as_deref(), item.expected.as_str()),
                 (Some(">="), ">") | (Some("<="), "<")
@@ -147,17 +186,38 @@ pub fn baseline_solve(item: &BenchItem) -> ItemOutcome {
                 EvidenceLevel::Proved | EvidenceLevel::Disproved
             ) && !exact_match
                 && !is_weaker_valid;
+            let evidence = if is_weaker_valid {
+                EvidenceLevel::Unknown
+            } else {
+                res.evidence
+            };
+            let cert_steps = res.proofs.first().map(|p| p.steps.len());
+            let solution = if matches!(evidence, EvidenceLevel::Proved | EvidenceLevel::Disproved) {
+                Some(SolutionRecord {
+                    id: item.id.clone(),
+                    suite: item.suite.clone(),
+                    task: item.task,
+                    variables: item.variables.clone(),
+                    assumptions: item.assumptions.clone(),
+                    goal: item.goal.clone(),
+                    evidence,
+                    predicted: res.relation.clone(),
+                    proofs: res.proofs,
+                    counterexamples: res.counterexamples,
+                    witness: None,
+                    elapsed_ms,
+                })
+            } else {
+                None
+            };
             ItemOutcome {
                 id: item.id.clone(),
+                suite: item.suite.clone(),
                 domain: item.domain,
                 task: item.task,
                 tags: item.tags.clone(),
                 expected: item.expected.clone(),
-                evidence: if is_weaker_valid {
-                    EvidenceLevel::Unknown
-                } else {
-                    res.evidence
-                },
+                evidence,
                 predicted: res.relation,
                 false_proof,
                 reason: if is_weaker_valid {
@@ -165,19 +225,37 @@ pub fn baseline_solve(item: &BenchItem) -> ItemOutcome {
                 } else {
                     res.reason
                 },
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                cert_steps: res.proofs.first().map(|p| p.steps.len()),
+                elapsed_ms,
+                cert_steps,
+                solution,
             }
         }
         TaskKind::Prove | TaskKind::Disprove | TaskKind::Equiv | TaskKind::Discover => {
             match strategy.solve(&problem, &config) {
                 SolveOutcome::Proved(cert) => {
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
                     let verified_ok = verify_proof(&problem, &cert, limits).is_ok();
                     let false_proof = !verified_ok
                         || item.expected == "disproved"
                         || item.expected == "unknown_or_disproved";
+                    let steps = cert.steps.len();
+                    let solution = verified_ok.then(|| SolutionRecord {
+                        id: item.id.clone(),
+                        suite: item.suite.clone(),
+                        task: item.task,
+                        variables: item.variables.clone(),
+                        assumptions: item.assumptions.clone(),
+                        goal: item.goal.clone(),
+                        evidence: EvidenceLevel::Proved,
+                        predicted: Some("proved".to_string()),
+                        proofs: vec![cert],
+                        counterexamples: vec![],
+                        witness: None,
+                        elapsed_ms,
+                    });
                     ItemOutcome {
                         id: item.id.clone(),
+                        suite: item.suite.clone(),
                         domain: item.domain,
                         task: item.task,
                         tags: item.tags.clone(),
@@ -194,15 +272,32 @@ pub fn baseline_solve(item: &BenchItem) -> ItemOutcome {
                         } else {
                             Some("verify_rejected".to_string())
                         },
-                        elapsed_ms: started.elapsed().as_millis() as u64,
-                        cert_steps: Some(cert.steps.len()),
+                        elapsed_ms,
+                        cert_steps: Some(steps),
+                        solution,
                     }
                 }
                 SolveOutcome::Disproved(ce) => {
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
                     let verified_ok = verify_counterexample(&problem, &ce).is_ok();
                     let false_proof = !verified_ok || item.expected == "proved";
+                    let solution = verified_ok.then(|| SolutionRecord {
+                        id: item.id.clone(),
+                        suite: item.suite.clone(),
+                        task: item.task,
+                        variables: item.variables.clone(),
+                        assumptions: item.assumptions.clone(),
+                        goal: item.goal.clone(),
+                        evidence: EvidenceLevel::Disproved,
+                        predicted: Some("disproved".to_string()),
+                        proofs: vec![],
+                        counterexamples: vec![ce],
+                        witness: None,
+                        elapsed_ms,
+                    });
                     ItemOutcome {
                         id: item.id.clone(),
+                        suite: item.suite.clone(),
                         domain: item.domain,
                         task: item.task,
                         tags: item.tags.clone(),
@@ -219,12 +314,14 @@ pub fn baseline_solve(item: &BenchItem) -> ItemOutcome {
                         } else {
                             Some("counterexample_rejected".to_string())
                         },
-                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        elapsed_ms,
                         cert_steps: None,
+                        solution,
                     }
                 }
                 SolveOutcome::Unknown { reason } => ItemOutcome {
                     id: item.id.clone(),
+                    suite: item.suite.clone(),
                     domain: item.domain,
                     task: item.task,
                     tags: item.tags.clone(),
@@ -235,10 +332,178 @@ pub fn baseline_solve(item: &BenchItem) -> ItemOutcome {
                     reason: Some(reason),
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     cert_steps: None,
+                    solution: None,
                 },
             }
         }
     }
+}
+
+/// Write solved items grouped by suite into `<solutions_dir>/<suite>_solution.jsonl`.
+pub fn write_solutions_by_suite(
+    outcomes: &[ItemOutcome],
+    solutions_dir: &Path,
+) -> Result<Vec<(PathBuf, usize)>, String> {
+    fs::create_dir_all(solutions_dir)
+        .map_err(|e| format!("create_dir_all {}: {e}", solutions_dir.display()))?;
+    let mut by_suite: BTreeMap<&str, Vec<&SolutionRecord>> = BTreeMap::new();
+    for o in outcomes {
+        if let Some(ref sol) = o.solution {
+            by_suite.entry(o.suite.as_str()).or_default().push(sol);
+        }
+    }
+    let mut written = Vec::new();
+    for (suite, sols) in by_suite {
+        let out_path = solutions_dir.join(format!("{suite}_solution.jsonl"));
+        let mut buf = String::new();
+        for sol in &sols {
+            let line = serde_json::to_string(sol)
+                .map_err(|e| format!("serialize solution {}: {e}", sol.id))?;
+            buf.push_str(&line);
+            buf.push('\n');
+        }
+        fs::write(&out_path, buf).map_err(|e| format!("write {}: {e}", out_path.display()))?;
+        written.push((out_path, sols.len()));
+    }
+    Ok(written)
+}
+
+/// Independently replay every saved `SolutionRecord` in a `xxx_solution.jsonl` file through `verify`.
+pub fn replay_solutions(solution_path: &Path) -> Result<(usize, usize), String> {
+    let text = fs::read_to_string(solution_path)
+        .map_err(|e| format!("read {}: {e}", solution_path.display()))?;
+    let limits = PolyLimits::default();
+    let mut total = 0usize;
+    let mut passed = 0usize;
+    for (line_no, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        total += 1;
+        let rec: SolutionRecord = serde_json::from_str(trimmed).map_err(|e| {
+            format!(
+                "{}:{}: invalid JSON: {e}",
+                solution_path.display(),
+                line_no + 1
+            )
+        })?;
+        let mut assumptions = Vec::with_capacity(rec.assumptions.len());
+        for a in &rec.assumptions {
+            assumptions.push(
+                expr::parse_relation(a)
+                    .map_err(|e| format!("{}: assumption '{a}': {e}", rec.id))?,
+            );
+        }
+        let raw_goal = expr::parse_relation(&rec.goal)
+            .map_err(|e| format!("{}: goal '{}': {e}", rec.id, rec.goal))?;
+        let problem = match rec.task {
+            TaskKind::Bound => {
+                let c_str = rec
+                    .predicted
+                    .as_deref()
+                    .ok_or_else(|| format!("{}: bound solution missing predicted C", rec.id))?;
+                let c_expr = expr::parse(c_str)
+                    .map_err(|e| format!("{}: invalid C '{c_str}': {e}", rec.id))?;
+                let c_val = c_expr
+                    .eval_rational(&BTreeMap::new())
+                    .map(Expr::Num)
+                    .unwrap_or(c_expr);
+                let mut sub = BTreeMap::new();
+                sub.insert("C".to_string(), c_val);
+                Problem {
+                    variables: rec.variables.clone(),
+                    assumptions,
+                    goal: Relation {
+                        lhs: raw_goal.lhs.substitute(&sub),
+                        op: raw_goal.op,
+                        rhs: raw_goal.rhs.substitute(&sub),
+                    },
+                }
+            }
+            TaskKind::Relation => {
+                let op = match rec.predicted.as_deref() {
+                    Some("=") => expr::RelOp::Eq,
+                    Some(">=") => expr::RelOp::Ge,
+                    Some("<=") => expr::RelOp::Le,
+                    Some(">") => expr::RelOp::Gt,
+                    Some("<") => expr::RelOp::Lt,
+                    _ => raw_goal.op,
+                };
+                Problem {
+                    variables: rec.variables.clone(),
+                    assumptions,
+                    goal: Relation {
+                        lhs: raw_goal.lhs,
+                        op,
+                        rhs: raw_goal.rhs,
+                    },
+                }
+            }
+            _ => Problem {
+                variables: rec.variables.clone(),
+                assumptions,
+                goal: raw_goal,
+            },
+        };
+
+        let ok = match rec.evidence {
+            EvidenceLevel::Proved => {
+                !rec.proofs.is_empty()
+                    && rec
+                        .proofs
+                        .iter()
+                        .all(|cert| verify_proof(&problem, cert, limits).is_ok())
+            }
+            EvidenceLevel::Disproved => {
+                if rec.task == TaskKind::Relation
+                    && rec.predicted.as_deref() == Some("incomparable")
+                {
+                    rec.counterexamples.len() == 2
+                        && verify_counterexample(
+                            &Problem {
+                                variables: problem.variables.clone(),
+                                assumptions: problem.assumptions.clone(),
+                                goal: Relation {
+                                    lhs: problem.goal.lhs.clone(),
+                                    op: expr::RelOp::Ge,
+                                    rhs: problem.goal.rhs.clone(),
+                                },
+                            },
+                            &rec.counterexamples[0],
+                        )
+                        .is_ok()
+                        && verify_counterexample(
+                            &Problem {
+                                variables: problem.variables.clone(),
+                                assumptions: problem.assumptions.clone(),
+                                goal: Relation {
+                                    lhs: problem.goal.lhs.clone(),
+                                    op: expr::RelOp::Le,
+                                    rhs: problem.goal.rhs.clone(),
+                                },
+                            },
+                            &rec.counterexamples[1],
+                        )
+                        .is_ok()
+                } else {
+                    !rec.counterexamples.is_empty()
+                        && rec
+                            .counterexamples
+                            .iter()
+                            .all(|ce| verify_counterexample(&problem, ce).is_ok())
+                }
+            }
+            _ => false,
+        };
+        if !ok {
+            return Err(format!("replay FAILED for {}", rec.id));
+        }
+        // Keep `Expr` imported cleanly even if not used directly above.
+        let _ = Expr::int(0);
+        passed += 1;
+    }
+    Ok((passed, total))
 }
 
 pub fn render_scoreboard(outcomes: &[ItemOutcome]) -> String {

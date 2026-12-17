@@ -205,3 +205,11 @@ Every run reports:
     - **Suite 2 (Algebraic, 150)**: **148/150 (98.7%)** strictly proved with L0 certificates.
     - **Failure Taxonomy (`unknown`)**: `relation_undetermined` (74), `bound_not_proved` (58), `non_sos_or_high_degree` (37), `radical_not_sos` (10), `equality_not_proved` (5), `proved_nonstrict_only` (3).
   - **Verification**: `cargo test --workspace` (20 passed, 0 failed), `cargo clippy --workspace --all-targets -- -D warnings` (clean), `cargo fmt --all -- --check` (clean).
+- **P4.1 (Expanded Full Benchmark — 1,075 items, 2026-12-18)**: Upgraded dual-gated IneqMath ingestion (space-separated implicit multiplication, full variable/domain declarations, `abs`/`nth-root`, equality & inequality constraint fuzzing; zero warnings).
+  - **Benchmark Size**: **1,075 items** total (`benchmarks/full/`): Suite 0 (210) + Suite 1 (715 = 50 Seed + **665/1,352 IneqMath** [44 dev + 621 train]) + Suite 2 (150).
+  - **Full Baseline Scoreboard (`--release`, 32 threads)**:
+    - **False Proofs**: **0 / 1,075** (0.0% red line held).
+    - **Proved**: 267 (24.8%) | **Disproved**: 206 (19.2%) | **Unknown**: 602 (56.0%).
+    - **Latency**: P50 = 12 ms, P95 = 1,460 ms.
+    - **IneqMath (665 real Olympiad problems)**: **91 / 665 (13.7%)** strictly proved with pure-L0 certificates (`dev`: 2/44, `train`: 89/621).
+    - **Headroom by Category**: `constrained` 9/370 (2.4%), `radical` 0/151 (0.0%), `bound` 18/173 (10.4%), `relation` 50/358 (14.0%), `Suite 2 Algebraic` 148/150 (98.7%).

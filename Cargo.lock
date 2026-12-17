@@ -764,6 +764,8 @@ version = "0.1.0"
 dependencies = [
  "egglog",
  "expr",
+ "num-rational",
+ "num-traits",
  "serde",
  "thiserror 2.0.21",
  "verify",
@@ -1575,6 +1577,7 @@ dependencies = [
  "num-rational",
  "num-traits",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "verify",
 ]

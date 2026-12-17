@@ -60,11 +60,11 @@ fn gen_monomials(vars: &[String], min_deg: u32, max_deg: u32) -> Vec<Monomial> {
     out
 }
 
-/// Pivoted exact rational LDL^T decomposition of a symmetric matrix `q` (n x n).
-/// Handles zero eigenvalues on the PSD boundary natively without square roots.
-fn rational_ldlt(
+/// Pivoted exact rational LDL^T decomposition of a symmetric matrix `q` (n x n)
+/// with respect to an arbitrary polynomial basis `basis`.
+fn rational_ldlt_polys(
     q: &[Vec<BigRational>],
-    basis: &[Monomial],
+    basis: &[Poly],
     limits: PolyLimits,
 ) -> Option<Vec<(BigRational, Poly)>> {
     let n = q.len();
@@ -103,14 +103,13 @@ fn rational_ldlt(
             }
             continue;
         }
-        let mut l_poly = monomial_to_poly(&basis[perm[k]], limits)?;
+        let mut l_poly = basis[perm[k]].clone();
         let mut col_ratios: Vec<BigRational> = vec![BigRational::zero(); n];
         for j in (k + 1)..n {
             if !a[k][j].is_zero() {
                 let r = &a[k][j] / &d;
                 col_ratios[j] = r.clone();
-                let mj = monomial_to_poly(&basis[perm[j]], limits)?;
-                l_poly = l_poly.add(&mj.scale(&r), limits).ok()?;
+                l_poly = l_poly.add(&basis[perm[j]].scale(&r), limits).ok()?;
             }
         }
         terms.push((d.clone(), l_poly));
@@ -137,6 +136,27 @@ fn rational_ldlt(
     Some(terms)
 }
 
+/// Pivoted exact rational LDL^T decomposition of a symmetric matrix `q` (n x n).
+/// Handles zero eigenvalues on the PSD boundary natively without square roots.
+fn rational_ldlt(
+    q: &[Vec<BigRational>],
+    basis: &[Monomial],
+    limits: PolyLimits,
+) -> Option<Vec<(BigRational, Poly)>> {
+    let poly_basis: Vec<Poly> = basis
+        .iter()
+        .map(|m| monomial_to_poly(m, limits))
+        .collect::<Option<Vec<_>>>()?;
+    rational_ldlt_polys(q, &poly_basis, limits)
+}
+
+/// Evaluate polynomial `p` at the all-ones point `(1, 1, ..., 1)`.
+fn eval_poly_at_ones(p: &Poly) -> BigRational {
+    p.terms()
+        .values()
+        .fold(BigRational::zero(), |acc, c| acc + c)
+}
+
 fn monomial_to_poly(m: &Monomial, limits: PolyLimits) -> Option<Poly> {
     let mut p = Poly::one();
     for (v, &e) in m.powers() {
@@ -146,47 +166,49 @@ fn monomial_to_poly(m: &Monomial, limits: PolyLimits) -> Option<Poly> {
     Some(p)
 }
 
-/// Detect a linear sum equality constraint `sum(c_i * x_i) - K = 0` with `K > 0`
-/// where all `c_i > 0` (e.g., `a + b + c - 1 = 0` or `a + b + c - 3 = 0`).
-/// Returns `(linear_part_S, K, eq_step, sign_of_eq_poly)` where `eq_poly = sign * (S - K)`.
-fn detect_linear_sum_eq(
+/// Detect a homogeneous positive sum equality constraint `S = K` (`K > 0`) of degree `d_eq` in {1, 2}
+/// (e.g. `a + b + c = 1`, `a^2 + b^2 + c^2 = 3`, `a*b + b*c + c*a = 1`).
+/// Returns `(S, d_eq, K, eq_step, sign)` where `eq_poly = sign * (S - K)`.
+fn detect_homog_sum_eq(
     eq_constraints: &[(Poly, usize)],
     limits: PolyLimits,
-) -> Option<(Poly, BigRational, usize, BigRational)> {
-    for (eq_p, eq_step) in eq_constraints {
-        if eq_p.degree() != 1 {
-            continue;
-        }
-        let const_c = eq_p
-            .terms()
-            .get(&Monomial::one())
-            .cloned()
-            .unwrap_or_else(BigRational::zero);
-        if const_c.is_zero() {
-            continue;
-        }
-        // Normalize so constant term is `-K` with `K > 0`:
-        // if const_c < 0, eq_p = S - K (sign = +1, K = -const_c).
-        // if const_c > 0, -eq_p = S - K (sign = -1, K = const_c).
-        let (sign, norm_p, k_val) = if const_c.is_negative() {
-            (BigRational::one(), eq_p.clone(), -const_c)
-        } else {
-            (-BigRational::one(), eq_p.neg(), const_c)
-        };
-        let s_poly = norm_p.add(&Poly::constant(k_val.clone()), limits).ok()?;
-        if s_poly.is_homogeneous() == Some(1) && s_poly.terms().values().all(Signed::is_positive) {
-            return Some((s_poly, k_val, *eq_step, sign));
+) -> Option<(Poly, u32, BigRational, usize, BigRational)> {
+    for target_deg in [1u32, 2u32] {
+        for (eq_p, eq_step) in eq_constraints {
+            if eq_p.degree() != target_deg {
+                continue;
+            }
+            let const_c = eq_p
+                .terms()
+                .get(&Monomial::one())
+                .cloned()
+                .unwrap_or_else(BigRational::zero);
+            if const_c.is_zero() {
+                continue;
+            }
+            let (sign, norm_p, k_val) = if const_c.is_negative() {
+                (BigRational::one(), eq_p.clone(), -const_c)
+            } else {
+                (-BigRational::one(), eq_p.neg(), const_c)
+            };
+            let s_poly = norm_p.add(&Poly::constant(k_val.clone()), limits).ok()?;
+            if s_poly.is_homogeneous() == Some(target_deg)
+                && s_poly.terms().values().all(Signed::is_positive)
+            {
+                return Some((s_poly, target_deg, k_val, *eq_step, sign));
+            }
         }
     }
     None
 }
 
-/// Homogenize `target` using `S = K` (where `eq_poly = sign * (S - K) = 0`),
+/// Homogenize `target` using `S = K` (degree `d_eq` in {1, 2}, where `eq_poly = sign * (S - K) = 0`),
 /// returning `(homog_target, ideal_quotient)` such that
 /// `target - homog_target == ideal_quotient * eq_poly` EXACTLY!
-fn homogenize_with_linear_eq(
+fn homogenize_with_homog_eq(
     target: &Poly,
     s_poly: &Poly,
+    d_eq: u32,
     k_val: &BigRational,
     eq_sign: &BigRational,
     limits: PolyLimits,
@@ -195,7 +217,12 @@ fn homogenize_with_linear_eq(
     if max_d == 0 || target.is_homogeneous().is_some() {
         return None;
     }
-    let u_poly = s_poly.scale(&k_val.recip()); // u = S / K, so u - 1 = (S - K) / K = eq_sign * eq_poly / K
+    for m in target.terms().keys() {
+        if !(max_d - m.degree()).is_multiple_of(d_eq) {
+            return None;
+        }
+    }
+    let u_poly = s_poly.scale(&k_val.recip());
     let mut homog = Poly::zero();
     let mut quotient = Poly::zero();
     let inv_k_signed = eq_sign / k_val;
@@ -207,20 +234,16 @@ fn homogenize_with_linear_eq(
             homog = homog.add(&term_p, limits).ok()?;
             continue;
         }
-        let gap = max_d - d;
-        // term * u^gap - term = term * (u - 1) * (1 + u + ... + u^(gap-1))
-        let u_pow = u_poly.pow(gap, limits).ok()?;
+        let steps = (max_d - d) / d_eq;
+        let u_pow = u_poly.pow(steps, limits).ok()?;
         homog = homog.add(&term_p.mul(&u_pow, limits).ok()?, limits).ok()?;
 
-        // Compute geom = 1 + u + ... + u^(gap-1)
         let mut geom = Poly::one();
         let mut cur_u = Poly::one();
-        for _ in 1..gap {
+        for _ in 1..steps {
             cur_u = cur_u.mul(&u_poly, limits).ok()?;
             geom = geom.add(&cur_u, limits).ok()?;
         }
-        // target - homog = sum(term - term * u^gap) = -sum(term * geom) * (u - 1)
-        // Since u - 1 = inv_k_signed * eq_poly, quotient contribution is `-term * geom * inv_k_signed`.
         let q_contrib = term_p
             .mul(&geom, limits)
             .ok()?
@@ -245,6 +268,25 @@ fn solve_weighted_sos(
     Vec<(Option<usize>, Vec<(BigRational, Poly)>)>,
     Vec<(Poly, usize)>,
 )> {
+    // Exact Facial Reduction at `(1, ..., 1)`:
+    // When `target(1,...,1) == 0`, every equality vanishes at `(1,...,1)`, and every weight is
+    // strictly positive at `(1,...,1)`, every Gram matrix must satisfy `Q * 1 = 0`.
+    // Solving in the reduced basis `w_i = m_i - m_{last}` eliminates the boundary zero eigenvalue.
+    let can_facial = eval_poly_at_ones(target).is_zero()
+        && eq_constraints
+            .iter()
+            .all(|(p, _)| eval_poly_at_ones(p).is_zero())
+        && weights
+            .iter()
+            .all(|wb| eval_poly_at_ones(&wb.poly).is_positive())
+        && weights.iter().any(|wb| wb.basis.len() >= 2);
+    if can_facial
+        && let Some(res) =
+            solve_weighted_sos_facial(target, sos_deg, weights, eq_constraints, vars, limits)
+    {
+        return Some(res);
+    }
+
     let is_homog = target.is_homogeneous().is_some();
 
     let mut eq_bases: Vec<Vec<Monomial>> = Vec::new();
@@ -585,6 +627,407 @@ fn extract_exact_rational_sos(
     Some((out_blocks, eq_mults))
 }
 
+/// Exact Facial Reduction at `(1, ..., 1)`:
+/// Replaces each block's monomial basis `[m_0, ..., m_{k-1}]` with `w_i = m_i - m_{k-1}`
+/// (`i = 0..k-1`), shrinking every PSD cone by 1 and eliminating the boundary zero eigenvalue
+/// along the all-ones vector.
+#[allow(clippy::type_complexity)]
+fn solve_weighted_sos_facial(
+    target: &Poly,
+    sos_deg: u32,
+    weights: &[WeightBlock],
+    eq_constraints: &[(Poly, usize)],
+    vars: &[String],
+    limits: PolyLimits,
+) -> Option<(
+    Vec<(Option<usize>, Vec<(BigRational, Poly)>)>,
+    Vec<(Poly, usize)>,
+)> {
+    let mut eq_bases: Vec<Vec<Monomial>> = Vec::new();
+    for (eq_p, _) in eq_constraints {
+        let eq_deg = eq_p.degree();
+        if eq_deg <= sos_deg {
+            let max_m_deg = (sos_deg - eq_deg).min(if vars.len() <= 4 { 4 } else { 3 });
+            eq_bases.push(gen_monomials(vars, 0, max_m_deg));
+        } else {
+            eq_bases.push(Vec::new());
+        }
+    }
+
+    let mut all_monoms: BTreeSet<Monomial> = target.terms().keys().cloned().collect();
+    for wb in weights {
+        if wb.basis.len() < 2 {
+            continue;
+        }
+        for wm in wb.poly.terms().keys() {
+            for (i, mi) in wb.basis.iter().enumerate() {
+                for mj in &wb.basis[i..] {
+                    if let Ok(m1) = mi.mul(mj, limits)
+                        && let Ok(m2) = m1.mul(wm, limits)
+                    {
+                        all_monoms.insert(m2);
+                    }
+                }
+            }
+        }
+    }
+    for ((eq_p, _), basis) in eq_constraints.iter().zip(&eq_bases) {
+        for em in eq_p.terms().keys() {
+            for bm in basis {
+                if let Ok(m) = em.mul(bm, limits) {
+                    all_monoms.insert(m);
+                }
+            }
+        }
+    }
+    let monom_list: Vec<Monomial> = all_monoms.into_iter().collect();
+    let monom_idx: BTreeMap<Monomial, usize> = monom_list
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.clone(), i))
+        .collect();
+    let n_eq_rows = monom_list.len();
+
+    let mut block_offsets = Vec::with_capacity(weights.len());
+    let mut total_vars = 0usize;
+    for wb in weights {
+        let rm = wb.basis.len().saturating_sub(1);
+        block_offsets.push((total_vars, rm));
+        total_vars += rm * (rm + 1) / 2;
+    }
+    let mut eq_var_offsets = Vec::with_capacity(eq_bases.len());
+    for basis in &eq_bases {
+        eq_var_offsets.push((total_vars, basis.len()));
+        total_vars += basis.len();
+    }
+    if total_vars == 0 || total_vars > 900 {
+        return None;
+    }
+
+    let mut col_entries: Vec<Vec<(usize, f64)>> = vec![Vec::new(); total_vars];
+    let mut b = vec![0.0f64; n_eq_rows];
+    for (m, c) in target.terms() {
+        if let Some(&row) = monom_idx.get(m) {
+            b[row] = c.to_f64()?;
+        }
+    }
+
+    let sqrt2 = std::f64::consts::SQRT_2;
+    let mut cones: Vec<SupportedConeT<f64>> = vec![SupportedConeT::ZeroConeT(n_eq_rows)];
+    let mut cur_row = n_eq_rows;
+
+    for (bk, wb) in weights.iter().enumerate() {
+        let (offset, rm) = block_offsets[bk];
+        if rm == 0 {
+            continue;
+        }
+        let m_last = &wb.basis[rm];
+        let svec_len = rm * (rm + 1) / 2;
+        cones.push(SupportedConeT::PSDTriangleConeT(rm));
+        let mut idx_in_block = 0usize;
+        for col in 0..rm {
+            for row in 0..=col {
+                let var_id = offset + idx_in_block;
+                let mult = if row == col { 1.0 } else { 2.0 };
+                let svec_scale = if row == col { 1.0 } else { sqrt2 };
+                col_entries[var_id].push((cur_row + idx_in_block, -svec_scale));
+                // (m_row - m_last) * (m_col - m_last) = m_row*m_col - m_row*m_last - m_col*m_last + m_last^2
+                let pairs = [
+                    (1.0, &wb.basis[row], &wb.basis[col]),
+                    (-1.0, &wb.basis[row], m_last),
+                    (-1.0, &wb.basis[col], m_last),
+                    (1.0, m_last, m_last),
+                ];
+                for (sgn, ma, mb) in pairs {
+                    if let Ok(b_prod) = ma.mul(mb, limits) {
+                        for (wm, wc) in wb.poly.terms() {
+                            if let Ok(full_m) = b_prod.mul(wm, limits)
+                                && let Some(&eq_row) = monom_idx.get(&full_m)
+                            {
+                                col_entries[var_id].push((eq_row, wc.to_f64()? * mult * sgn));
+                            }
+                        }
+                    }
+                }
+                idx_in_block += 1;
+            }
+        }
+        cur_row += svec_len;
+        b.resize(cur_row, 0.0);
+    }
+
+    for (ei, ((eq_p, _), basis)) in eq_constraints.iter().zip(&eq_bases).enumerate() {
+        let (offset, len) = eq_var_offsets[ei];
+        for (bi, bm) in basis.iter().enumerate().take(len) {
+            let var_id = offset + bi;
+            for (em, ec) in eq_p.terms() {
+                if let Ok(full_m) = bm.mul(em, limits)
+                    && let Some(&eq_row) = monom_idx.get(&full_m)
+                {
+                    col_entries[var_id].push((eq_row, ec.to_f64()?));
+                }
+            }
+        }
+    }
+
+    let mut colptr = Vec::with_capacity(total_vars + 1);
+    let mut rowval = Vec::new();
+    let mut nzval = Vec::new();
+    colptr.push(0);
+    for entries in &mut col_entries {
+        entries.sort_by_key(|(r, _)| *r);
+        let mut merged: Vec<(usize, f64)> = Vec::new();
+        for &(r, v) in entries.iter() {
+            if let Some(last) = merged.last_mut()
+                && last.0 == r
+            {
+                last.1 += v;
+                continue;
+            }
+            merged.push((r, v));
+        }
+        for (r, v) in merged {
+            if v.abs() > 1e-15 {
+                rowval.push(r);
+                nzval.push(v);
+            }
+        }
+        colptr.push(rowval.len());
+    }
+
+    let p_mat = CscMatrix::zeros((total_vars, total_vars));
+    let q_vec = vec![0.0f64; total_vars];
+    let a_mat = CscMatrix::new(cur_row, total_vars, colptr, rowval, nzval);
+    let settings = DefaultSettings {
+        verbose: false,
+        max_iter: 100,
+        time_limit: 1.5,
+        tol_gap_abs: 1e-9,
+        tol_gap_rel: 1e-9,
+        tol_feas: 1e-9,
+        ..Default::default()
+    };
+    let mut solver = DefaultSolver::new(&p_mat, &q_vec, &a_mat, &b, &cones, settings).ok()?;
+    solver.solve();
+    if !matches!(
+        solver.solution.status,
+        SolverStatus::Solved | SolverStatus::AlmostSolved
+    ) {
+        return None;
+    }
+
+    let sol = &solver.solution.x;
+    for max_denom in [120i64, 2_520, 10_000] {
+        if let Some(res) = extract_exact_rational_sos_facial(
+            target,
+            weights,
+            eq_constraints,
+            &eq_bases,
+            &block_offsets,
+            &eq_var_offsets,
+            sol,
+            max_denom,
+            limits,
+        ) {
+            return Some(res);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn extract_exact_rational_sos_facial(
+    target: &Poly,
+    weights: &[WeightBlock],
+    eq_constraints: &[(Poly, usize)],
+    eq_bases: &[Vec<Monomial>],
+    block_offsets: &[(usize, usize)],
+    eq_var_offsets: &[(usize, usize)],
+    sol: &[f64],
+    max_denom: i64,
+    limits: PolyLimits,
+) -> Option<(
+    Vec<(Option<usize>, Vec<(BigRational, Poly)>)>,
+    Vec<(Poly, usize)>,
+)> {
+    let mut r_mats: Vec<Vec<Vec<BigRational>>> = Vec::with_capacity(weights.len());
+    let mut poly_bases: Vec<Vec<Poly>> = Vec::with_capacity(weights.len());
+    for (bk, wb) in weights.iter().enumerate() {
+        let (offset, rm) = block_offsets[bk];
+        let mut r = vec![vec![BigRational::zero(); rm]; rm];
+        let mut idx = 0usize;
+        for col in 0..rm {
+            for row in 0..=col {
+                let raw = sol[offset + idx];
+                let val = if raw.abs() < 1e-7 {
+                    BigRational::zero()
+                } else {
+                    snap_rational(raw, max_denom)?
+                };
+                r[row][col] = val.clone();
+                r[col][row] = val;
+                idx += 1;
+            }
+        }
+        r_mats.push(r);
+        if rm == 0 {
+            poly_bases.push(Vec::new());
+        } else {
+            let p_last = monomial_to_poly(&wb.basis[rm], limits)?;
+            let mut pb = Vec::with_capacity(rm);
+            for m in &wb.basis[..rm] {
+                let pm = monomial_to_poly(m, limits)?;
+                pb.push(pm.sub(&p_last, limits).ok()?);
+            }
+            poly_bases.push(pb);
+        }
+    }
+
+    let mut eq_mults: Vec<(Poly, usize)> = Vec::new();
+    for (ei, ((_, eq_step), basis)) in eq_constraints.iter().zip(eq_bases).enumerate() {
+        let (offset, len) = eq_var_offsets[ei];
+        let mut h = Poly::zero();
+        for (bi, bm) in basis.iter().enumerate().take(len) {
+            let raw = sol[offset + bi];
+            if raw.abs() >= 1e-7 {
+                let c = snap_rational(raw, max_denom)?;
+                let mp = monomial_to_poly(bm, limits)?;
+                h = h.add(&mp.scale(&c), limits).ok()?;
+            }
+        }
+        if !h.is_zero() {
+            eq_mults.push((h, *eq_step));
+        }
+    }
+
+    let mut approx = Poly::zero();
+    for (bk, wb) in weights.iter().enumerate() {
+        let rm = poly_bases[bk].len();
+        let mut quad = Poly::zero();
+        for i in 0..rm {
+            for j in i..rm {
+                let c = &r_mats[bk][i][j];
+                if c.is_zero() {
+                    continue;
+                }
+                let coeff = if i == j {
+                    c.clone()
+                } else {
+                    c * BigRational::from_integer(BigInt::from(2))
+                };
+                let prod = poly_bases[bk][i].mul(&poly_bases[bk][j], limits).ok()?;
+                quad = quad.add(&prod.scale(&coeff), limits).ok()?;
+            }
+        }
+        let weighted = wb.poly.mul(&quad, limits).ok()?;
+        approx = approx.add(&weighted, limits).ok()?;
+    }
+    for ((h, _), (eq_p, _)) in eq_mults.iter().zip(eq_constraints) {
+        let prod = h.mul(eq_p, limits).ok()?;
+        approx = approx.add(&prod, limits).ok()?;
+    }
+
+    let mut rem_res = target.sub(&approx, limits).ok()?;
+    if !rem_res.is_zero() {
+        let two = BigRational::from_integer(BigInt::from(2));
+        // Facial-preserving residual repair: adjusting `R[i][j]` preserves `Q * 1 = 0` identically.
+        let mut guard = 0usize;
+        while !rem_res.is_zero() && guard < 64 {
+            guard += 1;
+            let terms: Vec<(Monomial, BigRational)> = rem_res
+                .terms()
+                .iter()
+                .map(|(m, c)| (m.clone(), c.clone()))
+                .collect();
+            let mut any_repaired = false;
+            for (rm_mon, rc) in terms {
+                let cur_c = rem_res
+                    .terms()
+                    .get(&rm_mon)
+                    .cloned()
+                    .unwrap_or_else(BigRational::zero);
+                if cur_c.is_zero() {
+                    continue;
+                }
+                let _ = rc;
+                let mut repaired = false;
+                'diag: for (bk, wb) in weights.iter().enumerate() {
+                    let rm = poly_bases[bk].len();
+                    if rm == 0 || wb.poly.num_terms() != 1 {
+                        continue;
+                    }
+                    let Some((wm, wc)) = wb.poly.terms().iter().next() else {
+                        continue;
+                    };
+                    for i in 0..rm {
+                        if let Ok(sq) = wb.basis[i].mul(&wb.basis[i], limits)
+                            && let Ok(full) = sq.mul(wm, limits)
+                            && full == rm_mon
+                        {
+                            let delta = &cur_c / wc;
+                            r_mats[bk][i][i] += &delta;
+                            let w_sq = poly_bases[bk][i].mul(&poly_bases[bk][i], limits).ok()?;
+                            let contrib = wb.poly.mul(&w_sq, limits).ok()?.scale(&delta);
+                            rem_res = rem_res.sub(&contrib, limits).ok()?;
+                            repaired = true;
+                            any_repaired = true;
+                            break 'diag;
+                        }
+                    }
+                }
+                if !repaired {
+                    'off: for (bk, wb) in weights.iter().enumerate() {
+                        let rm = poly_bases[bk].len();
+                        if rm < 2 || wb.poly.num_terms() != 1 {
+                            continue;
+                        }
+                        let Some((wm, wc)) = wb.poly.terms().iter().next() else {
+                            continue;
+                        };
+                        for i in 0..rm {
+                            for j in (i + 1)..rm {
+                                if let Ok(pr) = wb.basis[i].mul(&wb.basis[j], limits)
+                                    && let Ok(full) = pr.mul(wm, limits)
+                                    && full == rm_mon
+                                {
+                                    let delta = &cur_c / (wc * &two);
+                                    r_mats[bk][i][j] += &delta;
+                                    r_mats[bk][j][i] += &delta;
+                                    let w_pr =
+                                        poly_bases[bk][i].mul(&poly_bases[bk][j], limits).ok()?;
+                                    let contrib =
+                                        wb.poly.mul(&w_pr, limits).ok()?.scale(&(&delta * &two));
+                                    rem_res = rem_res.sub(&contrib, limits).ok()?;
+                                    any_repaired = true;
+                                    break 'off;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !any_repaired {
+                break;
+            }
+        }
+        if !rem_res.is_zero() {
+            return None;
+        }
+    }
+
+    let mut out_blocks = Vec::new();
+    for (bk, wb) in weights.iter().enumerate() {
+        if poly_bases[bk].is_empty() {
+            continue;
+        }
+        let ldlt = rational_ldlt_polys(&r_mats[bk], &poly_bases[bk], limits)?;
+        if !ldlt.is_empty() {
+            out_blocks.push((wb.step_id, ldlt));
+        }
+    }
+    Some((out_blocks, eq_mults))
+}
+
 /// Build weight blocks for polynomial `boosted` up to degree `sos_deg`.
 fn build_weight_blocks(
     boosted: &Poly,
@@ -913,12 +1356,12 @@ pub fn prove_inequality_sos(
         .map(|(p, &s)| (p.clone(), s))
         .collect();
 
-    // --- UPGRADE A: Automatic Homogenization for linear sum constraints `S = K` (e.g. a+b+c = 1) ---
+    // --- UPGRADE A: Automatic Homogenization for deg-1/deg-2 positive sum constraints `S = K` ---
     if !lifted_any_radical
-        && let Some((s_poly, k_val, eq_step, eq_sign)) =
-            detect_linear_sum_eq(&eq_constraints, limits)
+        && let Some((s_poly, d_eq, k_val, eq_step, eq_sign)) =
+            detect_homog_sum_eq(&eq_constraints, limits)
         && let Some((homog_target, homog_quot)) =
-            homogenize_with_linear_eq(&target_poly, &s_poly, &k_val, &eq_sign, limits)
+            homogenize_with_homog_eq(&target_poly, &s_poly, d_eq, &k_val, &eq_sign, limits)
     {
         // Try solving the homogenized target (often much smaller & cleaner!) with multipliers `1`, `S`, `S^2`.
         let s_pos_step = builder.prove_pos(&s_poly.to_expr()).or_else(|| {

@@ -36,6 +36,11 @@ enum Commands {
     },
     /// Independently replay every saved certificate in a `<suite>_solution.jsonl` file through `verify`.
     Replay { solution_file: PathBuf },
+    /// Run leak-free L1 lemma discovery (zero benchmark access) and save L0-verified lemmas.
+    Discover {
+        #[arg(long, default_value = "library/l1_lemmas.jsonl")]
+        out: PathBuf,
+    },
 }
 
 fn main() -> ExitCode {
@@ -79,6 +84,23 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Commands::Discover { out } => {
+            let lemmas = prover::discover_l1_lemmas(&prover::ProverConfig::default());
+            match prover::save_l1_lemmas(&lemmas, &out) {
+                Ok(()) => {
+                    println!(
+                        "Discovered and L0-verified {} reusable L1 lemmas -> {}",
+                        lemmas.len(),
+                        out.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Discovery error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Commands::Run {
             path,
             threads,

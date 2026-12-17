@@ -3,11 +3,14 @@
 
 pub mod bound_rel;
 pub mod counterexample;
+pub mod discover;
 pub mod sos;
 pub mod strategy;
+pub mod tangent;
 
 pub use bound_rel::{solve_bound, solve_relation};
 pub use counterexample::find_counterexample;
+pub use discover::{L1Lemma, discover_l1_lemmas, save_l1_lemmas};
 pub use strategy::{BoundOutcome, ProverConfig, RelationOutcome, SolveOutcome, Strategy};
 
 use egraph::prove_equality_cert;
@@ -55,7 +58,13 @@ impl Strategy for BaselineStrategy {
             };
         }
 
-        // Step 3: pure-L0 SOS proving (with radical lift, denominator guards, positive-orthant
+        // Step 3: automatic local tangent-line decomposition for separable constrained sums
+        // (1-variable L0 SOS instantiated across all n variables — beats multivariate blowup!).
+        if let Some(cert) = tangent::prove_via_tangent_line(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+
+        // Step 4: pure-L0 SOS proving (with radical lift, denominator guards, positive-orthant
         // product weights, and `(sum x_i)^k` multipliers).
         if let Some(cert) = sos::prove_inequality_sos(
             problem,
@@ -192,6 +201,43 @@ mod tests {
         match BaselineStrategy.solve(&problem, &ProverConfig::default()) {
             SolveOutcome::Proved(cert) => verify_proof(&problem, &cert, PolyLimits::default())?,
             other => panic!("expected radical AM-GM to be proved, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prove_4var_rational_and_radical_via_tangent() -> Result<(), Box<dyn std::error::Error>> {
+        // 4-variable rational sum: a+b+c+d = 4 |- a^2/(1+a) + b^2/(1+b) + c^2/(1+c) + d^2/(1+d) >= 2
+        let p1 = Problem {
+            variables: vec!["a".into(), "b".into(), "c".into(), "d".into()],
+            assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("c > 0")?,
+                parse_relation("d > 0")?,
+                parse_relation("a + b + c + d = 4")?,
+            ],
+            goal: parse_relation("a^2/(1 + a) + b^2/(1 + b) + c^2/(1 + c) + d^2/(1 + d) >= 2")?,
+        };
+        match BaselineStrategy.solve(&p1, &ProverConfig::default()) {
+            SolveOutcome::Proved(cert) => verify_proof(&p1, &cert, PolyLimits::default())?,
+            other => panic!("expected 4-var rational tangent to be proved, got {other:?}"),
+        }
+
+        // 3-variable radical sum: a+b+c = 3 |- sqrt(a) + sqrt(b) + sqrt(c) <= 3
+        let p2 = Problem {
+            variables: vec!["a".into(), "b".into(), "c".into()],
+            assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("c > 0")?,
+                parse_relation("a + b + c = 3")?,
+            ],
+            goal: parse_relation("sqrt(a) + sqrt(b) + sqrt(c) <= 3")?,
+        };
+        match BaselineStrategy.solve(&p2, &ProverConfig::default()) {
+            SolveOutcome::Proved(cert) => verify_proof(&p2, &cert, PolyLimits::default())?,
+            other => panic!("expected 3-var radical tangent to be proved, got {other:?}"),
         }
         Ok(())
     }

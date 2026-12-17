@@ -4,6 +4,7 @@
 pub mod bound_rel;
 pub mod counterexample;
 pub mod discover;
+pub mod l1_apply;
 pub mod sos;
 pub mod strategy;
 pub mod tangent;
@@ -58,9 +59,19 @@ impl Strategy for BaselineStrategy {
             };
         }
 
-        // Step 3: automatic local tangent-line decomposition for separable constrained sums
-        // (1-variable L0 SOS instantiated across all n variables — beats multivariate blowup!).
+        // Step 3: automatic local tangent-line decomposition for separable constrained sums.
         if let Some(cert) = tangent::prove_via_tangent_line(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+
+        // Step 3b: L1 radical upper-bound application (`sqrt(A) <= (A + c^2)/(2c)`) with L0 expansion.
+        if let Some(cert) = l1_apply::prove_radical_sum_via_l1(
+            problem,
+            config.max_multiplier_degree,
+            config.max_sos_degree,
+            config.max_sos_vars,
+            limits,
+        ) {
             return SolveOutcome::Proved(cert);
         }
 
@@ -238,6 +249,41 @@ mod tests {
         match BaselineStrategy.solve(&p2, &ProverConfig::default()) {
             SolveOutcome::Proved(cert) => verify_proof(&p2, &cert, PolyLimits::default())?,
             other => panic!("expected 3-var radical tangent to be proved, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prove_radical_sum_l1_and_deg2_homog() -> Result<(), Box<dyn std::error::Error>> {
+        // L1 radical upper-bound inline expansion: a+b+c=3 |- sqrt(3*a+1)+sqrt(3*b+1)+sqrt(3*c+1) <= 6
+        let p_rad = Problem {
+            variables: vec!["a".into(), "b".into(), "c".into()],
+            assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("c > 0")?,
+                parse_relation("a + b + c = 3")?,
+            ],
+            goal: parse_relation("sqrt(3*a + 1) + sqrt(3*b + 1) + sqrt(3*c + 1) <= 6")?,
+        };
+        let cert_rad = l1_apply::prove_radical_sum_via_l1(&p_rad, 2, 6, 4, PolyLimits::default())
+            .ok_or("expected L1 radical sum proof")?;
+        verify_proof(&p_rad, &cert_rad, PolyLimits::default())?;
+
+        // Degree-2 homogenization: a^2 + b^2 + c^2 = 3 |- a^2*b^2 + b^2*c^2 + c^2*a^2 <= 3
+        let p_d2 = Problem {
+            variables: vec!["a".into(), "b".into(), "c".into()],
+            assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("c > 0")?,
+                parse_relation("a^2 + b^2 + c^2 = 3")?,
+            ],
+            goal: parse_relation("a^2*b^2 + b^2*c^2 + c^2*a^2 <= 3")?,
+        };
+        match BaselineStrategy.solve(&p_d2, &ProverConfig::default()) {
+            SolveOutcome::Proved(cert) => verify_proof(&p_d2, &cert, PolyLimits::default())?,
+            other => panic!("expected deg-2 homogenized inequality to be proved, got {other:?}"),
         }
         Ok(())
     }

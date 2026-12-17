@@ -68,19 +68,23 @@ and **100% independent `bench replay`** verification.
 | **v0.1 Baseline** | `0092e56` | Pure-L0 `clarabel` SDP + rational $LDL^T$ + positive-orthant weights + $(\sum x_i)^k$ | 267 (24.8%) | 91 (13.7%) | 9 | 18 | 50 | 1,460 ms |
 | **v0.2** | `6329481` | Auto-homogenization (`S = K`), non-strict `HomogUnit`, radical conjugate multiplier, boundary witnesses, 512-bit $LDL^T$ guard | 320 (29.8%) | 137 (20.6%) | 57 | 27 | 77 | 365 ms |
 | **Iter 1** | `967a869` | **Leak-free L1 discovery** (`bench discover`: **22 L0-verified lemmas** in `library/l1_lemmas.jsonl`) + automatic univariate tangent-line decomposition (`tangent.rs`) | 324 (30.1%) | 141 (21.2%) | 61 | 29 | 79 | 393 ms |
-| **Iter 2** | *(in progress)* | Strict `>` / `<` L0 margin proofs, cubic conjugate ($L^2+LR+R^2$) & $e_2$ multipliers, triple-product weights, multi-start `bound` optimizer | 326 (30.3%) | 142 (21.4%) | 68 | 30 | 81 | 507 ms |
+| **Iter 2** | `01c1289` | Strict `>` / `<` L0 margin proofs, cubic conjugate ($L^2+LR+R^2$) & $e_2$ multipliers, triple-product weights, multi-start `bound` optimizer | 326 (30.3%) | 142 (21.4%) | 68 | 30 | 81 | 366 ms |
+| **Iter 3** | *(this commit)* | **Exact Facial Reduction at $(1,\dots,1)$** in `sos.rs`, degree-2 homogenization (`a^2+b^2+c^2=K`), **L1 radical upper-bound inline expansion** (`l1_apply.rs`), **grammar-based L1 discovery** (`22 → 104` L0-verified lemmas) | **364 (33.9%)** | **177 (26.6%)** | **82** | **42** | **100** | 440 ms |
 
 ### Leak-Free L1 Discovery Summary (`library/l1_lemmas.jsonl`)
-- **22 reusable L1 lemmas** discovered and proved purely from L0 axioms (zero benchmark access):
-  - 12 two- and three-variable homogeneous/ratio/radical bounds (e.g., $x/y + y/x \ge 2$, $(x+y)/\sqrt{xy} \ge 2$, Nesbitt $\ge 3/2$, AM-HM $\ge 9$, Engel $\ge 1$, cyclic pair ratio $\le 1/2$).
-  - 10 univariate tangent-line bounds on $t > 0$ around $t = 1$ (e.g., $t^2 \ge 2t-1$, $t^3 \ge 3t-2$, $1/t \ge 2-t$, $1/(1+t) \ge 3/4 - t/4$, $t^2/(1+t) \ge 3t/4 - 1/4$, $\sqrt{t} \le (t+1)/2$).
+- **104 reusable L1 lemmas** discovered and proved purely from L0 axioms (zero benchmark access):
+  - **13** general 2-var and 3-var homogeneous/ratio bounds (e.g., $x/y + y/x \ge 2$, Nesbitt $\ge 3/2$, AM-HM $\ge 9$, Engel $\ge 1$, cyclic pair ratio $\le 1/2$).
+  - **10** classic univariate tangent-line bounds on $t > 0$ around $t = 1$.
+  - **55** grammar-enumerated univariate rational tangent bounds $t^p / (a + bt + ct^2)$ on $t > 0$ (exact rational $f(1), f'(1)$ + numerical global sign filter + L0 proof).
+  - **4** grammar-enumerated univariate radical tangent upper bounds $\sqrt{at + b} \le c + \frac{a}{2c}(t-1)$ where $a + b = c^2$.
+  - **22** grammar-enumerated 3-variable symmetric homogeneous ratio bounds $N(x,y,z)/D(x,y,z)$ with discovered exact rational optimum $C^*$ + L0 proof.
 
 ---
 
 ## 5. Next Breakthroughs
 
-1. **Iter 3 (Current Goal)**:
-   - **Facial Reduction** in `sos.rs` (restrict PSD Gram matrices to the exact rational nullspace of equality points $x^*$) to unlock tight boundary-degenerate rational/polynomial inequalities.
-   - **L1 Lemma Application in `prover`**: load `library/l1_lemmas.jsonl` and apply discovered univariate/2-var L1 lemmas (with L0 inline expansion) to reduce complex radical and rational goals.
+1. **Iter 4**:
+   - **Homogeneous 2-var/3-var L1 radical reduction**: apply $\sqrt{XY} \le (X+Y)/2$ with L0 inline expansion to homogeneous radical sums (unlocking `sqrt(a/(b+c))` and cyclic radical inequalities).
+   - **Multi-point Facial Reduction**: extend Facial Reduction beyond $(1,\dots,1)$ to boundary equality points (e.g., $(1,1,0)$ for Schur-type and boundary-tight inequalities).
 2. **Next L0 Minimal Extensions**: `PowerRootLift` ($r^k - A = 0$ for cube/higher roots) and `CaseSplit` ($P \ge 0 \lor -P \ge 0$ for `abs(x)` and WLOG $a \ge b \ge c$).
 3. **Phase 2**: Constants & RCF/PCF symbolic proving (Bauer-Muir, Euler, Creative Telescoping) and AI `Strategy` integration (MCTS / GNN / LLM) trained on `benchmarks/*_solution.jsonl`.

@@ -93,7 +93,7 @@ impl Monomial {
 
 /// Sparse multivariate polynomial over `BigRational`.
 /// Invariant: no zero coefficients are stored.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
 pub struct Poly {
     terms: BTreeMap<Monomial, BigRational>,
 }

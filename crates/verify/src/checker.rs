@@ -521,9 +521,16 @@ pub fn verify_proof(
                     .radical_lifts
                     .get(*idx)
                     .ok_or(VerifyError::InvalidRadicalLift(*idx))?;
-                let rad_poly = Poly::from_expr(&apply_radical_lifts(&lift.radicand, cert), limits)?;
+                let (rad_n, _rad_d, rad_sign) =
+                    checked_rational_form(&lift.radicand, &facts, cert, limits, true)?;
+                let signed_num = match rad_sign {
+                    DenomSign::Pos => rad_n,
+                    DenomSign::Neg => rad_n.neg(),
+                    DenomSign::NonZero => return Err(VerifyError::RadicalNotNonNeg(*idx)),
+                };
                 match get_fact(lift.nonneg_step, step_idx, &facts)? {
-                    Fact::Ge(p) | Fact::Gt(p) if p == &rad_poly => Fact::Ge(Poly::var(&lift.var)),
+                    Fact::Gt(p) if p == &signed_num => Fact::Gt(Poly::var(&lift.var)),
+                    Fact::Ge(p) if p == &signed_num => Fact::Ge(Poly::var(&lift.var)),
                     _ => return Err(VerifyError::RadicalNotNonNeg(*idx)),
                 }
             }
@@ -532,12 +539,18 @@ pub fn verify_proof(
                     .radical_lifts
                     .get(*idx)
                     .ok_or(VerifyError::InvalidRadicalLift(*idx))?;
-                let rad_poly = Poly::from_expr(&apply_radical_lifts(&lift.radicand, cert), limits)?;
+                let (rad_n, rad_d, rad_sign) =
+                    checked_rational_form(&lift.radicand, &facts, cert, limits, true)?;
+                let (signed_num, signed_den) = match rad_sign {
+                    DenomSign::Pos => (rad_n, rad_d),
+                    DenomSign::Neg => (rad_n.neg(), rad_d.neg()),
+                    DenomSign::NonZero => return Err(VerifyError::RadicalNotNonNeg(*idx)),
+                };
                 match get_fact(lift.nonneg_step, step_idx, &facts)? {
-                    Fact::Ge(p) | Fact::Gt(p) if p == &rad_poly => {
+                    Fact::Ge(p) | Fact::Gt(p) if p == &signed_num => {
                         let r = Poly::var(&lift.var);
                         let r_sq = r.mul(&r, limits)?;
-                        Fact::Eq(r_sq.sub(&rad_poly, limits)?)
+                        Fact::Eq(signed_den.mul(&r_sq, limits)?.sub(&signed_num, limits)?)
                     }
                     _ => return Err(VerifyError::RadicalNotNonNeg(*idx)),
                 }

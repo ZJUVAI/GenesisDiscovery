@@ -166,6 +166,105 @@ fn monomial_to_poly(m: &Monomial, limits: PolyLimits) -> Option<Poly> {
     Some(p)
 }
 
+/// Reduce `poly` modulo any single-monomial equality constraint `c1 * M + c0 = 0` (`deg(M) >= 2`, `c0 != 0`),
+/// e.g. `a*b*c - 1 = 0` or `a*b*c*d - 1 = 0`.
+/// Returns `(reduced, ideal_terms)` such that `poly - reduced == sum_i q_i * eq_i` EXACTLY!
+fn reduce_mod_monomial_eqs(
+    poly: &Poly,
+    eq_constraints: &[(Poly, usize)],
+    limits: PolyLimits,
+) -> (Poly, Vec<(Poly, usize)>) {
+    let mut cur = poly.clone();
+    let mut ideal_terms: Vec<(Poly, usize)> = Vec::new();
+
+    for (eq_p, eq_step) in eq_constraints {
+        if eq_p.num_terms() != 2 || eq_p.degree() < 2 {
+            continue;
+        }
+        let Some(c0) = eq_p.terms().get(&Monomial::one()).cloned() else {
+            continue;
+        };
+        if c0.is_zero() {
+            continue;
+        }
+        let Some((m_mon, c1)) = eq_p.terms().iter().find(|(m, _)| **m != Monomial::one()) else {
+            continue;
+        };
+        if c1.is_zero() || m_mon.degree() < 2 {
+            continue;
+        }
+        // `eq_p = c1 * M + c0 = c1 * (M - K)` where `K = -c0 / c1`.
+        let k_val = -&c0 / c1;
+        let mut quot = Poly::zero();
+        let mut changed = true;
+        let mut guard = 0usize;
+        while changed && guard < 16 {
+            changed = false;
+            guard += 1;
+            let mut next_poly = Poly::zero();
+            let mut ok = true;
+            for (tm, tc) in cur.terms() {
+                if let Some(rem_m) = monomial_div(tm, m_mon) {
+                    changed = true;
+                    if let Some(rem_p) = monomial_to_poly(&rem_m, limits) {
+                        let q_add = rem_p.scale(&(tc / c1));
+                        let r_add = rem_p.scale(&(tc * &k_val));
+                        if let (Ok(nq), Ok(np)) =
+                            (quot.add(&q_add, limits), next_poly.add(&r_add, limits))
+                        {
+                            quot = nq;
+                            next_poly = np;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                } else if let Some(tp) = monomial_to_poly(tm, limits) {
+                    if let Ok(np) = next_poly.add(&tp.scale(tc), limits) {
+                        next_poly = np;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                return (poly.clone(), Vec::new());
+            }
+            if changed {
+                cur = next_poly;
+            }
+        }
+        if !quot.is_zero() {
+            ideal_terms.push((quot, *eq_step));
+        }
+    }
+    (cur, ideal_terms)
+}
+
+/// Exact monomial division `a / b`, returning `Some(a / b)` if `b` divides `a`.
+fn monomial_div(a: &Monomial, b: &Monomial) -> Option<Monomial> {
+    let mut out = a.powers().clone();
+    for (v, &eb) in b.powers() {
+        let ea = *out.get(v)?;
+        if ea < eb {
+            return None;
+        }
+        if ea == eb {
+            out.remove(v);
+        } else {
+            out.insert(v.clone(), ea - eb);
+        }
+    }
+    Some(Monomial::from_powers(out))
+}
+
 /// Detect a homogeneous positive sum/product equality constraint `S = K` (`K > 0`) of degree `d_eq` in {1, 2, 3}
 /// (e.g. `a + b + c = 1`, `a^2 + b^2 + c^2 = 3`, `a*b + b*c + c*a = 1`, `a*b*c = 1`).
 /// Returns `(S, d_eq, K, eq_step, sign)` where `eq_poly = sign * (S - K)`.
@@ -1243,7 +1342,17 @@ pub fn prove_inequality_sos(
         if !seen_rad.insert(rad.clone()) {
             continue;
         }
-        let nonneg_step = builder.prove_nonneg(&rad)?;
+        // Guard denominators inside `rad` (e.g., `sqrt((a^2+b^2)/2)` or `sqrt(a/b)`).
+        if !builder.guard_all_denominators(&rad) {
+            return None;
+        }
+        let (rad_n, rad_d) = Poly::rational_from_expr(&rad, limits).ok()?;
+        let rad_n_expr = rad_n.to_expr();
+        let (nonneg_step, is_strict_pos) = if let Some(ps) = builder.prove_pos(&rad_n_expr) {
+            (ps, true)
+        } else {
+            (builder.prove_nonneg(&rad_n_expr)?, false)
+        };
         let fresh_var = format!("__r{lift_idx}");
         let lift_id = builder.radical_lifts.len();
         builder.radical_lifts.push(RadicalLift {
@@ -1254,9 +1363,12 @@ pub fn prove_inequality_sos(
         let r_nonneg = builder.push_step(L0Rule::RadicalNonNeg(lift_id));
         let r_eq = builder.push_step(L0Rule::RadicalEq(lift_id));
         builder.nonneg_steps.insert(Poly::var(&fresh_var), r_nonneg);
-        if let Ok(rad_poly) = Poly::from_expr(&rad, limits)
-            && let Ok(r_sq) = Poly::var(&fresh_var).pow(2, limits)
-            && let Ok(eq_p) = r_sq.sub(&rad_poly, limits)
+        if is_strict_pos {
+            builder.pos_steps.insert(Poly::var(&fresh_var), r_nonneg);
+        }
+        if let Ok(r_sq) = Poly::var(&fresh_var).pow(2, limits)
+            && let Ok(dr_sq) = rad_d.mul(&r_sq, limits)
+            && let Ok(eq_p) = dr_sq.sub(&rad_n, limits)
         {
             builder.eq_steps.insert(eq_p, r_eq);
         }
@@ -1356,6 +1468,44 @@ pub fn prove_inequality_sos(
         .map(|(p, &s)| (p.clone(), s))
         .collect();
 
+    // --- UPGRADE 0: Exact Modulo-Monomial Reduction (e.g. `a*b*c = 1`, `a*b*c*d = 1`) ---
+    // Only collapse when `orig_target_poly` exceeds `max_sos_deg`, so homogeneity of low-degree
+    // polynomials is never destroyed!
+    let orig_target_poly = target_poly.clone();
+    let (reduced_target, mod_ideal_terms) = if target_poly.degree() > max_sos_deg {
+        reduce_mod_monomial_eqs(&target_poly, &eq_constraints, limits)
+    } else {
+        (target_poly.clone(), Vec::new())
+    };
+    let target_poly =
+        if !mod_ideal_terms.is_empty() && reduced_target.degree() < target_poly.degree() {
+            reduced_target
+        } else {
+            target_poly
+        };
+    let active_mod_ideal: Vec<(Expr, usize)> = if target_poly != orig_target_poly {
+        mod_ideal_terms
+            .into_iter()
+            .map(|(q, s)| (q.to_expr(), s))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let wrap_with_mod_ideal = |cert_steps: &mut Vec<L0Rule>, concl: usize| -> usize {
+        if active_mod_ideal.is_empty() {
+            concl
+        } else {
+            let final_id = cert_steps.len();
+            cert_steps.push(L0Rule::PolyIdentity {
+                target: orig_target_poly.to_expr(),
+                base: Some(concl),
+                ideal_terms: active_mod_ideal.clone(),
+            });
+            final_id
+        }
+    };
+
     // --- UPGRADE A: Automatic Homogenization for deg-1/deg-2 positive sum constraints `S = K` ---
     if !lifted_any_radical
         && let Some((s_poly, d_eq, k_val, eq_step, eq_sign)) =
@@ -1387,12 +1537,17 @@ pub fn prove_inequality_sos(
                 h_mults.push((s2, Some(s2_step)));
             }
         }
+        let eff_max_deg = if all_vars.len() <= 2 {
+            max_sos_deg.max(12)
+        } else {
+            max_sos_deg
+        };
         for (mp, ms) in h_mults {
             let Ok(boosted) = homog_target.mul(&mp, limits) else {
                 continue;
             };
             let deg = boosted.degree();
-            if deg > max_sos_deg {
+            if deg > eff_max_deg {
                 continue;
             }
             let (weights, local_steps) = build_weight_blocks(
@@ -1422,12 +1577,13 @@ pub fn prove_inequality_sos(
                     }
                 };
                 // Link back: target_poly - homog_target == homog_quot * eq_poly.
-                let concl = cert_steps.len();
+                let mut concl = cert_steps.len();
                 cert_steps.push(L0Rule::PolyIdentity {
                     target: target_poly.to_expr(),
                     base: Some(homog_id),
                     ideal_terms: vec![(homog_quot.to_expr(), eq_step)],
                 });
+                concl = wrap_with_mod_ideal(&mut cert_steps, concl);
                 let cert = ProofCert {
                     radical_lifts: builder.radical_lifts.clone(),
                     homogenization: homogenization.clone(),
@@ -1653,12 +1809,13 @@ pub fn prove_inequality_sos(
                     cert_steps.push(L0Rule::MulPos(eps_pos, m_step));
                     let sum_gt = cert_steps.len();
                     cert_steps.push(L0Rule::AddNonNeg(shifted_ge, eps_m_gt));
-                    let concl = cert_steps.len();
+                    let mut concl = cert_steps.len();
                     cert_steps.push(L0Rule::PolyIdentity {
                         target: target_poly.to_expr(),
                         base: Some(sum_gt),
                         ideal_terms: vec![],
                     });
+                    concl = wrap_with_mod_ideal(&mut cert_steps, concl);
                     let cert = ProofCert {
                         radical_lifts: builder.radical_lifts.clone(),
                         homogenization: homogenization.clone(),
@@ -1675,6 +1832,11 @@ pub fn prove_inequality_sos(
         return None;
     }
 
+    let eff_max_sos_deg = if all_vars.len() <= 2 {
+        max_sos_deg.max(12)
+    } else {
+        max_sos_deg
+    };
     for (mult_poly, mult_step) in multipliers {
         let boosted = target_poly.mul(&mult_poly, limits).ok()?;
         let base_deg = boosted.degree();
@@ -1683,25 +1845,31 @@ pub fn prove_inequality_sos(
         // (e.g. deg 4) enables quadratic squares in the `1` block.
         if boosted.is_homogeneous().is_none()
             && !base_deg.is_multiple_of(2)
-            && base_deg < max_sos_deg.min(6)
+            && base_deg < eff_max_sos_deg.min(6)
             && !try_degs.contains(&(base_deg + 1))
         {
             try_degs.push(base_deg + 1);
         }
-        // Under equality constraints (e.g. `a*b*c = 1`), allow one degree-2 Putinar lift up to deg 6.
-        if !eq_constraints.is_empty()
+        // Under equality/inequality constraints, allow one degree-2 Putinar lift (tiny for <= 2 vars, up to deg 6 for 3 vars).
+        let putinar_cap = if all_vars.len() <= 2 {
+            eff_max_sos_deg.min(8)
+        } else {
+            max_sos_deg.min(6)
+        };
+        if (!eq_constraints.is_empty() || (all_vars.len() <= 2 && !base_nonneg.is_empty()))
             && all_vars.len() <= 3
             && mult_step.is_none()
-            && base_deg + 2 <= max_sos_deg.min(6)
+            && base_deg + 2 <= putinar_cap
             && !try_degs.contains(&(base_deg + 2))
         {
             try_degs.push(base_deg + 2);
         }
-        if min_eq_deg > base_deg && min_eq_deg <= max_sos_deg && !try_degs.contains(&min_eq_deg) {
+        if min_eq_deg > base_deg && min_eq_deg <= eff_max_sos_deg && !try_degs.contains(&min_eq_deg)
+        {
             try_degs.push(min_eq_deg);
         }
         for sos_deg in try_degs {
-            if sos_deg > max_sos_deg {
+            if sos_deg > eff_max_sos_deg {
                 continue;
             }
             let (weights, local_steps) = build_weight_blocks(
@@ -1736,6 +1904,8 @@ pub fn prove_inequality_sos(
                         div_id
                     }
                 };
+
+                let conclusion = wrap_with_mod_ideal(&mut cert_steps, conclusion);
 
                 let cert = ProofCert {
                     radical_lifts: builder.radical_lifts.clone(),

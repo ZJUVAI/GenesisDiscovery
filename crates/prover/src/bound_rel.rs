@@ -4,7 +4,7 @@
 //! - `relation`: determine exact relation (`=`, `>=`, `<=`, `>`, `<`, or `incomparable`)
 //!   backed by L0 proofs or exact counterexamples.
 
-use crate::counterexample::{find_counterexample, snap_rational};
+use crate::counterexample::find_counterexample;
 use crate::strategy::{BoundOutcome, ProverConfig, RelationOutcome, SolveOutcome, Strategy};
 use expr::{Expr, RelOp, Relation};
 use num_bigint::BigInt;
@@ -29,48 +29,37 @@ pub fn solve_bound(
         };
     }
 
-    // Collect candidate exact constants `C*` by evaluating `lhs` at canonical symmetric/witness points.
+    // Collect candidate exact constants `C*` by evaluating `lhs` at canonical feasible witness points.
     let n = problem.variables.len();
     let mut candidates: Vec<(BigRational, BTreeMap<String, BigRational>)> = Vec::new();
-    let sym_val = if problem
-        .assumptions
-        .iter()
-        .any(|a| a.op == RelOp::Eq && a.to_string().contains("+"))
-    {
-        BigRational::new(BigInt::from(1), BigInt::from(n.max(1) as i64))
-    } else {
-        BigRational::from_integer(BigInt::from(1))
-    };
-    let sym_pt: BTreeMap<String, BigRational> = problem
-        .variables
-        .iter()
-        .map(|v| (v.clone(), sym_val.clone()))
-        .collect();
-    if let Ok(val) = problem.goal.lhs.eval_rational(&sym_pt) {
-        candidates.push((val, sym_pt));
-    }
-
-    // Also evaluate at a few f64 samples to catch non-symmetric infimums.
-    let mut f64_best: Option<f64> = None;
-    for k in 1..=20 {
-        let mut env = BTreeMap::new();
-        for (i, v) in problem.variables.iter().enumerate() {
-            let x = if i == 0 { k as f64 } else { 1.0 };
-            env.insert(v.clone(), x);
+    // Try symmetric point (k/n, ..., k/n) for k = 1, 2, 3, n.
+    for k in [1i64, 2, 3, n.max(1) as i64] {
+        let val = BigRational::new(BigInt::from(k), BigInt::from(n.max(1) as i64));
+        let pt: BTreeMap<String, BigRational> = problem
+            .variables
+            .iter()
+            .map(|v| (v.clone(), val.clone()))
+            .collect();
+        // Check that `pt` satisfies all assumptions exactly!
+        let feasible = problem.assumptions.iter().all(|a| {
+            let (Ok(lv), Ok(rv)) = (a.lhs.eval_rational(&pt), a.rhs.eval_rational(&pt)) else {
+                return false;
+            };
+            match a.op {
+                RelOp::Eq => lv == rv,
+                RelOp::Ge => lv >= rv,
+                RelOp::Gt => lv > rv,
+                RelOp::Le => lv <= rv,
+                RelOp::Lt => lv < rv,
+                RelOp::Ne => lv != rv,
+            }
+        });
+        if feasible
+            && let Ok(c_val) = problem.goal.lhs.eval_rational(&pt)
+            && !candidates.iter().any(|(c, _)| c == &c_val)
+        {
+            candidates.push((c_val, pt));
         }
-        if let Some(val) = problem.goal.lhs.eval_f64(&env) {
-            f64_best = Some(match (f64_best, problem.goal.op) {
-                (None, _) => val,
-                (Some(b), RelOp::Ge | RelOp::Gt) => b.min(val),
-                (Some(b), _) => b.max(val),
-            });
-        }
-    }
-    if let Some(b) = f64_best
-        && let Some(r) = snap_rational(b, 100)
-        && !candidates.iter().any(|(c, _)| c == &r)
-    {
-        candidates.push((r, BTreeMap::new()));
     }
 
     for (cand, witness) in candidates {
@@ -89,7 +78,7 @@ pub fn solve_bound(
             return BoundOutcome {
                 constant: Some(cand),
                 proof: Some(cert),
-                witness: (!witness.is_empty()).then_some(witness),
+                witness: Some(witness),
                 evidence: EvidenceLevel::Proved,
                 reason: None,
             };

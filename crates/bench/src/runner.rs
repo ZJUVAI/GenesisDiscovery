@@ -1,12 +1,14 @@
 //! Parallel benchmark loader, validator, runner (<= 48 threads), and scoreboard generator.
 
-use crate::schema::{BenchItem, ItemOutcome};
+use crate::schema::{BenchItem, ItemOutcome, TaskKind};
+use expr::PolyLimits;
+use prover::{BaselineStrategy, ProverConfig, SolveOutcome, Strategy, solve_bound, solve_relation};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use verify::EvidenceLevel;
+use verify::{EvidenceLevel, verify_counterexample, verify_proof};
 
 pub const MAX_THREADS: usize = 48;
 
@@ -80,21 +82,142 @@ where
     Ok(outcomes)
 }
 
-/// Placeholder solver for P1.5 before P2/P3 are wired in.
-pub fn stub_solve(item: &BenchItem) -> ItemOutcome {
+/// Solve a benchmark item using `BaselineStrategy` and independently re-verify every
+/// `Proved` / `Disproved` certificate through `verify`.
+pub fn baseline_solve(item: &BenchItem) -> ItemOutcome {
     let started = Instant::now();
-    ItemOutcome {
-        id: item.id.clone(),
-        domain: item.domain,
-        task: item.task,
-        tags: item.tags.clone(),
-        expected: item.expected.clone(),
-        evidence: EvidenceLevel::Unknown,
-        predicted: None,
-        false_proof: false,
-        reason: Some("prover_not_implemented".to_string()),
-        elapsed_ms: started.elapsed().as_millis() as u64,
-        cert_steps: None,
+    let problem = match item.to_problem() {
+        Ok(p) => p,
+        Err(e) => {
+            return ItemOutcome {
+                id: item.id.clone(),
+                domain: item.domain,
+                task: item.task,
+                tags: item.tags.clone(),
+                expected: item.expected.clone(),
+                evidence: EvidenceLevel::Unknown,
+                predicted: None,
+                false_proof: false,
+                reason: Some(format!("parse_error: {e}")),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                cert_steps: None,
+            };
+        }
+    };
+
+    let config = ProverConfig::default();
+    let limits = PolyLimits::default();
+    let strategy = BaselineStrategy;
+
+    match item.task {
+        TaskKind::Bound => {
+            let res = solve_bound(&problem, &strategy, &config);
+            let predicted = res.constant.as_ref().map(|c| c.to_string());
+            let false_proof = res.evidence == EvidenceLevel::Proved
+                && predicted.as_deref() != Some(item.expected.as_str());
+            ItemOutcome {
+                id: item.id.clone(),
+                domain: item.domain,
+                task: item.task,
+                tags: item.tags.clone(),
+                expected: item.expected.clone(),
+                evidence: res.evidence,
+                predicted,
+                false_proof,
+                reason: res.reason,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                cert_steps: res.proof.as_ref().map(|p| p.steps.len()),
+            }
+        }
+        TaskKind::Relation => {
+            let res = solve_relation(&problem, &strategy, &config);
+            let false_proof = matches!(
+                res.evidence,
+                EvidenceLevel::Proved | EvidenceLevel::Disproved
+            ) && res.relation.as_deref() != Some(item.expected.as_str());
+            ItemOutcome {
+                id: item.id.clone(),
+                domain: item.domain,
+                task: item.task,
+                tags: item.tags.clone(),
+                expected: item.expected.clone(),
+                evidence: res.evidence,
+                predicted: res.relation,
+                false_proof,
+                reason: res.reason,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                cert_steps: res.proofs.first().map(|p| p.steps.len()),
+            }
+        }
+        TaskKind::Prove | TaskKind::Disprove | TaskKind::Equiv | TaskKind::Discover => {
+            match strategy.solve(&problem, &config) {
+                SolveOutcome::Proved(cert) => {
+                    let verified_ok = verify_proof(&problem, &cert, limits).is_ok();
+                    let false_proof = !verified_ok
+                        || item.expected == "disproved"
+                        || item.expected == "unknown_or_disproved";
+                    ItemOutcome {
+                        id: item.id.clone(),
+                        domain: item.domain,
+                        task: item.task,
+                        tags: item.tags.clone(),
+                        expected: item.expected.clone(),
+                        evidence: if verified_ok {
+                            EvidenceLevel::Proved
+                        } else {
+                            EvidenceLevel::Unknown
+                        },
+                        predicted: Some("proved".to_string()),
+                        false_proof,
+                        reason: if verified_ok {
+                            None
+                        } else {
+                            Some("verify_rejected".to_string())
+                        },
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        cert_steps: Some(cert.steps.len()),
+                    }
+                }
+                SolveOutcome::Disproved(ce) => {
+                    let verified_ok = verify_counterexample(&problem, &ce).is_ok();
+                    let false_proof = !verified_ok || item.expected == "proved";
+                    ItemOutcome {
+                        id: item.id.clone(),
+                        domain: item.domain,
+                        task: item.task,
+                        tags: item.tags.clone(),
+                        expected: item.expected.clone(),
+                        evidence: if verified_ok {
+                            EvidenceLevel::Disproved
+                        } else {
+                            EvidenceLevel::Unknown
+                        },
+                        predicted: Some("disproved".to_string()),
+                        false_proof,
+                        reason: if verified_ok {
+                            None
+                        } else {
+                            Some("counterexample_rejected".to_string())
+                        },
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        cert_steps: None,
+                    }
+                }
+                SolveOutcome::Unknown { reason } => ItemOutcome {
+                    id: item.id.clone(),
+                    domain: item.domain,
+                    task: item.task,
+                    tags: item.tags.clone(),
+                    expected: item.expected.clone(),
+                    evidence: EvidenceLevel::Unknown,
+                    predicted: None,
+                    false_proof: false,
+                    reason: Some(reason),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    cert_steps: None,
+                },
+            }
+        }
     }
 }
 

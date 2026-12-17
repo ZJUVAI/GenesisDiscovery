@@ -78,7 +78,7 @@ fn main() -> ExitCode {
                 eprintln!("Validation error: {e}");
                 return ExitCode::FAILURE;
             }
-            let outcomes = match runner::run_benchmark(&items, threads, runner::stub_solve) {
+            let outcomes = match runner::run_benchmark(&items, threads, runner::baseline_solve) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("Run error: {e}");

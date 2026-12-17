@@ -110,6 +110,15 @@ impl Strategy for BaselineStrategy {
         ) {
             return SolveOutcome::Proved(cert);
         }
+        if let Some(cert) = cauchy::prove_via_complement_titu(
+            problem,
+            config.max_multiplier_degree,
+            config.max_sos_degree,
+            config.max_sos_vars,
+            limits,
+        ) {
+            return SolveOutcome::Proved(cert);
+        }
         if let Some(cert) = cauchy::prove_radical_sum_via_cauchy(
             problem,
             config.max_multiplier_degree,
@@ -446,6 +455,23 @@ mod tests {
         match BaselineStrategy.solve(&p_rad_cs, &ProverConfig::default()) {
             SolveOutcome::Proved(cert) => verify_proof(&p_rad_cs, &cert, PolyLimits::default())?,
             other => panic!("expected radical Cauchy-Schwarz to be proved, got {other:?}"),
+        }
+
+        // Pure-L0 Complement Titu: `a^2/(a^2+b*c) + b^2/(b^2+c*a) + c^2/(c^2+a*b) <= (a+b+c)^2/(2*(a*b+b*c+c*a))`!
+        let p_comp = Problem {
+            variables: vec!["a".into(), "b".into(), "c".into()],
+            assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("c > 0")?,
+            ],
+            goal: parse_relation(
+                "a^2/(a^2 + b*c) + b^2/(b^2 + c*a) + c^2/(c^2 + a*b) <= (a + b + c)^2/(2*(a*b + b*c + c*a))",
+            )?,
+        };
+        match BaselineStrategy.solve(&p_comp, &ProverConfig::default()) {
+            SolveOutcome::Proved(cert) => verify_proof(&p_comp, &cert, PolyLimits::default())?,
+            other => panic!("expected complement Titu inequality to be proved, got {other:?}"),
         }
         Ok(())
     }

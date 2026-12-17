@@ -100,8 +100,17 @@ impl Strategy for BaselineStrategy {
             return SolveOutcome::Proved(cert);
         }
 
-        // Step 3d: pure-L0 Titu / Cauchy-Schwarz Engel-form reduction for rational sums.
+        // Step 3d: pure-L0 Titu / Cauchy-Schwarz Engel-form reduction for rational & radical sums.
         if let Some(cert) = cauchy::prove_via_titu_cauchy(
+            problem,
+            config.max_multiplier_degree,
+            config.max_sos_degree,
+            config.max_sos_vars,
+            limits,
+        ) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = cauchy::prove_radical_sum_via_cauchy(
             problem,
             config.max_multiplier_degree,
             config.max_sos_degree,
@@ -421,6 +430,22 @@ mod tests {
         match BaselineStrategy.solve(&p_deg7, &ProverConfig::default()) {
             SolveOutcome::Proved(cert) => verify_proof(&p_deg7, &cert, PolyLimits::default())?,
             other => panic!("expected deg-7 cyclic rational to be proved, got {other:?}"),
+        }
+
+        // Pure-L0 radical Cauchy-Schwarz: `a >= 0, b >= 0, c >= 0, a+b+c = 1 |- sqrt(a) + sqrt(b) + sqrt(c) <= sqrt(3)`!
+        let p_rad_cs = Problem {
+            variables: vec!["a".into(), "b".into(), "c".into()],
+            assumptions: vec![
+                parse_relation("a >= 0")?,
+                parse_relation("b >= 0")?,
+                parse_relation("c >= 0")?,
+                parse_relation("a + b + c = 1")?,
+            ],
+            goal: parse_relation("sqrt(a) + sqrt(b) + sqrt(c) <= sqrt(3)")?,
+        };
+        match BaselineStrategy.solve(&p_rad_cs, &ProverConfig::default()) {
+            SolveOutcome::Proved(cert) => verify_proof(&p_rad_cs, &cert, PolyLimits::default())?,
+            other => panic!("expected radical Cauchy-Schwarz to be proved, got {other:?}"),
         }
         Ok(())
     }

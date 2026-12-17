@@ -14,10 +14,11 @@ use crate::subst::prove_via_prod_one_param;
 use egraph::CertBuilder;
 use expr::{Expr, Poly, PolyLimits, RelOp, Relation};
 use num_rational::BigRational;
-use num_traits::Signed;
-use verify::{L0Rule, Problem, ProofCert, verify_proof};
+use num_traits::{One, Signed, Zero};
+use std::collections::{BTreeMap, BTreeSet};
+use verify::{L0Rule, Problem, ProofCert, RadicalLift, verify_proof};
 
-/// Attempt to prove a rational sum inequality `sum_i (N_i / D_i) >= R` (or `<=`) via
+/// Attempt to prove a rational sum inequality `sum_i (N_i / D_i) >= R` (or `>`, `<=`, `<`) via
 /// pure-L0 Titu / Cauchy-Schwarz Engel reduction.
 pub fn prove_via_titu_cauchy(
     problem: &Problem,
@@ -26,7 +27,10 @@ pub fn prove_via_titu_cauchy(
     max_sos_vars: usize,
     limits: PolyLimits,
 ) -> Option<ProofCert> {
-    if !matches!(problem.goal.op, RelOp::Ge | RelOp::Le) {
+    if !matches!(
+        problem.goal.op,
+        RelOp::Ge | RelOp::Gt | RelOp::Le | RelOp::Lt
+    ) {
         return None;
     }
     if problem.goal.lhs.has_transcendental()
@@ -37,10 +41,11 @@ pub fn prove_via_titu_cauchy(
         return None;
     }
 
-    // Identify the sum side (`sum_side >= other_side`).
+    let is_strict = matches!(problem.goal.op, RelOp::Gt | RelOp::Lt);
+    // Identify the sum side (`sum_side >= other_side` or `sum_side > other_side`).
     let (sum_side, other_side, sum_on_lhs) = match problem.goal.op {
-        RelOp::Ge => (&problem.goal.lhs, &problem.goal.rhs, true),
-        RelOp::Le => (&problem.goal.rhs, &problem.goal.lhs, false),
+        RelOp::Ge | RelOp::Gt => (&problem.goal.lhs, &problem.goal.rhs, true),
+        RelOp::Le | RelOp::Lt => (&problem.goal.rhs, &problem.goal.lhs, false),
         _ => return None,
     };
 
@@ -109,6 +114,28 @@ pub fn prove_via_titu_cauchy(
         }
     }
 
+    // Candidate 3: Variable-weighted Titu (`W_i = v_i`) when `k == problem.variables.len()` and `all_sq`.
+    // E.g., `1/(a*(a+b)) = a^2 / (a^3*(a+b))` or `1/D_i = v_i^2 / (v_i^2 * D_i)`.
+    if all_sq && k == problem.variables.len() && k <= 4 {
+        let mut w_cand = Vec::with_capacity(k);
+        let mut ok = true;
+        for (i, (n_p, d_p)) in fracs.iter().enumerate() {
+            if let Some(root_p) = exact_poly_sqrt(n_p, limits)
+                && let Ok(w_p) = Poly::var(&problem.variables[i]).mul(&root_p, limits)
+                && let Ok(w_sq) = Poly::var(&problem.variables[i]).pow(2, limits)
+                && let Ok(q_p) = d_p.mul(&w_sq, limits)
+            {
+                w_cand.push((w_p, q_p, w_sq));
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            candidates.push(w_cand);
+        }
+    }
+
     for cand in candidates {
         if let Some(cert) = try_titu_candidate(
             problem,
@@ -116,6 +143,7 @@ pub fn prove_via_titu_cauchy(
             &cand,
             other_side,
             sum_on_lhs,
+            is_strict,
             max_mult_deg,
             max_sos_deg,
             max_sos_vars,
@@ -134,6 +162,7 @@ fn try_titu_candidate(
     cand: &[(Poly, Poly, Poly)],
     other_side: &Expr,
     sum_on_lhs: bool,
+    is_strict: bool,
     max_mult_deg: u32,
     max_sos_deg: u32,
     max_sos_vars: usize,
@@ -150,19 +179,19 @@ fn try_titu_candidate(
         return None;
     }
 
-    // Build reduced single-denominator problem: `(sum P_i)^2 / (sum Q_i) >= other_side`.
+    // Build reduced single-denominator problem: `(sum P_i)^2 / (sum Q_i) >= other_side` (or `>`).
     let sum_p_sq_expr = Expr::mk_pow(sum_p.to_expr(), Expr::int(2));
     let reduced_lhs = Expr::mk_div(sum_p_sq_expr, sum_q.to_expr());
     let reduced_goal = if sum_on_lhs {
         Relation {
             lhs: reduced_lhs,
-            op: RelOp::Ge,
+            op: if is_strict { RelOp::Gt } else { RelOp::Ge },
             rhs: other_side.clone(),
         }
     } else {
         Relation {
             lhs: other_side.clone(),
-            op: RelOp::Le,
+            op: if is_strict { RelOp::Lt } else { RelOp::Le },
             rhs: reduced_lhs,
         }
     };
@@ -276,9 +305,13 @@ fn try_titu_candidate(
         builder.push_step(shift_rule(rule, offset));
     }
     let reduced_concl = reduced_cert.conclusion + offset;
-    let scaled_reduced = builder.push_step(L0Rule::MulNonNeg(prod_q_pos, reduced_concl));
+    let scaled_reduced = if is_strict {
+        builder.push_step(L0Rule::MulPos(prod_q_pos, reduced_concl))
+    } else {
+        builder.push_step(L0Rule::MulNonNeg(prod_q_pos, reduced_concl))
+    };
 
-    // Combine: `titu_total + scaled_reduced >= 0` equals `(sum Q_i) * (prod extra_i) * target_poly`!
+    // Combine: `titu_total + scaled_reduced >= 0` (or `> 0`) equals `(sum Q_i) * (prod extra_i) * target_poly`!
     let combined = builder.push_step(L0Rule::AddNonNeg(titu_total, scaled_reduced));
 
     // Build exact divisor `div_poly = sum_q * prod(extra_i)` and its strict positivity proof `div_pos`!
@@ -300,8 +333,8 @@ fn try_titu_candidate(
         .sub(&nr.mul(&dl, limits).ok()?, limits)
         .ok()?;
     let target_poly = match problem.goal.op {
-        RelOp::Ge => raw_diff,
-        RelOp::Le => raw_diff.neg(),
+        RelOp::Ge | RelOp::Gt => raw_diff,
+        RelOp::Le | RelOp::Lt => raw_diff.neg(),
         _ => return None,
     };
 
@@ -331,6 +364,349 @@ fn try_titu_candidate(
         return Some(cert);
     }
     None
+}
+
+/// Pure-L0 Cauchy-Schwarz for square-root sums:
+/// Proves `sum_i (c_i * sqrt(A_i)) <= R` (or `< R`, or `R >= sum_i ...`) where `c_i > 0` are
+/// rationals and `R` is either radical-free OR `c_R * sqrt(B)` (e.g., `sqrt(3)`, `sqrt(2*(a+b))`).
+/// Reduces to the radical-free inequality `R^2 >= (sum c_i^2) * (sum A_i)`, then inline-expands
+/// `(sum c_i^2)*(sum A_i) - (sum c_i r_i)^2 = sum_{i<j} (c_i r_j - c_j r_i)^2 - (sum c_i^2)*sum(r_i^2 - A_i) >= 0`
+/// and divides out `R + sum c_i r_i > 0` via `DivPosFactor`.
+pub fn prove_radical_sum_via_cauchy(
+    problem: &Problem,
+    max_mult_deg: u32,
+    max_sos_deg: u32,
+    max_sos_vars: usize,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    if !matches!(
+        problem.goal.op,
+        RelOp::Le | RelOp::Lt | RelOp::Ge | RelOp::Gt
+    ) {
+        return None;
+    }
+    if problem.goal.lhs.has_transcendental() || problem.goal.rhs.has_transcendental() {
+        return None;
+    }
+
+    let is_strict = matches!(problem.goal.op, RelOp::Lt | RelOp::Gt);
+    let (rad_side, other_side, rad_on_lhs) = match problem.goal.op {
+        RelOp::Le | RelOp::Lt if problem.goal.lhs.has_radicals() => {
+            (&problem.goal.lhs, &problem.goal.rhs, true)
+        }
+        RelOp::Ge | RelOp::Gt if problem.goal.rhs.has_radicals() => {
+            (&problem.goal.rhs, &problem.goal.lhs, false)
+        }
+        _ => return None,
+    };
+
+    if !rad_side.denominators().is_empty() {
+        return None;
+    }
+
+    let mut raw_terms = Vec::new();
+    flatten_add(rad_side, &mut raw_terms);
+    let k = raw_terms.len();
+    if !(2..=6).contains(&k) {
+        return None;
+    }
+
+    let mut rad_terms: Vec<(BigRational, Expr)> = Vec::with_capacity(k);
+    let mut sum_c_sq = BigRational::zero();
+    for t in &raw_terms {
+        let (c, rad) = extract_pos_coeff_sqrt_local(t)?;
+        if !rad.denominators().is_empty() {
+            return None;
+        }
+        sum_c_sq += &c * &c;
+        rad_terms.push((c, rad));
+    }
+
+    // Parse `other_side` (`R`): either radical-free or `c_R * sqrt(B)`.
+    let (r_sq_expr, rhs_rad): (Expr, Option<(BigRational, Expr)>) = if !other_side.has_radicals() {
+        (Expr::mk_pow(other_side.clone(), Expr::int(2)), None)
+    } else {
+        let (cr, br) = extract_pos_coeff_sqrt_local(other_side)?;
+        if !br.denominators().is_empty() {
+            return None;
+        }
+        (
+            Expr::mk_mul(Expr::Num(&cr * &cr), br.clone()),
+            Some((cr, br)),
+        )
+    };
+
+    // Build reduced radical-free problem: `R^2 >= sum_c_sq * sum(A_i)` (or `>`).
+    let sum_a_expr = rad_terms
+        .iter()
+        .map(|(_, a)| a.clone())
+        .reduce(Expr::mk_add)?;
+    let scaled_sum_a = Expr::mk_mul(Expr::Num(sum_c_sq.clone()), sum_a_expr);
+    let reduced_goal = if rad_on_lhs {
+        Relation {
+            lhs: scaled_sum_a,
+            op: if is_strict { RelOp::Lt } else { RelOp::Le },
+            rhs: r_sq_expr,
+        }
+    } else {
+        Relation {
+            lhs: r_sq_expr,
+            op: if is_strict { RelOp::Gt } else { RelOp::Ge },
+            rhs: scaled_sum_a,
+        }
+    };
+    let reduced_prob = Problem {
+        variables: problem.variables.clone(),
+        assumptions: problem.assumptions.clone(),
+        goal: reduced_goal,
+    };
+
+    if !quick_numeric_check(&reduced_prob) {
+        return None;
+    }
+
+    let reduced_cert = prove_inequality_sos(
+        &reduced_prob,
+        max_mult_deg,
+        max_sos_deg,
+        max_sos_vars,
+        limits,
+    )
+    .or_else(|| {
+        prove_via_prod_one_param(
+            &reduced_prob,
+            max_mult_deg,
+            max_sos_deg,
+            max_sos_vars,
+            limits,
+        )
+    })?;
+    if !reduced_cert.radical_lifts.is_empty() {
+        return None;
+    }
+
+    // Build combined pure-L0 certificate!
+    let mut builder = CertBuilder::new(limits);
+    builder.seed_assumptions(problem);
+
+    // If `reduced_cert` used `HomogUnit`, adopt the same homogenization so `scale_sum = 1 > 0`!
+    let homogenization = reduced_cert.homogenization.clone();
+    if let Some(ref h) = homogenization
+        && let Ok(sp) = Poly::from_expr(&h.scale_sum, limits)
+    {
+        let h_step = builder.push_step(L0Rule::HomogUnit);
+        let one_pos = builder.push_step(L0Rule::ConstPos(BigRational::one()));
+        let sum_pos = builder.push_step(L0Rule::PolyIdentity {
+            target: h.scale_sum.clone(),
+            base: Some(one_pos),
+            ideal_terms: vec![(Expr::int(1), h_step)],
+        });
+        builder.pos_steps.insert(sp, sum_pos);
+    }
+
+    // Lift all LHS radicands `A_i` -> `__cr{i}`.
+    let mut rad_lift_map: BTreeMap<Expr, (String, usize, usize)> = BTreeMap::new(); // rad -> (var, r_nn_step, r_eq_step)
+    let mut seen = BTreeSet::new();
+    let mut l_cnt = 0usize;
+    for (_, rad) in &rad_terms {
+        if !seen.insert(rad.clone()) {
+            continue;
+        }
+        let (nn_step, is_pos) = if let Some(ps) = builder.prove_pos(rad) {
+            (ps, true)
+        } else {
+            (builder.prove_nonneg(rad)?, false)
+        };
+        let v = format!("__cr{l_cnt}");
+        l_cnt += 1;
+        let lidx = builder.radical_lifts.len();
+        builder.radical_lifts.push(RadicalLift {
+            var: v.clone(),
+            radicand: rad.clone(),
+            nonneg_step: nn_step,
+            degree: 2,
+        });
+        let r_nn = builder.push_step(L0Rule::RadicalNonNeg(lidx));
+        let r_eq = builder.push_step(L0Rule::RadicalEq(lidx));
+        builder.nonneg_steps.insert(Poly::var(&v), r_nn);
+        if is_pos {
+            builder.pos_steps.insert(Poly::var(&v), r_nn);
+        }
+        rad_lift_map.insert(rad.clone(), (v, r_nn, r_eq));
+    }
+
+    // Lift RHS radical `B` -> `__cr_rhs` if present.
+    let rhs_lifted: (Expr, Option<(BigRational, usize)>) = if let Some((ref cr, ref br)) = rhs_rad {
+        let (v, _, r_eq) = if let Some(existing) = rad_lift_map.get(br) {
+            existing.clone()
+        } else {
+            let (nn_step, is_pos) = if let Some(ps) = builder.prove_pos(br) {
+                (ps, true)
+            } else {
+                (builder.prove_nonneg(br)?, false)
+            };
+            let v = format!("__cr{l_cnt}");
+            let lidx = builder.radical_lifts.len();
+            builder.radical_lifts.push(RadicalLift {
+                var: v.clone(),
+                radicand: br.clone(),
+                nonneg_step: nn_step,
+                degree: 2,
+            });
+            let r_nn = builder.push_step(L0Rule::RadicalNonNeg(lidx));
+            let r_eq = builder.push_step(L0Rule::RadicalEq(lidx));
+            builder.nonneg_steps.insert(Poly::var(&v), r_nn);
+            if is_pos {
+                builder.pos_steps.insert(Poly::var(&v), r_nn);
+            }
+            rad_lift_map.insert(br.clone(), (v.clone(), r_nn, r_eq));
+            (v, r_nn, r_eq)
+        };
+        let rhs_e = if cr.is_one() {
+            Expr::Var(v)
+        } else {
+            Expr::mk_mul(Expr::Num(cr.clone()), Expr::Var(v))
+        };
+        (rhs_e, Some((cr.clone(), r_eq)))
+    } else {
+        (other_side.clone(), None)
+    };
+
+    if !builder.guard_all_denominators(other_side) {
+        return None;
+    }
+
+    // Prove `D_other * R + D_other * sum(c_i * r_i) > 0` (the conjugate divisor)!
+    let (r_num, d_other) = Poly::rational_from_expr(&rhs_lifted.0, limits).ok()?;
+    let d_other_pos = if d_other == Poly::one() {
+        None
+    } else {
+        Some(builder.prove_pos(&d_other.to_expr())?)
+    };
+
+    // Build `sum_cr_expr = sum(c_i * r_i)`.
+    let mut sum_cr_poly = Poly::zero();
+    for (ci, rad) in &rad_terms {
+        let (v, _, _) = &rad_lift_map[rad];
+        sum_cr_poly = sum_cr_poly.add(&Poly::var(v).scale(ci), limits).ok()?;
+    }
+    let conj_poly = r_num
+        .add(&d_other.mul(&sum_cr_poly, limits).ok()?, limits)
+        .ok()?;
+    let conj_pos = builder.prove_pos(&conj_poly.to_expr())?;
+
+    // Inline-expand Cauchy-Schwarz:
+    // `sum_{i<j} (c_i * r_j - c_j * r_i)^2 >= 0`, then subtract `sum_c_sq * sum(r_i^2 - A_i)`!
+    let mut cs_sq_sum: Option<usize> = None;
+    for i in 0..k {
+        for j in (i + 1)..k {
+            let (vi, _, _) = &rad_lift_map[&rad_terms[i].1];
+            let (vj, _, _) = &rad_lift_map[&rad_terms[j].1];
+            let diff_ij = Expr::mk_sub(
+                Expr::mk_mul(Expr::Num(rad_terms[i].0.clone()), Expr::Var(vj.clone())),
+                Expr::mk_mul(Expr::Num(rad_terms[j].0.clone()), Expr::Var(vi.clone())),
+            );
+            let sq = builder.push_step(L0Rule::SquareNonNeg(diff_ij));
+            cs_sq_sum = Some(match cs_sq_sum {
+                None => sq,
+                Some(prev) => builder.push_step(L0Rule::AddNonNeg(prev, sq)),
+            });
+        }
+    }
+    let cs_sq_base = cs_sq_sum?;
+    let mut cs_ideal: Vec<(Expr, usize)> = Vec::new();
+    for (_, rad) in &rad_terms {
+        let (_, _, r_eq) = rad_lift_map[rad];
+        cs_ideal.push((Expr::Num(-sum_c_sq.clone()), r_eq));
+    }
+    let sum_a_poly = rad_terms
+        .iter()
+        .map(|(_, a)| Poly::from_expr(a, limits).ok())
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .try_fold(Poly::zero(), |acc, p| acc.add(&p, limits).ok())?;
+    let cs_target_poly = sum_a_poly
+        .scale(&sum_c_sq)
+        .sub(&sum_cr_poly.mul(&sum_cr_poly, limits).ok()?, limits)
+        .ok()?;
+    let cs_ge = builder.push_step(L0Rule::PolyIdentity {
+        target: cs_target_poly.to_expr(),
+        base: Some(cs_sq_base),
+        ideal_terms: cs_ideal,
+    });
+
+    // Multiply `cs_ge` by `d_other^2 > 0` so it matches the denominator of `R^2` (`d_other^2`)!
+    let mut scaled_cs = cs_ge;
+    if let Some(dp) = d_other_pos {
+        let dp2 = builder.push_step(L0Rule::MulPos(dp, dp));
+        scaled_cs = builder.push_step(L0Rule::MulNonNeg(dp2, scaled_cs));
+    }
+
+    // Splice `reduced_cert.steps` into `builder` (proves `d_other^2 * (R^2 - sum_c_sq * sum A_i) >= 0` or `> 0`)!
+    let offset = builder.steps.len();
+    for rule in &reduced_cert.steps {
+        builder.push_step(shift_rule(rule, offset));
+    }
+    let reduced_concl = reduced_cert.conclusion + offset;
+
+    let combined = builder.push_step(L0Rule::AddNonNeg(reduced_concl, scaled_cs));
+
+    // Link to `conj_poly * target_poly` (including `c_R^2 * (r_rhs^2 - B)` if RHS was a radical)!
+    let target_poly = r_num
+        .sub(&d_other.mul(&sum_cr_poly, limits).ok()?, limits)
+        .ok()?;
+    let expected_prod = conj_poly.mul(&target_poly, limits).ok()?;
+    let rhs_ideal = if let Some((cr, r_eq)) = rhs_lifted.1 {
+        vec![(Expr::Num(&cr * &cr), r_eq)]
+    } else {
+        vec![]
+    };
+    let prod_step = builder.push_step(L0Rule::PolyIdentity {
+        target: expected_prod.to_expr(),
+        base: Some(combined),
+        ideal_terms: rhs_ideal,
+    });
+    let concl = builder.push_step(L0Rule::DivPosFactor {
+        product_step: prod_step,
+        pos_factor_step: conj_pos,
+        quotient: target_poly.to_expr(),
+    });
+    let cert = ProofCert {
+        radical_lifts: builder.radical_lifts,
+        homogenization,
+        steps: builder.steps,
+        denom_guards: builder.denom_guards,
+        conclusion: concl,
+    };
+    if verify_proof(problem, &cert, limits).is_ok() {
+        return Some(cert);
+    }
+    None
+}
+
+fn extract_pos_coeff_sqrt_local(e: &Expr) -> Option<(BigRational, Expr)> {
+    match e {
+        Expr::Call(name, args) if name == "sqrt" && args.len() == 1 && !args[0].has_radicals() => {
+            Some((BigRational::one(), args[0].clone()))
+        }
+        Expr::Mul(a, b) => {
+            let empty = BTreeMap::new();
+            if let Ok(c) = a.eval_rational(&empty)
+                && c.is_positive()
+                && let Some((c2, rad)) = extract_pos_coeff_sqrt_local(b)
+            {
+                return Some((c * c2, rad));
+            }
+            if let Ok(c) = b.eval_rational(&empty)
+                && c.is_positive()
+                && let Some((c2, rad)) = extract_pos_coeff_sqrt_local(a)
+            {
+                return Some((c * c2, rad));
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 /// Exact square root of a single-term polynomial `c * m^2` (e.g., `1`, `4`, `a^2`, `9*x^2*y^4`).

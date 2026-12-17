@@ -712,7 +712,27 @@ fn extract_exact_rational_sos(
             }
         }
         if !rem_res.is_zero() {
-            return None;
+            let poly_bases: Vec<Vec<Poly>> = weights
+                .iter()
+                .map(|wb| {
+                    wb.basis
+                        .iter()
+                        .map(|m| monomial_to_poly(m, limits))
+                        .collect::<Option<Vec<_>>>()
+                })
+                .collect::<Option<Vec<_>>>()?;
+            if !exact_linear_repair_residual(
+                &rem_res,
+                weights,
+                &poly_bases,
+                eq_constraints,
+                eq_bases,
+                &mut q_mats,
+                &mut eq_mults,
+                limits,
+            ) {
+                return None;
+            }
         }
     }
 
@@ -724,6 +744,201 @@ fn extract_exact_rational_sos(
         }
     }
     Some((out_blocks, eq_mults))
+}
+
+/// Exact Rational Linear Projection (Peyrl-Parrilo repair):
+/// Solves `A * delta = rem_res` in exact `BigRational` arithmetic via pivoted Gaussian elimination
+/// with a 512-bit `BigInt` guard, prioritizing free equality multipliers `h_e` first, then
+/// strictly positive diagonal Gram entries `Q[i][i] > 0`, then interior off-diagonal entries.
+#[allow(clippy::too_many_arguments)]
+fn exact_linear_repair_residual(
+    rem_res: &Poly,
+    weights: &[WeightBlock],
+    poly_bases: &[Vec<Poly>],
+    eq_constraints: &[(Poly, usize)],
+    eq_bases: &[Vec<Monomial>],
+    q_mats: &mut [Vec<Vec<BigRational>>],
+    eq_mults: &mut Vec<(Poly, usize)>,
+    limits: PolyLimits,
+) -> bool {
+    enum ColKind {
+        Eq(usize, Monomial),
+        Diag(usize, usize),
+        OffDiag(usize, usize, usize),
+    }
+
+    let mut cols: Vec<(ColKind, Poly)> = Vec::new();
+    const MAX_COLS: usize = 256;
+    const MAX_ROWS: usize = 80;
+
+    // Priority 1: Free equality multiplier columns (zero PSD risk!).
+    'eq_loop: for (ei, ((eq_p, _), basis)) in eq_constraints.iter().zip(eq_bases).enumerate() {
+        for bm in basis {
+            if cols.len() >= MAX_COLS {
+                break 'eq_loop;
+            }
+            if let Some(bp) = monomial_to_poly(bm, limits)
+                && let Ok(prod) = bp.mul(eq_p, limits)
+            {
+                cols.push((ColKind::Eq(ei, bm.clone()), prod));
+            }
+        }
+    }
+
+    // Priority 2: Strictly positive diagonal entries `Q_k[i][i] > 0`.
+    'diag_loop: for (bk, wb) in weights.iter().enumerate() {
+        let m = poly_bases[bk].len();
+        for i in 0..m {
+            if cols.len() >= MAX_COLS {
+                break 'diag_loop;
+            }
+            if q_mats[bk][i][i].is_positive()
+                && let Ok(sq) = poly_bases[bk][i].mul(&poly_bases[bk][i], limits)
+                && let Ok(prod) = wb.poly.mul(&sq, limits)
+            {
+                cols.push((ColKind::Diag(bk, i), prod));
+            }
+        }
+    }
+
+    // Priority 3: Interior off-diagonal entries `Q_k[i][j]` with `Q_k[i][i] > 0 && Q_k[j][j] > 0`.
+    let two = BigRational::from_integer(BigInt::from(2));
+    'off_loop: for (bk, wb) in weights.iter().enumerate() {
+        let m = poly_bases[bk].len();
+        for i in 0..m {
+            if !q_mats[bk][i][i].is_positive() {
+                continue;
+            }
+            for j in (i + 1)..m {
+                if cols.len() >= MAX_COLS {
+                    break 'off_loop;
+                }
+                if q_mats[bk][j][j].is_positive()
+                    && let Ok(pr) = poly_bases[bk][i].mul(&poly_bases[bk][j], limits)
+                    && let Ok(prod) = wb.poly.mul(&pr, limits)
+                {
+                    cols.push((ColKind::OffDiag(bk, i, j), prod.scale(&two)));
+                }
+            }
+        }
+    }
+
+    if cols.is_empty() {
+        return false;
+    }
+
+    // Collect all monomials appearing in `rem_res` or candidate columns.
+    let mut all_monoms: BTreeSet<Monomial> = rem_res.terms().keys().cloned().collect();
+    for (_, cp) in &cols {
+        for m in cp.terms().keys() {
+            all_monoms.insert(m.clone());
+        }
+    }
+    if all_monoms.len() > MAX_ROWS {
+        return false;
+    }
+    let monom_list: Vec<Monomial> = all_monoms.into_iter().collect();
+    let monom_idx: BTreeMap<Monomial, usize> = monom_list
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.clone(), i))
+        .collect();
+    let n_rows = monom_list.len();
+    let n_cols = cols.len();
+
+    // Augmented matrix `[A | r]` of size `n_rows x (n_cols + 1)`.
+    let mut mat: Vec<Vec<BigRational>> = vec![vec![BigRational::zero(); n_cols + 1]; n_rows];
+    for (ci, (_, cp)) in cols.iter().enumerate() {
+        for (m, c) in cp.terms() {
+            if let Some(&ri) = monom_idx.get(m) {
+                mat[ri][ci] = c.clone();
+            }
+        }
+    }
+    for (m, c) in rem_res.terms() {
+        if let Some(&ri) = monom_idx.get(m) {
+            mat[ri][n_cols] = c.clone();
+        }
+    }
+
+    // Exact rational RREF with 512-bit BigInt guard.
+    let mut pivot_cols: Vec<(usize, usize)> = Vec::new();
+    let mut cur_row = 0usize;
+    for col in 0..n_cols {
+        if cur_row >= n_rows {
+            break;
+        }
+        let Some(piv_r) = (cur_row..n_rows).find(|&r| !mat[r][col].is_zero()) else {
+            continue;
+        };
+        mat.swap(cur_row, piv_r);
+        let piv_val = mat[cur_row][col].clone();
+        for cell in &mut mat[cur_row][col..=n_cols] {
+            if !cell.is_zero() {
+                *cell /= &piv_val;
+                if cell.numer().bits() > 512 || cell.denom().bits() > 512 {
+                    return false;
+                }
+            }
+        }
+        for r in 0..n_rows {
+            if r == cur_row || mat[r][col].is_zero() {
+                continue;
+            }
+            let factor = mat[r][col].clone();
+            for c in col..=n_cols {
+                let sub = &factor * &mat[cur_row][c];
+                if !sub.is_zero() {
+                    mat[r][c] -= sub;
+                    if mat[r][c].numer().bits() > 512 || mat[r][c].denom().bits() > 512 {
+                        return false;
+                    }
+                }
+            }
+        }
+        pivot_cols.push((cur_row, col));
+        cur_row += 1;
+    }
+
+    // Verify consistency: every non-pivot row must have 0 RHS.
+    for row in mat.iter().skip(cur_row) {
+        if !row[n_cols].is_zero() {
+            return false;
+        }
+    }
+
+    // Apply the sparse exact rational adjustment `delta` to `eq_mults` and `q_mats`.
+    for (pr, pc) in pivot_cols {
+        let delta = &mat[pr][n_cols];
+        if delta.is_zero() {
+            continue;
+        }
+        match &cols[pc].0 {
+            ColKind::Eq(ei, bm) => {
+                let eq_step = eq_constraints[*ei].1;
+                let Some(bp) = monomial_to_poly(bm, limits) else {
+                    return false;
+                };
+                let add_p = bp.scale(delta);
+                if let Some((existing_h, _)) = eq_mults.iter_mut().find(|(_, s)| *s == eq_step) {
+                    let Ok(nh) = existing_h.add(&add_p, limits) else {
+                        return false;
+                    };
+                    *existing_h = nh;
+                } else {
+                    eq_mults.push((add_p, eq_step));
+                }
+            }
+            ColKind::Diag(bk, i) => {
+                q_mats[*bk][*i][*i] += delta;
+            }
+            ColKind::OffDiag(bk, i, j) => {
+                q_mats[*bk][*i][*j] += delta;
+                q_mats[*bk][*j][*i] += delta;
+            }
+        }
+    }
+    true
 }
 
 /// Exact Facial Reduction at `(1, ..., 1)`:
@@ -1109,7 +1324,18 @@ fn extract_exact_rational_sos_facial(
                 break;
             }
         }
-        if !rem_res.is_zero() {
+        if !rem_res.is_zero()
+            && !exact_linear_repair_residual(
+                &rem_res,
+                weights,
+                &poly_bases,
+                eq_constraints,
+                eq_bases,
+                &mut r_mats,
+                &mut eq_mults,
+                limits,
+            )
+        {
             return None;
         }
     }

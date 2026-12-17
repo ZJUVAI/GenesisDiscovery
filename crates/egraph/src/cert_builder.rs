@@ -304,16 +304,30 @@ impl CertBuilder {
             self.denom_guards.push((denom.clone(), id));
             return Some(id);
         }
-        // Handle product denominators like `a*(a - b)*(a - c)` where each factor is nz.
+        // Handle product denominators like `a*(a - b)*(a - c)` where each factor is pos/neg/nz.
         if let Expr::Mul(a, b) = denom {
             let sa = self.guard_denominator(a)?;
             let sb = self.guard_denominator(b)?;
-            // If both are strictly positive, MulPos proves product > 0!
             let pa = Poly::from_expr(a, self.limits).ok()?;
             let pb = Poly::from_expr(b, self.limits).ok()?;
             if self.pos_steps.get(&pa) == Some(&sa) && self.pos_steps.get(&pb) == Some(&sb) {
                 let id = self.push_step(L0Rule::MulPos(sa, sb));
                 self.pos_steps.insert(poly.clone(), id);
+                self.nz_steps.insert(poly, id);
+                self.denom_guards.push((denom.clone(), id));
+                return Some(id);
+            }
+            // Otherwise if both factors are proved nonzero (`Gt` or `Ne`), `MulPos` proves `a*b != 0`!
+            let a_nz = self.pos_steps.get(&pa) == Some(&sa)
+                || self.pos_steps.get(&pa.neg()) == Some(&sa)
+                || self.nz_steps.get(&pa) == Some(&sa)
+                || self.nz_steps.get(&pa.neg()) == Some(&sa);
+            let b_nz = self.pos_steps.get(&pb) == Some(&sb)
+                || self.pos_steps.get(&pb.neg()) == Some(&sb)
+                || self.nz_steps.get(&pb) == Some(&sb)
+                || self.nz_steps.get(&pb.neg()) == Some(&sb);
+            if a_nz && b_nz {
+                let id = self.push_step(L0Rule::MulPos(sa, sb));
                 self.nz_steps.insert(poly, id);
                 self.denom_guards.push((denom.clone(), id));
                 return Some(id);

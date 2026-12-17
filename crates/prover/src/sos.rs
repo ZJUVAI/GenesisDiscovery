@@ -659,6 +659,33 @@ fn build_weight_blocks(
         }
     }
 
+    // Triple product weight `g_0 * g_1 * g_2 >= 0` when 3 generators (e.g. `a*b*c >= 0`).
+    if base_nonneg.len() == 3
+        && let Ok(p01) = base_nonneg[0].0.mul(&base_nonneg[1].0, limits)
+        && let Ok(p012) = p01.mul(&base_nonneg[2].0, limits)
+    {
+        let gd = p012.degree();
+        if gd <= sos_deg {
+            let rem = sos_deg - gd;
+            if !is_homog || rem.is_multiple_of(2) {
+                let half = rem / 2;
+                let min_d = if is_homog { half } else { 0 };
+                let basis = gen_monomials(all_vars, min_d, half);
+                if !basis.is_empty() {
+                    let s01 = base_step_len + local_steps.len();
+                    local_steps.push(L0Rule::MulNonNeg(base_nonneg[0].1, base_nonneg[1].1));
+                    let s012 = base_step_len + local_steps.len();
+                    local_steps.push(L0Rule::MulNonNeg(s01, base_nonneg[2].1));
+                    weights.push(WeightBlock {
+                        poly: p012,
+                        step_id: Some(s012),
+                        basis,
+                    });
+                }
+            }
+        }
+    }
+
     (weights, local_steps)
 }
 
@@ -987,6 +1014,34 @@ pub fn prove_inequality_sos(
         }
     }
 
+    // UPGRADE B2: For product-constrained inequalities (e.g. `abc = 1 |- a+b+c >= 3`),
+    // try cubic conjugate multiplier `L^2 + L*R + R^2 > 0` (pure L0 via DivPosFactor!).
+    let has_prod_eq = eq_constraints
+        .iter()
+        .any(|(p, _)| p.num_terms() == 2 && p.degree() >= 2);
+    if has_prod_eq
+        && !lifted_any_radical
+        && lhs_cleared.degree() <= 2
+        && rhs_cleared.degree() <= 2
+        && let (Some(lp_step), Some(rp_step)) = (
+            builder.prove_pos(&lhs_cleared.to_expr()),
+            builder.prove_pos(&rhs_cleared.to_expr()),
+        )
+        && let (Ok(l2), Ok(lr), Ok(r2)) = (
+            lhs_cleared.mul(&lhs_cleared, limits),
+            lhs_cleared.mul(&rhs_cleared, limits),
+            rhs_cleared.mul(&rhs_cleared, limits),
+        )
+        && let Ok(cubic_m) = l2.add(&lr, limits).and_then(|s| s.add(&r2, limits))
+    {
+        let s_l2 = builder.push_step(L0Rule::MulPos(lp_step, lp_step));
+        let s_lr = builder.push_step(L0Rule::MulPos(lp_step, rp_step));
+        let s_r2 = builder.push_step(L0Rule::MulPos(rp_step, rp_step));
+        let s_12 = builder.push_step(L0Rule::AddNonNeg(s_l2, s_lr));
+        let s_all = builder.push_step(L0Rule::AddNonNeg(s_12, s_r2));
+        multipliers.push((cubic_m, Some(s_all)));
+    }
+
     if max_mult_deg >= 1 {
         let pos_vars: Vec<(String, usize)> = problem
             .variables
@@ -1008,6 +1063,25 @@ pub fn prove_inequality_sos(
                 let sq_poly = sum_poly.mul(&sum_poly, limits).ok()?;
                 let sq_step = builder.push_step(L0Rule::MulPos(sum_step, sum_step));
                 multipliers.push((sq_poly, Some(sq_step)));
+                // Also try `e_2 = a*b + b*c + c*a > 0` for 3 positive variables!
+                if pos_vars.len() == 3 {
+                    let (v0, s0) = (&pos_vars[0].0, pos_vars[0].1);
+                    let (v1, s1) = (&pos_vars[1].0, pos_vars[1].1);
+                    let (v2, s2) = (&pos_vars[2].0, pos_vars[2].1);
+                    if let (Ok(p01), Ok(p12), Ok(p20)) = (
+                        Poly::var(v0).mul(&Poly::var(v1), limits),
+                        Poly::var(v1).mul(&Poly::var(v2), limits),
+                        Poly::var(v2).mul(&Poly::var(v0), limits),
+                    ) && let Ok(e2) = p01.add(&p12, limits).and_then(|s| s.add(&p20, limits))
+                    {
+                        let m01 = builder.push_step(L0Rule::MulPos(s0, s1));
+                        let m12 = builder.push_step(L0Rule::MulPos(s1, s2));
+                        let m20 = builder.push_step(L0Rule::MulPos(s2, s0));
+                        let a1 = builder.push_step(L0Rule::AddNonNeg(m01, m12));
+                        let a2 = builder.push_step(L0Rule::AddNonNeg(a1, m20));
+                        multipliers.push((e2, Some(a2)));
+                    }
+                }
             }
         } else if let Some(ref h) = homogenization
             && let Ok(sp) = Poly::from_expr(&h.scale_sum, limits)
@@ -1029,6 +1103,101 @@ pub fn prove_inequality_sos(
         .map(|(p, _)| p.degree())
         .min()
         .unwrap_or(0);
+
+    // Strict inequality handling (`>` / `<`): prove `target_poly - eps * M > 0` by finding
+    // `Ge(target_poly - eps * M)` + `Gt(eps * M)` => `Gt(target_poly)` via `AddNonNeg`!
+    let is_strict = matches!(problem.goal.op, RelOp::Gt | RelOp::Lt);
+    if is_strict {
+        let mut margin_candidates: Vec<(Poly, usize)> = Vec::new();
+        if target_poly.is_homogeneous().is_none() {
+            let one_gt = builder.push_step(L0Rule::ConstPos(BigRational::one()));
+            margin_candidates.push((Poly::one(), one_gt));
+        } else if let Some(deg) = target_poly.is_homogeneous()
+            && deg <= max_sos_deg
+        {
+            // Homogeneous margin `(sum pos_vars)^deg > 0`.
+            let pos_vars: Vec<(String, usize)> = problem
+                .variables
+                .iter()
+                .filter_map(|v| {
+                    let p = Poly::var(v);
+                    builder.pos_steps.get(&p).map(|&s| (v.clone(), s))
+                })
+                .collect();
+            if !pos_vars.is_empty() {
+                let mut sum_p = Poly::var(&pos_vars[0].0);
+                let mut sum_s = pos_vars[0].1;
+                for (v, s) in &pos_vars[1..] {
+                    if let Ok(next_p) = sum_p.add(&Poly::var(v), limits) {
+                        sum_p = next_p;
+                        sum_s = builder.push_step(L0Rule::AddNonNeg(sum_s, *s));
+                    }
+                }
+                if deg == 0 {
+                    let one_gt = builder.push_step(L0Rule::ConstPos(BigRational::one()));
+                    margin_candidates.push((Poly::one(), one_gt));
+                } else if let Ok(pow_p) = sum_p.pow(deg, limits) {
+                    let mut pow_s = sum_s;
+                    for _ in 1..deg {
+                        pow_s = builder.push_step(L0Rule::MulPos(pow_s, sum_s));
+                    }
+                    margin_candidates.push((pow_p, pow_s));
+                }
+            }
+        }
+        for (m_poly, m_step) in margin_candidates {
+            for eps_den in [10i64, 100, 1000] {
+                let eps = BigRational::new(BigInt::from(1), BigInt::from(eps_den));
+                let eps_m = m_poly.scale(&eps);
+                let Ok(shifted) = target_poly.sub(&eps_m, limits) else {
+                    continue;
+                };
+                let deg = shifted.degree().max(min_eq_deg);
+                if deg > max_sos_deg {
+                    continue;
+                }
+                let (weights, local_steps) = build_weight_blocks(
+                    &shifted,
+                    deg,
+                    &all_vars,
+                    &base_nonneg,
+                    builder.steps.len(),
+                    limits,
+                );
+                if let Some((sos_blocks, eq_mults)) =
+                    solve_weighted_sos(&shifted, deg, &weights, &eq_constraints, &all_vars, limits)
+                {
+                    let mut cert_steps = builder.steps.clone();
+                    cert_steps.extend(local_steps);
+                    let shifted_ge =
+                        emit_sos_steps(&mut cert_steps, &shifted, sos_blocks, eq_mults);
+                    let eps_pos = cert_steps.len();
+                    cert_steps.push(L0Rule::ConstPos(eps));
+                    let eps_m_gt = cert_steps.len();
+                    cert_steps.push(L0Rule::MulPos(eps_pos, m_step));
+                    let sum_gt = cert_steps.len();
+                    cert_steps.push(L0Rule::AddNonNeg(shifted_ge, eps_m_gt));
+                    let concl = cert_steps.len();
+                    cert_steps.push(L0Rule::PolyIdentity {
+                        target: target_poly.to_expr(),
+                        base: Some(sum_gt),
+                        ideal_terms: vec![],
+                    });
+                    let cert = ProofCert {
+                        radical_lifts: builder.radical_lifts.clone(),
+                        homogenization: homogenization.clone(),
+                        steps: cert_steps,
+                        denom_guards: builder.denom_guards.clone(),
+                        conclusion: concl,
+                    };
+                    if verify_proof(problem, &cert, limits).is_ok() {
+                        return Some(cert);
+                    }
+                }
+            }
+        }
+        return None;
+    }
 
     for (mult_poly, mult_step) in multipliers {
         let boosted = target_poly.mul(&mult_poly, limits).ok()?;

@@ -31,7 +31,10 @@ fn flatten_add(e: &Expr, out: &mut Vec<Expr>) {
 /// Check if `problem` has an additive constraint `sum(v_i) = S` or `sum(v_i^2) = S` (S > 0 rational)
 /// and `goal` is `sum_i f(v_i) >= C` (or `<= C`) where each `f(v_i)` depends ONLY on `v_i`!
 pub fn prove_via_tangent_line(problem: &Problem, limits: PolyLimits) -> Option<ProofCert> {
-    if !matches!(problem.goal.op, RelOp::Ge | RelOp::Le) {
+    if !matches!(
+        problem.goal.op,
+        RelOp::Ge | RelOp::Gt | RelOp::Le | RelOp::Lt
+    ) {
         return None;
     }
     if problem.goal.lhs.has_transcendental() || problem.goal.rhs.has_transcendental() {
@@ -42,13 +45,22 @@ pub fn prove_via_tangent_line(problem: &Problem, limits: PolyLimits) -> Option<P
         return None;
     }
 
+    let is_strict = matches!(problem.goal.op, RelOp::Gt | RelOp::Lt);
     // Determine whether goal is `sum f(v_i) >= C` (lower bound) or `sum f(v_i) <= C` (upper bound).
     let (sum_side, const_val, is_ge) = {
         let empty = BTreeMap::new();
         if let Ok(r_c) = problem.goal.rhs.eval_rational(&empty) {
-            (&problem.goal.lhs, r_c, problem.goal.op == RelOp::Ge)
+            (
+                &problem.goal.lhs,
+                r_c,
+                matches!(problem.goal.op, RelOp::Ge | RelOp::Gt),
+            )
         } else if let Ok(l_c) = problem.goal.lhs.eval_rational(&empty) {
-            (&problem.goal.rhs, l_c, problem.goal.op == RelOp::Le)
+            (
+                &problem.goal.rhs,
+                l_c,
+                matches!(problem.goal.op, RelOp::Le | RelOp::Lt),
+            )
         } else {
             return None;
         }
@@ -157,12 +169,25 @@ pub fn prove_via_tangent_line(problem: &Problem, limits: PolyLimits) -> Option<P
         return None;
     }
 
-    // Check that `n * f(t0) == const_val` (tight at symmetric point!).
+    // Evaluate exact rational `f(t0)` (fallback to snapped f64 if radical) and compute slack:
+    // For `is_ge`: require `n * f(t0) >= const_val` (and `>` if `is_strict`).
+    // For `!is_ge`: require `n * f(t0) <= const_val` (and `<` if `is_strict`).
     let mut t0_env = BTreeMap::new();
     t0_env.insert("t".to_string(), t0_f64);
-    let f_t0 = template_f.eval_f64(&t0_env)?;
-    let c_f64 = const_val.to_f64()?;
-    if (f_t0 * (n as f64) - c_f64).abs() > 1e-6 {
+    let f_t0_f64 = template_f.eval_f64(&t0_env)?;
+    let mut t0_rat_env = BTreeMap::new();
+    t0_rat_env.insert("t".to_string(), t0_val.clone());
+    let f_t0_rat = template_f
+        .eval_rational(&t0_rat_env)
+        .ok()
+        .or_else(|| snap_rational(f_t0_f64, 1000))?;
+    let n_f_t0 = &f_t0_rat * &n_rat;
+    let slack = if is_ge {
+        &n_f_t0 - &const_val
+    } else {
+        &const_val - &n_f_t0
+    };
+    if slack.is_negative() || (is_strict && slack.is_zero()) {
         return None;
     }
 
@@ -181,17 +206,29 @@ pub fn prove_via_tangent_line(problem: &Problem, limits: PolyLimits) -> Option<P
     let slope_f64 = df_dt / du_dt;
     let slope = snap_rational(slope_f64, 1000)?;
 
-    // Exact intercept: `b = C/n - slope * (S/n)`, so `sum_i (slope * v_i^p + b) = slope * S + n * b = C`!
+    // Exact tangent intercept at `t0`: `b = f(t0) - slope * (S/n)`,
+    // so `sum_i (slope * v_i^p + b) = slope * S + n * b = n * f(t0) = C +/- slack`!
     let u0_rat = &s_val / &n_rat;
-    let intercept = (&const_val / &n_rat) - (&slope * &u0_rat);
+    let intercept = &f_t0_rat - (&slope * &u0_rat);
 
-    // Quick f64 global sanity check of `f(t) >= slope * t^p_deg + intercept` on the univariate domain!
-    for k in 1..=200 {
-        let t_test = if all_pos || all_nonneg {
-            (k as f64) * 0.05 * t0_f64.max(1.0)
+    // Quick f64 global sanity check of `f(t) >= slope * t^p_deg + intercept` on the implied domain!
+    let s_f64 = s_val.to_f64()?;
+    let has_upper_bound = (p_deg == 1 && (all_pos || all_nonneg)) || p_deg == 2;
+    let (dom_lo, dom_hi) = if p_deg == 2 {
+        let r = s_f64.sqrt();
+        if all_pos || all_nonneg {
+            (0.0, r)
         } else {
-            ((k as f64) - 100.5) * 0.1
-        };
+            (-r, r)
+        }
+    } else if all_pos || all_nonneg {
+        (0.0, s_f64)
+    } else {
+        (-10.0, 10.0)
+    };
+    for k in 1..=200 {
+        let frac = (k as f64) / 201.0;
+        let t_test = dom_lo + frac * (dom_hi - dom_lo);
         if all_pos && t_test <= 0.0 {
             continue;
         }
@@ -217,24 +254,35 @@ pub fn prove_via_tangent_line(problem: &Problem, limits: PolyLimits) -> Option<P
         Expr::mk_pow(Expr::Var("t".to_string()), Expr::int(2))
     };
     let line_t = Expr::mk_add(
-        Expr::mk_mul(Expr::Num(slope.clone()), t_pow),
+        Expr::mk_mul(Expr::Num(slope.clone()), t_pow.clone()),
         Expr::Num(intercept.clone()),
     );
     let mut uni_assumps = Vec::new();
+    let mut dom_assump_idx: Option<usize> = None;
+    let mut upper_assump_idx: Option<usize> = None;
     if all_pos {
+        dom_assump_idx = Some(uni_assumps.len());
         uni_assumps.push(Relation {
             lhs: Expr::Var("t".to_string()),
             op: RelOp::Gt,
             rhs: Expr::int(0),
         });
     } else if all_nonneg {
+        dom_assump_idx = Some(uni_assumps.len());
         uni_assumps.push(Relation {
             lhs: Expr::Var("t".to_string()),
             op: RelOp::Ge,
             rhs: Expr::int(0),
         });
     }
-    // Also add upper bound `t <= S` (for sum=S on nonneg) if helpful!
+    if has_upper_bound {
+        upper_assump_idx = Some(uni_assumps.len());
+        uni_assumps.push(Relation {
+            lhs: Expr::Num(s_val.clone()),
+            op: RelOp::Ge,
+            rhs: t_pow,
+        });
+    }
     let uni_op = if is_ge { RelOp::Ge } else { RelOp::Le };
     let uni_prob = Problem {
         variables: vec!["t".to_string()],
@@ -253,25 +301,15 @@ pub fn prove_via_tangent_line(problem: &Problem, limits: PolyLimits) -> Option<P
         return None;
     }
 
-    // Guard all denominators of the original multivariate goal.
-    if !builder.guard_all_denominators(&problem.goal.lhs)
-        || !builder.guard_all_denominators(&problem.goal.rhs)
-    {
+    // Guard any denominators on the constant side (sum_side denominators are inherited from `uni_cert`).
+    let const_side = if std::ptr::eq(sum_side, &problem.goal.lhs) {
+        &problem.goal.rhs
+    } else {
+        &problem.goal.lhs
+    };
+    if !builder.guard_all_denominators(const_side) {
         return None;
     }
-
-    // Now instantiate `uni_cert` `n` times (for each `v_i` in `var_terms`), lift radicals if any,
-    // multiply each cleared numerator by the OTHER terms' denominators so they share the exact
-    // common denominator of `sum_side`, sum via `AddNonNeg`, and finish with `PolyIdentity`!
-    //
-    // Wait: let's check denominator structure cleanly!
-    // Suppose `template_f` is `N(t) / D(t)` (after radical lifting `r_i`).
-    // Then `uni_cert` proves `sign * (N(t) - D(t) * line(t)) >= 0`, where `D(t) > 0`!
-    // For variable `v_i`: let `Q_i = D(v_i) > 0`, and `P_i = sign * (N(v_i) - Q_i * line(v_i)) >= 0`.
-    // Let `D_all = prod_j Q_j > 0`, and `M_i = prod_{j != i} Q_j > 0`.
-    // Then `sum_i M_i * P_i = sign * (sum_i M_i * N(v_i) - D_all * sum_i line(v_i))`
-    //                     = `sign * (cleared_num(sum_side) - D_all * C - D_all * slope * (sum(v_i^p) - S))`!
-    // That matches `verify_proof`'s exact cleared-denominator goal polynomial in ONE `PolyIdentity`!
 
     let mut var_step_ids: Vec<usize> = Vec::with_capacity(n);
     let mut var_den_steps: Vec<(Poly, Option<usize>)> = Vec::with_capacity(n);
@@ -287,6 +325,41 @@ pub fn prove_via_tangent_line(problem: &Problem, limits: PolyLimits) -> Option<P
         }
     };
 
+    // Pre-derive `S - v_i^p_deg >= 0` in L0 for each variable when `upper_assump_idx.is_some()`.
+    let mut upper_bound_steps: BTreeMap<String, usize> = BTreeMap::new();
+    if upper_assump_idx.is_some() {
+        for (vi, (v, _)) in var_terms.iter().enumerate() {
+            let mut others_acc: Option<usize> = None;
+            for (vj, (ov, _)) in var_terms.iter().enumerate() {
+                if vi == vj {
+                    continue;
+                }
+                let o_step = if p_deg == 2 {
+                    builder.push_step(L0Rule::SquareNonNeg(Expr::Var(ov.clone())))
+                } else {
+                    var_dom_step(ov, &builder)?
+                };
+                others_acc = Some(match others_acc {
+                    None => o_step,
+                    Some(prev) => builder.push_step(L0Rule::AddNonNeg(prev, o_step)),
+                });
+            }
+            let base_others = others_acc?;
+            let v_pow = if p_deg == 1 {
+                Expr::Var(v.clone())
+            } else {
+                Expr::mk_pow(Expr::Var(v.clone()), Expr::int(2))
+            };
+            let ub_target = Expr::mk_sub(Expr::Num(s_val.clone()), v_pow);
+            let ub_step = builder.push_step(L0Rule::PolyIdentity {
+                target: ub_target,
+                base: Some(base_others),
+                ideal_terms: vec![(Expr::Num(-eq_sign.clone()), eq_step)],
+            });
+            upper_bound_steps.insert(v.clone(), ub_step);
+        }
+    }
+
     for (vi, (v, _)) in var_terms.iter().enumerate() {
         // Instantiate radical lifts of `uni_cert` with fresh names `__r_{vi}_{k}`.
         let mut sub_map = BTreeMap::new();
@@ -300,20 +373,20 @@ pub fn prove_via_tangent_line(problem: &Problem, limits: PolyLimits) -> Option<P
         }
 
         // Replay steps of `uni_cert` into `builder` with variable substitution `t -> v` and `r -> new_r`.
-        let step_base = builder.steps.len();
         let mut step_remap: Vec<usize> = Vec::with_capacity(uni_cert.steps.len());
-
-        // First push placeholder lifts? No — we must resolve `nonneg_step` after mapping!
-        // Because `uni_cert.steps` are topologically ordered, we push lifts with mapped `nonneg_step`
-        // right before we hit `RadicalNonNeg`/`RadicalEq`, or pre-register once we know the map.
-        // Actually, `step_remap[old_id]` = `step_base + old_id` (1-to-1!) EXCEPT `Assume(0)` maps to `var_dom_step(v)`!
-        // Let's track `step_remap` cleanly!
         let mut lift_registered: Vec<Option<usize>> = vec![None; uni_cert.radical_lifts.len()];
 
         for rule in &uni_cert.steps {
             let mapped_id = match rule {
-                L0Rule::Assume(0) => var_dom_step(v, &builder)?,
-                L0Rule::Assume(_) => return None,
+                L0Rule::Assume(idx) => {
+                    if Some(*idx) == dom_assump_idx {
+                        var_dom_step(v, &builder)?
+                    } else if Some(*idx) == upper_assump_idx {
+                        *upper_bound_steps.get(v)?
+                    } else {
+                        return None;
+                    }
+                }
                 L0Rule::ConstPos(c) => builder.push_step(L0Rule::ConstPos(c.clone())),
                 L0Rule::ConstZero => builder.push_step(L0Rule::ConstZero),
                 L0Rule::SquareNonNeg(e) => {
@@ -390,9 +463,20 @@ pub fn prove_via_tangent_line(problem: &Problem, limits: PolyLimits) -> Option<P
             };
             step_remap.push(mapped_id);
         }
-        let _ = step_base;
         let concl_i = step_remap[uni_cert.conclusion];
         var_step_ids.push(concl_i);
+
+        // Inherit mapped denominator guards from `uni_cert` into `builder`!
+        let mut mapped_den_guard: Option<usize> = None;
+        for (g_expr, g_step) in &uni_cert.denom_guards {
+            let mapped_e = g_expr.substitute(&sub_map);
+            let mapped_s = step_remap[*g_step];
+            builder.denom_guards.push((mapped_e.clone(), mapped_s));
+            if let Ok(gp) = Poly::from_expr(&mapped_e, limits) {
+                builder.pos_steps.insert(gp, mapped_s);
+            }
+            mapped_den_guard = Some(mapped_s);
+        }
 
         // Compute denominator polynomial of lifted `f(v_i)` and prove it is > 0 (if non-constant).
         let mut lifted_fi = template_f.substitute(&sub_map);
@@ -403,8 +487,12 @@ pub fn prove_via_tangent_line(problem: &Problem, limits: PolyLimits) -> Option<P
         let (_, den_i) = Poly::rational_from_expr(&lifted_fi, limits).ok()?;
         let den_step = if den_i == Poly::one() {
             None
+        } else if let Some(&s) = builder.pos_steps.get(&den_i) {
+            Some(s)
+        } else if let Some(s) = builder.prove_pos(&den_i.to_expr()) {
+            Some(s)
         } else {
-            Some(builder.prove_pos(&den_i.to_expr())?)
+            mapped_den_guard
         };
         var_den_steps.push((den_i, den_step));
     }
@@ -469,12 +557,32 @@ pub fn prove_via_tangent_line(problem: &Problem, limits: PolyLimits) -> Option<P
         }
     }
 
-    let scaled_acc = if k_scale.is_one() {
+    let mut scaled_acc = if k_scale.is_one() {
         acc_step
     } else {
         let c_step = builder.push_step(L0Rule::ConstPos(k_scale.clone()));
         builder.push_step(L0Rule::MulNonNeg(c_step, acc_step))
     };
+
+    // If `slack > 0`, add `k_scale * slack * D_all > 0` via `MulPos` + `AddNonNeg`
+    // (which also upgrades `scaled_acc` to strict `Gt` for `<` / `>` goals!).
+    if slack.is_positive() {
+        let mut d_all_pos: Option<usize> = None;
+        for (_, d_step) in &var_den_steps {
+            if let Some(ds) = d_step {
+                d_all_pos = Some(match d_all_pos {
+                    None => *ds,
+                    Some(prev) => builder.push_step(L0Rule::MulPos(prev, *ds)),
+                });
+            }
+        }
+        let slack_pos = builder.push_step(L0Rule::ConstPos(&k_scale * &slack));
+        let slack_term = match d_all_pos {
+            None => slack_pos,
+            Some(dp) => builder.push_step(L0Rule::MulPos(slack_pos, dp)),
+        };
+        scaled_acc = builder.push_step(L0Rule::AddNonNeg(scaled_acc, slack_term));
+    }
 
     // Ideal multiplier for `eq_poly = eq_sign * (sum(v^p) - S)`:
     let scale_factor = if is_ge {

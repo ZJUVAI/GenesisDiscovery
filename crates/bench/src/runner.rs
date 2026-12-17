@@ -113,8 +113,14 @@ pub fn baseline_solve(item: &BenchItem) -> ItemOutcome {
         TaskKind::Bound => {
             let res = solve_bound(&problem, &strategy, &config);
             let predicted = res.constant.as_ref().map(|c| c.to_string());
-            let false_proof = res.evidence == EvidenceLevel::Proved
-                && predicted.as_deref() != Some(item.expected.as_str());
+            let expected_rat = expr::parse(&item.expected)
+                .ok()
+                .and_then(|e| e.eval_rational(&BTreeMap::new()).ok());
+            let matches_expected = match (&res.constant, &expected_rat) {
+                (Some(p), Some(e)) => p == e,
+                _ => predicted.as_deref() == Some(item.expected.as_str()),
+            };
+            let false_proof = res.evidence == EvidenceLevel::Proved && !matches_expected;
             ItemOutcome {
                 id: item.id.clone(),
                 domain: item.domain,
@@ -131,20 +137,34 @@ pub fn baseline_solve(item: &BenchItem) -> ItemOutcome {
         }
         TaskKind::Relation => {
             let res = solve_relation(&problem, &strategy, &config);
+            let is_weaker_valid = matches!(
+                (res.relation.as_deref(), item.expected.as_str()),
+                (Some(">="), ">") | (Some("<="), "<")
+            );
+            let exact_match = res.relation.as_deref() == Some(item.expected.as_str());
             let false_proof = matches!(
                 res.evidence,
                 EvidenceLevel::Proved | EvidenceLevel::Disproved
-            ) && res.relation.as_deref() != Some(item.expected.as_str());
+            ) && !exact_match
+                && !is_weaker_valid;
             ItemOutcome {
                 id: item.id.clone(),
                 domain: item.domain,
                 task: item.task,
                 tags: item.tags.clone(),
                 expected: item.expected.clone(),
-                evidence: res.evidence,
+                evidence: if is_weaker_valid {
+                    EvidenceLevel::Unknown
+                } else {
+                    res.evidence
+                },
                 predicted: res.relation,
                 false_proof,
-                reason: res.reason,
+                reason: if is_weaker_valid {
+                    Some("proved_nonstrict_only".to_string())
+                } else {
+                    res.reason
+                },
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 cert_steps: res.proofs.first().map(|p| p.steps.len()),
             }

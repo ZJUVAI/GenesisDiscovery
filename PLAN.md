@@ -184,3 +184,24 @@ Every run reports:
 | **P2** | **`egraph` (`egglog` 3.0.0)** | AST ↔ `egglog` bridge, demand-gated L0 rules, explicit step table → L0 DAG certificate export, budgets. Verified against Seed Suite 2 and elementary Suite 1. |
 | **P3** | **`prover` (Baseline)** | `Strategy` trait, numerical counterexample + rational snapping, `egglog` + homogenization + radical lift + `clarabel` SDP + Facial Reduction + rational $LDL^T$ + positive-orthant product SOS & $(\sum x_i)^k$ multipliers + `bound`/`relation` engines. All outputs verified by `verify` on Seed Benchmark. |
 | **P4** | **Full Competition Benchmark & Baseline** | Dual-gated IneqMath ingestion + expanded Suite 0/1/2 (850–1,500+ items); parallel `bench` run (≤ 48 threads) producing the first full Baseline scoreboard & failure taxonomy. |
+
+---
+
+## 8. Progress Record (POC v0.1 Complete — 2026-12-18)
+
+- **P0 (`4c2ac24`)**: Archived Python v1 to local branch `legacy-python-2026-12` (`b68a60f`), removed legacy files from `main`, initialized 5-crate Rust workspace (`expr`, `egraph`, `verify`, `prover`, `bench`) with `egglog 3.0.0` and `clarabel 0.11.1` (`sdp-openblas` static build).
+- **P1 (`a208516`)**: Implemented `crates/expr` (safe AST incl. `sqrt`/elementary fns, parser, canonical printing, `BigRational`, certified rational intervals, sparse multivariate polynomials with DoS caps) and `crates/verify` (100% pure-Rust L0 DAG verifier, zero C deps, denominator well-definedness guards, non-strict homogenization origin check, rational-interval counterexamples). 14 unit + `proptest` tests pass.
+- **P1.5 (`6a11808`)**: Implemented `crates/bench` (`rayon` parallel runner capped at 48 threads, stratified scoreboard, JSONL trace output) and 130 hand-verified seed benchmark problems (`benchmarks/seed/`).
+- **P2 (`b8292d9`)**: Implemented `crates/egraph` (native `egglog 3.0.0` bridge, demand-gated L0 equality & partial-order `pos`/`nonneg`/`nz`/`le`/`lt` rules, explicit derivation-step table exporting L0 DAG certificates).
+- **P3 (`5cf8f8b`)**: Implemented `crates/prover` (`Strategy` trait, multi-start counterexample finder + rational snapping, pure-L0 SOS via `clarabel` SDP + exact rational repair + pivoted square-root-free rational $LDL^T$ + positive-orthant product weights + $(\sum x_i)^k$ multipliers + radical lifting, `bound` and `relation` engines).
+  - **Seed Benchmark (130 items)**: 0 false proofs, 56 proved (43.1%), 46 disproved (35.4%), 28 unknown (21.5%).
+- **P4 (Full Competition Baseline)**: Assembled 599 dual-gated validated items in `benchmarks/full/` (Suite 0: 210 soundness/negative controls; Suite 1: 239 competition inequalities = 50 Seed + 189 dual-gated IneqMath `dev`+`train` passing deterministic LaTeX→AST + 1,000-point feasible-domain fuzz test; Suite 2: 150 algebraic identities & equivalences).
+  - **Full Baseline Scoreboard (`--release`, 32 threads, `results/full_baseline_scoreboard.md`)**:
+    - **False Proofs**: **0 / 599** (0.0% red line held; 100% `verify` replay pass rate).
+    - **Proved**: 206 (34.4%) | **Disproved**: 206 (34.4%) | **Unknown**: 187 (31.2%).
+    - **Latency**: P50 = 5 ms, P95 = 635 ms.
+    - **Suite 0 (Disprove, 210)**: 205/210 disproved, 0 false proofs (5 remaining are `0/0` undefined-domain traps).
+    - **Suite 1 — IneqMath subset (189)**: **30/189 (15.9%)** strictly proved with L0 certificates (matching the 15%–30% baseline expectation).
+    - **Suite 2 (Algebraic, 150)**: **148/150 (98.7%)** strictly proved with L0 certificates.
+    - **Failure Taxonomy (`unknown`)**: `relation_undetermined` (74), `bound_not_proved` (58), `non_sos_or_high_degree` (37), `radical_not_sos` (10), `equality_not_proved` (5), `proved_nonstrict_only` (3).
+  - **Verification**: `cargo test --workspace` (20 passed, 0 failed), `cargo clippy --workspace --all-targets -- -D warnings` (clean), `cargo fmt --all -- --check` (clean).

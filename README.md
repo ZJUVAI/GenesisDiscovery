@@ -32,7 +32,7 @@ crates/
   verify/    # Minimal trusted L0 certificate verifier (identity, SOS, counterexample)
   prover/    # Baseline solver + Strategy trait (counterexamples, egglog, homogenization + SOS, bounds)
   bench/     # CLI + parallel competition-level benchmark runner (rayon, <= 48 threads)
-benchmarks/  # Unified JSONL suites (Soundness, Competition Inequalities / IneqMath, Algebraic)
+benchmarks/  # Unified JSONL suites (Suite 0 Soundness, Suite 1 Algebraic, Suite 2 Competition Inequalities / IneqMath)
 ```
 
 ## Evidence Levels

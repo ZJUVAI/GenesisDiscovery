@@ -143,8 +143,21 @@ fn checked_rational_form(
     }
     // Verify every syntactic denominator appearing in `lifted`.
     for d in lifted.denominators() {
-        let d_poly = Poly::from_expr(&d, limits)?;
-        let sign = lookup_denom_sign(&d, &d_poly, facts, cert, limits);
+        let (dn, dd) = Poly::rational_from_expr(&d, limits)?;
+        let n_sign = lookup_denom_sign(&d, &dn, facts, cert, limits);
+        let sign = if dd == Poly::one() {
+            n_sign
+        } else {
+            let d_sign = lookup_denom_sign(&dd.to_expr(), &dd, facts, cert, limits);
+            match (n_sign, d_sign) {
+                (Some(DenomSign::Pos), Some(DenomSign::Pos))
+                | (Some(DenomSign::Neg), Some(DenomSign::Neg)) => Some(DenomSign::Pos),
+                (Some(DenomSign::Pos), Some(DenomSign::Neg))
+                | (Some(DenomSign::Neg), Some(DenomSign::Pos)) => Some(DenomSign::Neg),
+                (Some(_), Some(_)) => Some(DenomSign::NonZero),
+                _ => None,
+            }
+        };
         match (sign, require_strict_sign) {
             (Some(DenomSign::Pos | DenomSign::Neg), _) => {}
             (Some(DenomSign::NonZero), false) => {}
@@ -278,9 +291,15 @@ fn validate_homogenization(
     limits: PolyLimits,
 ) -> Result<Poly, VerifyError> {
     let scale_poly = Poly::from_expr(&homog.scale_sum, limits)?;
-    if scale_poly.is_homogeneous() != Some(1) {
+    let mut sum_sq = Poly::zero();
+    for v in &problem.variables {
+        sum_sq = sum_sq.add(&Poly::var(v).pow(2, limits)?, limits)?;
+    }
+    let is_unit_sphere = !problem.variables.is_empty() && scale_poly == sum_sq;
+    if scale_poly.is_homogeneous() != Some(1) && !is_unit_sphere {
         return Err(VerifyError::InvalidHomogenization(
-            "scale_sum must be homogeneous of degree 1".to_string(),
+            "scale_sum must be homogeneous of degree 1 or sum of squares of all variables"
+                .to_string(),
         ));
     }
     // Check that every assumption and the goal are homogeneous in `problem.variables`.

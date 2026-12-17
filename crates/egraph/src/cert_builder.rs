@@ -281,6 +281,12 @@ impl CertBuilder {
     /// Try to derive an L0 guard proving `expr > 0`, `expr < 0`, or `expr != 0`
     /// and register it in `denom_guards`.
     pub fn guard_denominator(&mut self, denom: &Expr) -> Option<usize> {
+        // Handle nested rational denominators `num / den` (e.g. `1 / (a*b)` in `(1/a + 1/b)/(1/(a*b))`).
+        if let Expr::Div(num, den) = denom {
+            let s_num = self.guard_denominator(num)?;
+            let _s_den = self.guard_denominator(den)?;
+            return Some(s_num);
+        }
         let poly = Poly::from_expr(denom, self.limits).ok()?;
         if let Some(c) = poly.as_constant()
             && !c.is_zero()

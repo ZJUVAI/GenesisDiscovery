@@ -2,6 +2,7 @@
 //! Every `Proved` or `Disproved` result is independently verified by `verify`.
 
 pub mod bound_rel;
+pub mod cauchy;
 pub mod counterexample;
 pub mod discover;
 pub mod l1_apply;
@@ -90,6 +91,17 @@ impl Strategy for BaselineStrategy {
 
         // Step 3c: even-power variable halving (`x^2 -> u >= 0`), cutting degree in half in pure L0.
         if let Some(cert) = subst::prove_via_even_power_subst(
+            problem,
+            config.max_multiplier_degree,
+            config.max_sos_degree,
+            config.max_sos_vars,
+            limits,
+        ) {
+            return SolveOutcome::Proved(cert);
+        }
+
+        // Step 3d: pure-L0 Titu / Cauchy-Schwarz Engel-form reduction for rational sums.
+        if let Some(cert) = cauchy::prove_via_titu_cauchy(
             problem,
             config.max_multiplier_degree,
             config.max_sos_degree,
@@ -377,6 +389,38 @@ mod tests {
         match BaselineStrategy.solve(&p_cbrt, &ProverConfig::default()) {
             SolveOutcome::Proved(cert) => verify_proof(&p_cbrt, &cert, PolyLimits::default())?,
             other => panic!("expected 3-var cube-root AM-GM to be proved, got {other:?}"),
+        }
+
+        // Shapiro 4-var (`s1_rat_11`) and degree-7 cyclic (`s1_rat_08`) via pure-L0 Titu / Cauchy-Schwarz!
+        let p_shapiro = Problem {
+            variables: vec!["a".into(), "b".into(), "c".into(), "d".into()],
+            assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("c > 0")?,
+                parse_relation("d > 0")?,
+            ],
+            goal: parse_relation("a/(b + c) + b/(c + d) + c/(d + a) + d/(a + b) >= 2")?,
+        };
+        match BaselineStrategy.solve(&p_shapiro, &ProverConfig::default()) {
+            SolveOutcome::Proved(cert) => verify_proof(&p_shapiro, &cert, PolyLimits::default())?,
+            other => panic!("expected Shapiro 4-var to be proved, got {other:?}"),
+        }
+
+        let p_deg7 = Problem {
+            variables: vec!["a".into(), "b".into(), "c".into()],
+            assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("c > 0")?,
+            ],
+            goal: parse_relation(
+                "a/(b^2 + c^2) + b/(c^2 + a^2) + c/(a^2 + b^2) >= 3*(a + b + c)/(2*(a^2 + b^2 + c^2))",
+            )?,
+        };
+        match BaselineStrategy.solve(&p_deg7, &ProverConfig::default()) {
+            SolveOutcome::Proved(cert) => verify_proof(&p_deg7, &cert, PolyLimits::default())?,
+            other => panic!("expected deg-7 cyclic rational to be proved, got {other:?}"),
         }
         Ok(())
     }

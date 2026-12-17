@@ -30,7 +30,12 @@ enum Commands {
         out: Option<PathBuf>,
         #[arg(long)]
         traces: Option<PathBuf>,
+        /// Write solved items with full replayable certificates to `<dir>/<suite>_solution.jsonl`.
+        #[arg(long)]
+        solutions_dir: Option<PathBuf>,
     },
+    /// Independently replay every saved certificate in a `<suite>_solution.jsonl` file through `verify`.
+    Replay { solution_file: PathBuf },
 }
 
 fn main() -> ExitCode {
@@ -61,11 +66,25 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Commands::Replay { solution_file } => match runner::replay_solutions(&solution_file) {
+            Ok((passed, total)) => {
+                println!(
+                    "Replayed {passed}/{total} solutions in {} (100% verified by L0 kernel)",
+                    solution_file.display()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Replay error: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Commands::Run {
             path,
             threads,
             out,
             traces,
+            solutions_dir,
         } => {
             let items = match runner::load_items(&path) {
                 Ok(v) => v,
@@ -110,6 +129,19 @@ fn main() -> ExitCode {
                 if let Err(e) = fs::write(&trace_path, buf) {
                     eprintln!("Failed to write traces {}: {e}", trace_path.display());
                     return ExitCode::FAILURE;
+                }
+            }
+            if let Some(sol_dir) = solutions_dir {
+                match runner::write_solutions_by_suite(&outcomes, &sol_dir) {
+                    Ok(written) => {
+                        for (p, count) in written {
+                            println!("Wrote {count} verified solutions to {}", p.display());
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to write solutions: {e}");
+                        return ExitCode::FAILURE;
+                    }
                 }
             }
             let false_proofs = outcomes.iter().filter(|o| o.false_proof).count();

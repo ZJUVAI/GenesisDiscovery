@@ -1,5 +1,13 @@
 //! Minimal 100% pure-Rust trusted L0 DAG certificate verifier (zero C deps).
 
+pub mod checker;
+pub mod model;
+
+pub use checker::{VerifyError, verify_counterexample, verify_proof};
+pub use model::{
+    CounterexampleCert, EvidenceLevel, Homogenization, L0Rule, Problem, ProofCert, RadicalLift,
+};
+
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
@@ -7,9 +15,205 @@ pub fn version() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use expr::{PolyLimits, parse, parse_relation};
+    use num_bigint::BigInt;
+    use num_rational::BigRational;
+    use std::collections::BTreeMap;
+
+    fn rat(n: i64, d: i64) -> BigRational {
+        BigRational::new(BigInt::from(n), BigInt::from(d))
+    }
 
     #[test]
-    fn smoke() {
-        assert!(!version().is_empty());
+    fn prove_am_gm_via_square_and_radical_lift() -> Result<(), Box<dyn std::error::Error>> {
+        // Problem: a >= 0, b >= 0 |- (a + b)/2 >= sqrt(a*b)
+        // Proof:
+        //   0: Assume(0) -> a >= 0
+        //   1: Assume(1) -> b >= 0
+        //   2: MulNonNeg(0, 1) -> a*b >= 0
+        //   3: RadicalNonNeg(0) -> r >= 0
+        //   4: RadicalEq(0) -> r^2 - a*b = 0
+        //   5: SquareNonNeg(a - b) -> (a - b)^2 >= 0
+        //   6: SquareNonNeg(a + b - 2*r) -> wait: better yet (a + b)/2 - r >= 0
+        //      Notice: (a + b + 2*r) * ((a + b) - 2*r) = (a + b)^2 - 4*r^2 = (a - b)^2 - 4*(r^2 - a*b)
+        //      Even simpler: directly prove a + b >= 2*sqrt(a*b) using sqrt(a), sqrt(b)!
+        let problem = Problem {
+            variables: vec!["a".into(), "b".into()],
+            assumptions: vec![parse_relation("a >= 0")?, parse_relation("b >= 0")?],
+            goal: parse_relation("a + b >= 2*sqrt(a)*sqrt(b)")?,
+        };
+        let cert = ProofCert {
+            radical_lifts: vec![
+                RadicalLift {
+                    var: "ra".into(),
+                    radicand: parse("a")?,
+                    nonneg_step: 0,
+                },
+                RadicalLift {
+                    var: "rb".into(),
+                    radicand: parse("b")?,
+                    nonneg_step: 1,
+                },
+            ],
+            homogenization: None,
+            steps: vec![
+                L0Rule::Assume(0),                       // 0: a >= 0
+                L0Rule::Assume(1),                       // 1: b >= 0
+                L0Rule::RadicalEq(0),                    // 2: ra^2 - a = 0
+                L0Rule::RadicalEq(1),                    // 3: rb^2 - b = 0
+                L0Rule::SquareNonNeg(parse("ra - rb")?), // 4: (ra - rb)^2 >= 0
+                L0Rule::PolyIdentity {
+                    // 5: a + b - 2*ra*rb = (ra - rb)^2 - (ra^2 - a) - (rb^2 - b)
+                    target: parse("a + b - 2*ra*rb")?,
+                    base: Some(4),
+                    ideal_terms: vec![(parse("-1")?, 2), (parse("-1")?, 3)],
+                },
+            ],
+            denom_guards: vec![],
+            conclusion: 5,
+        };
+        verify_proof(&problem, &cert, PolyLimits::default())?;
+        Ok(())
+    }
+
+    #[test]
+    fn reject_division_by_zero_trap() -> Result<(), Box<dyn std::error::Error>> {
+        // Trap: 0/a = 5*0/a without proving a != 0.
+        let problem = Problem {
+            variables: vec!["a".into()],
+            assumptions: vec![],
+            goal: parse_relation("0/a = 0")?,
+        };
+        let cert = ProofCert {
+            radical_lifts: vec![],
+            homogenization: None,
+            steps: vec![L0Rule::ConstZero],
+            denom_guards: vec![],
+            conclusion: 0,
+        };
+        assert!(matches!(
+            verify_proof(&problem, &cert, PolyLimits::default()),
+            Err(VerifyError::MissingDenomGuard(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn reject_strict_gt_from_square_nonneg() -> Result<(), Box<dyn std::error::Error>> {
+        // Trap: x^2 > 0 is false at x = 0; SquareNonNeg only proves >= 0.
+        let problem = Problem {
+            variables: vec!["x".into()],
+            assumptions: vec![],
+            goal: parse_relation("x^2 > 0")?,
+        };
+        let cert = ProofCert {
+            radical_lifts: vec![],
+            homogenization: None,
+            steps: vec![L0Rule::SquareNonNeg(parse("x")?)],
+            denom_guards: vec![],
+            conclusion: 0,
+        };
+        assert!(matches!(
+            verify_proof(&problem, &cert, PolyLimits::default()),
+            Err(VerifyError::ConclusionMismatch(0))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn reject_nonstrict_homogenization_origin_trap() -> Result<(), Box<dyn std::error::Error>> {
+        // Trap: a >= 0, b >= 0 |- a + b > 0. False at origin (0, 0)!
+        // If someone tries HomogUnit with a + b = 1, origin check MUST reject!
+        let problem = Problem {
+            variables: vec!["a".into(), "b".into()],
+            assumptions: vec![parse_relation("a >= 0")?, parse_relation("b >= 0")?],
+            goal: parse_relation("a + b > 0")?,
+        };
+        let cert = ProofCert {
+            radical_lifts: vec![],
+            homogenization: Some(Homogenization {
+                scale_sum: parse("a + b")?,
+                pos_sum_step: None,
+                check_origin: true,
+            }),
+            steps: vec![
+                L0Rule::HomogUnit,
+                L0Rule::ConstPos(rat(1, 1)),
+                L0Rule::PolyIdentity {
+                    target: parse("a + b")?,
+                    base: Some(1),
+                    ideal_terms: vec![(parse("1")?, 0)],
+                },
+            ],
+            denom_guards: vec![],
+            conclusion: 2,
+        };
+        assert!(matches!(
+            verify_proof(&problem, &cert, PolyLimits::default()),
+            Err(VerifyError::InvalidHomogenization(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn reject_dos_polynomial_bomb_in_cert() -> Result<(), Box<dyn std::error::Error>> {
+        let problem = Problem {
+            variables: vec!["a".into(), "b".into(), "c".into()],
+            assumptions: vec![],
+            goal: parse_relation("(a + b + c)^500 >= 0")?,
+        };
+        let cert = ProofCert {
+            radical_lifts: vec![],
+            homogenization: None,
+            steps: vec![L0Rule::SquareNonNeg(parse("(a + b + c)^250")?)],
+            denom_guards: vec![],
+            conclusion: 0,
+        };
+        assert!(matches!(
+            verify_proof(&problem, &cert, PolyLimits::default()),
+            Err(VerifyError::Poly(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn verify_irrational_radical_counterexample_exactly() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // False inequality: a > 0 |- sqrt(a) >= 3/2 (false at a = 2 since sqrt(2) < 1.5).
+        let problem = Problem {
+            variables: vec!["a".into()],
+            assumptions: vec![parse_relation("a > 0")?],
+            goal: parse_relation("sqrt(a) >= 3/2")?,
+        };
+        let mut assignment = BTreeMap::new();
+        assignment.insert("a".to_string(), rat(2, 1));
+        let cert = CounterexampleCert {
+            assignment,
+            precision_bits: 64,
+        };
+        verify_counterexample(&problem, &cert)?;
+        Ok(())
+    }
+
+    #[test]
+    fn reject_bogus_counterexample_violating_assumption() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // True inequality: a > 0 |- a > 0. Trying a = -1 violates assumption!
+        let problem = Problem {
+            variables: vec!["a".into()],
+            assumptions: vec![parse_relation("a > 0")?],
+            goal: parse_relation("a > 0")?,
+        };
+        let mut assignment = BTreeMap::new();
+        assignment.insert("a".to_string(), rat(-1, 1));
+        let cert = CounterexampleCert {
+            assignment,
+            precision_bits: 64,
+        };
+        assert!(matches!(
+            verify_counterexample(&problem, &cert),
+            Err(VerifyError::CounterexampleViolatesAssumption(0))
+        ));
+        Ok(())
     }
 }

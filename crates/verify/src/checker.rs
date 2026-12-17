@@ -1,0 +1,694 @@
+//! Independent L0 DAG proof verifier and exact counterexample verifier.
+//! 100% pure Rust, zero C dependencies.
+
+use crate::model::{CounterexampleCert, Homogenization, L0Rule, Problem, ProofCert};
+use expr::{EvalError, Expr, Interval, Poly, PolyError, PolyLimits, RelOp, Relation};
+use num_rational::BigRational;
+use num_traits::{Signed, Zero};
+use std::collections::{BTreeMap, BTreeSet};
+use thiserror::Error;
+
+const MAX_CERT_STEPS: usize = 50_000;
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum VerifyError {
+    #[error("certificate exceeds maximum step limit {MAX_CERT_STEPS}")]
+    TooManySteps,
+    #[error("invalid step reference {0} at step {1}")]
+    InvalidStepRef(usize, usize),
+    #[error("invalid assumption index {0}")]
+    InvalidAssumptionIndex(usize),
+    #[error("invalid radical lift index {0}")]
+    InvalidRadicalLift(usize),
+    #[error("radical lift variable '{0}' is not fresh")]
+    NonFreshRadicalVar(String),
+    #[error("radical lift {0} requires a Ge or Gt step proving radicand >= 0")]
+    RadicalNotNonNeg(usize),
+    #[error("constant {0} is not strictly positive")]
+    ConstantNotPositive(String),
+    #[error("rule requires Ge or Gt premise at step {0}")]
+    ExpectedNonNeg(usize),
+    #[error("rule requires strict Gt premise at step {0}")]
+    ExpectedStrictPos(usize),
+    #[error("rule requires Eq premise at step {0}")]
+    ExpectedEq(usize),
+    #[error("polynomial identity check failed at step {0}")]
+    PolyIdentityMismatch(usize),
+    #[error("positive factor division mismatch at step {0}")]
+    DivPosFactorMismatch(usize),
+    #[error("missing or invalid denominator well-definedness guard for '{0}'")]
+    MissingDenomGuard(String),
+    #[error("homogenization invalid: {0}")]
+    InvalidHomogenization(String),
+    #[error("conclusion step {0} does not match goal")]
+    ConclusionMismatch(usize),
+    #[error("transcendental expressions are unsupported in L0 verifier")]
+    UnsupportedTranscendental,
+    #[error("polynomial error: {0}")]
+    Poly(#[from] PolyError),
+    #[error("evaluation error: {0}")]
+    Eval(#[from] EvalError),
+    #[error("counterexample missing variable '{0}'")]
+    MissingVariable(String),
+    #[error("counterexample violates assumption {0}")]
+    CounterexampleViolatesAssumption(usize),
+    #[error("counterexample does not violate goal")]
+    CounterexampleDoesNotViolateGoal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Fact {
+    Eq(Poly),
+    Ge(Poly),
+    Gt(Poly),
+    Ne(Poly),
+}
+
+impl Fact {
+    fn as_poly(&self) -> &Poly {
+        match self {
+            Self::Eq(p) | Self::Ge(p) | Self::Gt(p) | Self::Ne(p) => p,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DenomSign {
+    Pos,
+    Neg,
+    NonZero,
+}
+
+/// Apply all declared radical lifts to an expression (`sqrt(radicand)` -> `var`).
+fn apply_radical_lifts(expr: &Expr, cert: &ProofCert) -> Expr {
+    let mut current = expr.clone();
+    for lift in &cert.radical_lifts {
+        let target = Expr::Call("sqrt".to_string(), vec![lift.radicand.clone()]);
+        current = current.replace_subtree(&target, &Expr::Var(lift.var.clone()));
+    }
+    current
+}
+
+/// Determine the verified sign of denominator `q_poly` from `facts` and `denom_guards`.
+fn lookup_denom_sign(
+    q_expr: &Expr,
+    q_poly: &Poly,
+    facts: &[Fact],
+    cert: &ProofCert,
+    limits: PolyLimits,
+) -> Option<DenomSign> {
+    if let Some(c) = q_poly.as_constant() {
+        if c.is_positive() {
+            return Some(DenomSign::Pos);
+        }
+        if c.is_negative() {
+            return Some(DenomSign::Neg);
+        }
+        return None;
+    }
+    // Check explicit denom_guards matching either the raw expression or lifted polynomial.
+    for (guard_expr, step_id) in &cert.denom_guards {
+        let Some(fact) = facts.get(*step_id) else {
+            continue;
+        };
+        let lifted_guard = apply_radical_lifts(guard_expr, cert);
+        let guard_matches_expr = guard_expr == q_expr || &lifted_guard == q_expr;
+        let guard_poly = Poly::from_expr(&lifted_guard, limits).ok();
+        let guard_matches_poly = guard_poly.as_ref() == Some(q_poly);
+        if !guard_matches_expr && !guard_matches_poly {
+            continue;
+        }
+        match fact {
+            Fact::Gt(p) if p == q_poly => return Some(DenomSign::Pos),
+            Fact::Gt(p) if p == &q_poly.neg() => return Some(DenomSign::Neg),
+            Fact::Ne(p) if p == q_poly || p == &q_poly.neg() => return Some(DenomSign::NonZero),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Reduce a rational expression `e` to `(num, den, den_sign)` while checking EVERY
+/// syntactic denominator has a valid guard in `facts`.
+fn checked_rational_form(
+    e: &Expr,
+    facts: &[Fact],
+    cert: &ProofCert,
+    limits: PolyLimits,
+    require_strict_sign: bool,
+) -> Result<(Poly, Poly, DenomSign), VerifyError> {
+    let lifted = apply_radical_lifts(e, cert);
+    if lifted.has_transcendental() {
+        return Err(VerifyError::UnsupportedTranscendental);
+    }
+    // Verify every syntactic denominator appearing in `lifted`.
+    for d in lifted.denominators() {
+        let d_poly = Poly::from_expr(&d, limits)?;
+        let sign = lookup_denom_sign(&d, &d_poly, facts, cert, limits);
+        match (sign, require_strict_sign) {
+            (Some(DenomSign::Pos | DenomSign::Neg), _) => {}
+            (Some(DenomSign::NonZero), false) => {}
+            _ => return Err(VerifyError::MissingDenomGuard(d.to_string())),
+        }
+    }
+    let (num, den) = Poly::rational_from_expr(&lifted, limits)?;
+    let den_sign = infer_product_sign(&lifted, facts, cert, limits, require_strict_sign)?;
+    Ok((num, den, den_sign))
+}
+
+/// Compute exact sign of the denominator produced by `Poly::rational_from_expr`.
+fn infer_product_sign(
+    e: &Expr,
+    facts: &[Fact],
+    cert: &ProofCert,
+    limits: PolyLimits,
+    require_strict_sign: bool,
+) -> Result<DenomSign, VerifyError> {
+    fn mul_sign(a: DenomSign, b: DenomSign) -> DenomSign {
+        match (a, b) {
+            (DenomSign::Pos, DenomSign::Pos) | (DenomSign::Neg, DenomSign::Neg) => DenomSign::Pos,
+            (DenomSign::Pos, DenomSign::Neg) | (DenomSign::Neg, DenomSign::Pos) => DenomSign::Neg,
+            _ => DenomSign::NonZero,
+        }
+    }
+
+    match e {
+        Expr::Num(_) | Expr::Var(_) => Ok(DenomSign::Pos),
+        Expr::Neg(a) => infer_product_sign(a, facts, cert, limits, require_strict_sign),
+        Expr::Add(a, b) | Expr::Sub(a, b) => {
+            let (_, d1) = Poly::rational_from_expr(a, limits)?;
+            let (_, d2) = Poly::rational_from_expr(b, limits)?;
+            let s1 = infer_product_sign(a, facts, cert, limits, require_strict_sign)?;
+            if d1 == d2 {
+                Ok(s1)
+            } else {
+                let s2 = infer_product_sign(b, facts, cert, limits, require_strict_sign)?;
+                Ok(mul_sign(s1, s2))
+            }
+        }
+        Expr::Mul(a, b) => {
+            let s1 = infer_product_sign(a, facts, cert, limits, require_strict_sign)?;
+            let s2 = infer_product_sign(b, facts, cert, limits, require_strict_sign)?;
+            Ok(mul_sign(s1, s2))
+        }
+        Expr::Div(a, b) => {
+            let s1 = infer_product_sign(a, facts, cert, limits, require_strict_sign)?;
+            let (n2, _) = Poly::rational_from_expr(b, limits)?;
+            // Sign of `b`'s numerator: if `b` itself is a polynomial, n2 == b_poly.
+            let b_sign = lookup_denom_sign(b, &n2, facts, cert, limits)
+                .ok_or_else(|| VerifyError::MissingDenomGuard(b.to_string()))?;
+            if require_strict_sign && b_sign == DenomSign::NonZero {
+                return Err(VerifyError::MissingDenomGuard(b.to_string()));
+            }
+            Ok(mul_sign(s1, b_sign))
+        }
+        Expr::Pow(base, exp) => {
+            let e_poly = Poly::from_expr(exp, limits)?;
+            let Some(c) = e_poly.as_constant() else {
+                return Err(VerifyError::Poly(PolyError::NotAPolynomial(
+                    "non-constant exponent".to_string(),
+                )));
+            };
+            let abs_e = c.numer().magnitude().clone();
+            let is_even = (&abs_e % 2u32).is_zero();
+            if c.is_negative() {
+                let (nb, _) = Poly::rational_from_expr(base, limits)?;
+                let b_sign = lookup_denom_sign(base, &nb, facts, cert, limits)
+                    .ok_or_else(|| VerifyError::MissingDenomGuard(base.to_string()))?;
+                if require_strict_sign && b_sign == DenomSign::NonZero && !is_even {
+                    return Err(VerifyError::MissingDenomGuard(base.to_string()));
+                }
+                if is_even {
+                    Ok(DenomSign::Pos)
+                } else {
+                    Ok(b_sign)
+                }
+            } else {
+                let sb = infer_product_sign(base, facts, cert, limits, require_strict_sign)?;
+                if is_even { Ok(DenomSign::Pos) } else { Ok(sb) }
+            }
+        }
+        Expr::Call(name, _) => Err(VerifyError::Poly(PolyError::NotAPolynomial(name.clone()))),
+    }
+}
+
+/// Convert a relation `lhs op rhs` into a normalized polynomial `Fact`
+/// after verifying all denominators.
+fn relation_to_fact(
+    rel: &Relation,
+    facts: &[Fact],
+    cert: &ProofCert,
+    limits: PolyLimits,
+) -> Result<Fact, VerifyError> {
+    let is_ineq = matches!(rel.op, RelOp::Ge | RelOp::Gt | RelOp::Le | RelOp::Lt);
+    let (n1, d1, s1) = checked_rational_form(&rel.lhs, facts, cert, limits, is_ineq)?;
+    let (n2, d2, s2) = checked_rational_form(&rel.rhs, facts, cert, limits, is_ineq)?;
+    let diff = n1.mul(&d2, limits)?.sub(&n2.mul(&d1, limits)?, limits)?;
+    let prod_sign = match (s1, s2) {
+        (DenomSign::Pos, DenomSign::Pos) | (DenomSign::Neg, DenomSign::Neg) => DenomSign::Pos,
+        (DenomSign::Pos, DenomSign::Neg) | (DenomSign::Neg, DenomSign::Pos) => DenomSign::Neg,
+        _ => DenomSign::NonZero,
+    };
+    let signed_diff = match prod_sign {
+        DenomSign::Pos => diff,
+        DenomSign::Neg => diff.neg(),
+        DenomSign::NonZero => {
+            if is_ineq {
+                return Err(VerifyError::MissingDenomGuard(rel.to_string()));
+            }
+            diff
+        }
+    };
+    Ok(match rel.op {
+        RelOp::Eq => Fact::Eq(signed_diff),
+        RelOp::Ne => Fact::Ne(signed_diff),
+        RelOp::Ge => Fact::Ge(signed_diff),
+        RelOp::Gt => Fact::Gt(signed_diff),
+        RelOp::Le => Fact::Ge(signed_diff.neg()),
+        RelOp::Lt => Fact::Gt(signed_diff.neg()),
+    })
+}
+
+/// Validate a homogenization declaration on `problem`.
+fn validate_homogenization(
+    problem: &Problem,
+    homog: &Homogenization,
+    facts: &[Fact],
+    cert: &ProofCert,
+    limits: PolyLimits,
+) -> Result<Poly, VerifyError> {
+    let scale_poly = Poly::from_expr(&homog.scale_sum, limits)?;
+    if scale_poly.is_homogeneous() != Some(1) {
+        return Err(VerifyError::InvalidHomogenization(
+            "scale_sum must be homogeneous of degree 1".to_string(),
+        ));
+    }
+    // Check that every assumption and the goal are homogeneous in `problem.variables`.
+    // (For rational expressions `n/d`, both `n` and `d` must be homogeneous.)
+    let check_rel_homog = |rel: &Relation| -> Result<(), VerifyError> {
+        let l = apply_radical_lifts(&rel.lhs, cert);
+        let r = apply_radical_lifts(&rel.rhs, cert);
+        let (n1, d1) = Poly::rational_from_expr(&l, limits)?;
+        let (n2, d2) = Poly::rational_from_expr(&r, limits)?;
+        let diff = n1.mul(&d2, limits)?.sub(&n2.mul(&d1, limits)?, limits)?;
+        if diff.is_homogeneous().is_none()
+            || d1.is_homogeneous().is_none()
+            || d2.is_homogeneous().is_none()
+        {
+            return Err(VerifyError::InvalidHomogenization(format!(
+                "non-homogeneous relation: {rel}"
+            )));
+        }
+        Ok(())
+    };
+    for a in &problem.assumptions {
+        check_rel_homog(a)?;
+    }
+    check_rel_homog(&problem.goal)?;
+
+    // Either scale_sum > 0 is proved, OR origin must be checked explicitly.
+    if let Some(pos_step) = homog.pos_sum_step {
+        match facts.get(pos_step) {
+            Some(Fact::Gt(p)) if p == &scale_poly => return Ok(scale_poly),
+            _ => {
+                return Err(VerifyError::InvalidHomogenization(
+                    "pos_sum_step does not prove scale_sum > 0".to_string(),
+                ));
+            }
+        }
+    }
+    if !homog.check_origin {
+        return Err(VerifyError::InvalidHomogenization(
+            "missing pos_sum_step and check_origin is false".to_string(),
+        ));
+    }
+    // Check origin x_i = 0: if all assumptions hold at origin, goal MUST be well-defined and hold!
+    let zero_env: BTreeMap<String, Interval> = problem
+        .variables
+        .iter()
+        .map(|v| (v.clone(), Interval::point(BigRational::zero())))
+        .collect();
+    let mut origin_assumptions_hold = true;
+    for a in &problem.assumptions {
+        match eval_relation_interval(a, &zero_env, 64) {
+            Ok(Some(true)) => {}
+            _ => {
+                origin_assumptions_hold = false;
+                break;
+            }
+        }
+    }
+    if origin_assumptions_hold {
+        // Goal must be well-defined (no 0/0) and hold at origin!
+        for d in problem
+            .goal
+            .lhs
+            .denominators()
+            .into_iter()
+            .chain(problem.goal.rhs.denominators())
+        {
+            let iv = d.eval_interval(&zero_env, 64).map_err(|_| {
+                VerifyError::InvalidHomogenization("goal denominator undefined at origin".into())
+            })?;
+            if iv.contains_zero() {
+                return Err(VerifyError::InvalidHomogenization(
+                    "goal denominator vanishes at origin".into(),
+                ));
+            }
+        }
+        match eval_relation_interval(&problem.goal, &zero_env, 64) {
+            Ok(Some(true)) => {}
+            _ => {
+                return Err(VerifyError::InvalidHomogenization(
+                    "goal does not hold at origin".into(),
+                ));
+            }
+        }
+    }
+    Ok(scale_poly)
+}
+
+fn get_fact(id: usize, step_idx: usize, facts: &[Fact]) -> Result<&Fact, VerifyError> {
+    if id >= step_idx {
+        return Err(VerifyError::InvalidStepRef(id, step_idx));
+    }
+    facts
+        .get(id)
+        .ok_or(VerifyError::InvalidStepRef(id, step_idx))
+}
+
+/// Replay and verify an L0 DAG proof certificate against `problem`.
+/// Returns `Ok(())` ONLY if every step, denominator guard, radical lift, and conclusion is exact.
+pub fn verify_proof(
+    problem: &Problem,
+    cert: &ProofCert,
+    limits: PolyLimits,
+) -> Result<(), VerifyError> {
+    if cert.steps.len() > MAX_CERT_STEPS {
+        return Err(VerifyError::TooManySteps);
+    }
+    if problem.goal.lhs.has_transcendental() || problem.goal.rhs.has_transcendental() {
+        return Err(VerifyError::UnsupportedTranscendental);
+    }
+
+    // Validate radical lift variable freshness.
+    let mut used_vars: BTreeSet<String> = problem.variables.iter().cloned().collect();
+    for lift in &cert.radical_lifts {
+        if !used_vars.insert(lift.var.clone()) {
+            return Err(VerifyError::NonFreshRadicalVar(lift.var.clone()));
+        }
+    }
+
+    let mut facts: Vec<Fact> = Vec::with_capacity(cert.steps.len());
+
+    for (step_idx, rule) in cert.steps.iter().enumerate() {
+        let fact = match rule {
+            L0Rule::Assume(idx) => {
+                let rel = problem
+                    .assumptions
+                    .get(*idx)
+                    .ok_or(VerifyError::InvalidAssumptionIndex(*idx))?;
+                relation_to_fact(rel, &facts, cert, limits)?
+            }
+            L0Rule::ConstPos(c) => {
+                if !c.is_positive() {
+                    return Err(VerifyError::ConstantNotPositive(c.to_string()));
+                }
+                Fact::Gt(Poly::constant(c.clone()))
+            }
+            L0Rule::ConstZero => Fact::Eq(Poly::zero()),
+            L0Rule::SquareNonNeg(e) => {
+                let p = Poly::from_expr(&apply_radical_lifts(e, cert), limits)?;
+                Fact::Ge(p.mul(&p, limits)?)
+            }
+            L0Rule::AddNonNeg(a, b) => {
+                let fa = get_fact(*a, step_idx, &facts)?;
+                let fb = get_fact(*b, step_idx, &facts)?;
+                match (fa, fb) {
+                    (Fact::Ge(pa), Fact::Ge(pb)) => Fact::Ge(pa.add(pb, limits)?),
+                    (Fact::Gt(pa), Fact::Ge(pb))
+                    | (Fact::Ge(pa), Fact::Gt(pb))
+                    | (Fact::Gt(pa), Fact::Gt(pb)) => Fact::Gt(pa.add(pb, limits)?),
+                    (Fact::Eq(_) | Fact::Ne(_), _) => return Err(VerifyError::ExpectedNonNeg(*a)),
+                    (_, Fact::Eq(_) | Fact::Ne(_)) => return Err(VerifyError::ExpectedNonNeg(*b)),
+                }
+            }
+            L0Rule::MulNonNeg(a, b) => {
+                let fa = get_fact(*a, step_idx, &facts)?;
+                let fb = get_fact(*b, step_idx, &facts)?;
+                match (fa, fb) {
+                    (Fact::Ge(pa) | Fact::Gt(pa), Fact::Ge(pb) | Fact::Gt(pb)) => {
+                        Fact::Ge(pa.mul(pb, limits)?)
+                    }
+                    (Fact::Eq(_) | Fact::Ne(_), _) => return Err(VerifyError::ExpectedNonNeg(*a)),
+                    (_, Fact::Eq(_) | Fact::Ne(_)) => return Err(VerifyError::ExpectedNonNeg(*b)),
+                }
+            }
+            L0Rule::MulPos(a, b) => {
+                let fa = get_fact(*a, step_idx, &facts)?;
+                let fb = get_fact(*b, step_idx, &facts)?;
+                match (fa, fb) {
+                    (Fact::Gt(pa), Fact::Gt(pb)) => Fact::Gt(pa.mul(pb, limits)?),
+                    (Fact::Gt(_), _) => return Err(VerifyError::ExpectedStrictPos(*b)),
+                    _ => return Err(VerifyError::ExpectedStrictPos(*a)),
+                }
+            }
+            L0Rule::WeakenGtToGe(a) => match get_fact(*a, step_idx, &facts)? {
+                Fact::Gt(p) => Fact::Ge(p.clone()),
+                _ => return Err(VerifyError::ExpectedStrictPos(*a)),
+            },
+            L0Rule::PolyIdentity {
+                target,
+                base,
+                ideal_terms,
+            } => {
+                let target_poly = Poly::from_expr(&apply_radical_lifts(target, cert), limits)?;
+                let mut ideal_sum = Poly::zero();
+                for (coeff_expr, eq_step) in ideal_terms {
+                    let h = Poly::from_expr(&apply_radical_lifts(coeff_expr, cert), limits)?;
+                    let Fact::Eq(eq_poly) = get_fact(*eq_step, step_idx, &facts)? else {
+                        return Err(VerifyError::ExpectedEq(*eq_step));
+                    };
+                    ideal_sum = ideal_sum.add(&h.mul(eq_poly, limits)?, limits)?;
+                }
+                if let Some(base_id) = base {
+                    let base_fact = get_fact(*base_id, step_idx, &facts)?;
+                    let diff = target_poly.sub(base_fact.as_poly(), limits)?;
+                    if diff != ideal_sum {
+                        return Err(VerifyError::PolyIdentityMismatch(step_idx));
+                    }
+                    match base_fact {
+                        Fact::Eq(_) => Fact::Eq(target_poly),
+                        Fact::Ge(_) => Fact::Ge(target_poly),
+                        Fact::Gt(_) => Fact::Gt(target_poly),
+                        Fact::Ne(_) => Fact::Ne(target_poly),
+                    }
+                } else {
+                    if target_poly != ideal_sum {
+                        return Err(VerifyError::PolyIdentityMismatch(step_idx));
+                    }
+                    Fact::Eq(target_poly)
+                }
+            }
+            L0Rule::InvertPos(a) => match get_fact(*a, step_idx, &facts)? {
+                Fact::Gt(p) => Fact::Ne(p.clone()),
+                _ => return Err(VerifyError::ExpectedStrictPos(*a)),
+            },
+            L0Rule::InvertNeg(a) => match get_fact(*a, step_idx, &facts)? {
+                Fact::Gt(p) => Fact::Ne(p.neg()),
+                _ => return Err(VerifyError::ExpectedStrictPos(*a)),
+            },
+            L0Rule::DivPosFactor {
+                product_step,
+                pos_factor_step,
+                quotient,
+            } => {
+                let prod_fact = get_fact(*product_step, step_idx, &facts)?;
+                let Fact::Gt(m_poly) = get_fact(*pos_factor_step, step_idx, &facts)? else {
+                    return Err(VerifyError::ExpectedStrictPos(*pos_factor_step));
+                };
+                let q_poly = Poly::from_expr(&apply_radical_lifts(quotient, cert), limits)?;
+                let expected = m_poly.mul(&q_poly, limits)?;
+                match prod_fact {
+                    Fact::Ge(p) if p == &expected => Fact::Ge(q_poly),
+                    Fact::Gt(p) if p == &expected => Fact::Gt(q_poly),
+                    Fact::Eq(p) if p == &expected => Fact::Eq(q_poly),
+                    _ => return Err(VerifyError::DivPosFactorMismatch(step_idx)),
+                }
+            }
+            L0Rule::RadicalNonNeg(idx) => {
+                let lift = cert
+                    .radical_lifts
+                    .get(*idx)
+                    .ok_or(VerifyError::InvalidRadicalLift(*idx))?;
+                let rad_poly = Poly::from_expr(&apply_radical_lifts(&lift.radicand, cert), limits)?;
+                match get_fact(lift.nonneg_step, step_idx, &facts)? {
+                    Fact::Ge(p) | Fact::Gt(p) if p == &rad_poly => Fact::Ge(Poly::var(&lift.var)),
+                    _ => return Err(VerifyError::RadicalNotNonNeg(*idx)),
+                }
+            }
+            L0Rule::RadicalEq(idx) => {
+                let lift = cert
+                    .radical_lifts
+                    .get(*idx)
+                    .ok_or(VerifyError::InvalidRadicalLift(*idx))?;
+                let rad_poly = Poly::from_expr(&apply_radical_lifts(&lift.radicand, cert), limits)?;
+                match get_fact(lift.nonneg_step, step_idx, &facts)? {
+                    Fact::Ge(p) | Fact::Gt(p) if p == &rad_poly => {
+                        let r = Poly::var(&lift.var);
+                        let r_sq = r.mul(&r, limits)?;
+                        Fact::Eq(r_sq.sub(&rad_poly, limits)?)
+                    }
+                    _ => return Err(VerifyError::RadicalNotNonNeg(*idx)),
+                }
+            }
+            L0Rule::HomogUnit => {
+                let Some(homog) = &cert.homogenization else {
+                    return Err(VerifyError::InvalidHomogenization(
+                        "no homogenization declared".to_string(),
+                    ));
+                };
+                let scale_poly = validate_homogenization(problem, homog, &facts, cert, limits)?;
+                Fact::Eq(scale_poly.sub(&Poly::one(), limits)?)
+            }
+        };
+        facts.push(fact);
+    }
+
+    // Verify the goal (including ALL syntactic denominator guards of the goal!).
+    let expected_goal = relation_to_fact(&problem.goal, &facts, cert, limits)?;
+    let actual = facts
+        .get(cert.conclusion)
+        .ok_or(VerifyError::InvalidStepRef(cert.conclusion, facts.len()))?;
+
+    let matches = match (&expected_goal, actual) {
+        (Fact::Eq(e), Fact::Eq(a)) => e == a,
+        (Fact::Ge(e), Fact::Ge(a) | Fact::Gt(a) | Fact::Eq(a)) => e == a,
+        (Fact::Gt(e), Fact::Gt(a)) => e == a,
+        (Fact::Ne(e), Fact::Ne(a) | Fact::Gt(a)) => e == a || e == &a.neg(),
+        _ => false,
+    };
+    if !matches {
+        return Err(VerifyError::ConclusionMismatch(cert.conclusion));
+    }
+    Ok(())
+}
+
+/// Evaluate a relation under exact `BigRational` intervals.
+/// Returns `Ok(Some(true))` if provably true, `Ok(Some(false))` if provably false,
+/// `Ok(None)` if indeterminate at this interval width.
+fn eval_relation_interval(
+    rel: &Relation,
+    env: &BTreeMap<String, Interval>,
+    precision_bits: u32,
+) -> Result<Option<bool>, VerifyError> {
+    if rel.lhs.has_transcendental() || rel.rhs.has_transcendental() {
+        return Err(VerifyError::UnsupportedTranscendental);
+    }
+    let lhs = rel.lhs.eval_interval(env, precision_bits)?;
+    let rhs = rel.rhs.eval_interval(env, precision_bits)?;
+    let diff = lhs.sub(&rhs);
+    Ok(match rel.op {
+        RelOp::Eq => {
+            if diff.lo() == diff.hi() && diff.lo().is_zero() {
+                Some(true)
+            } else if !diff.contains_zero() {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        RelOp::Ne => {
+            if !diff.contains_zero() {
+                Some(true)
+            } else if diff.lo() == diff.hi() && diff.lo().is_zero() {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        RelOp::Ge => {
+            if diff.is_nonneg() {
+                Some(true)
+            } else if diff.is_strictly_neg() {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        RelOp::Gt => {
+            if diff.is_strictly_pos() {
+                Some(true)
+            } else if diff.is_nonpos() {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        RelOp::Le => {
+            if diff.is_nonpos() {
+                Some(true)
+            } else if diff.is_strictly_pos() {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        RelOp::Lt => {
+            if diff.is_strictly_neg() {
+                Some(true)
+            } else if diff.is_nonneg() {
+                Some(false)
+            } else {
+                None
+            }
+        }
+    })
+}
+
+/// Verify an exact rational (or rational-interval) counterexample certificate.
+/// Returns `Ok(())` ONLY if all assumptions are provably satisfied, all goal denominators
+/// are provably non-zero, and the goal is provably violated.
+pub fn verify_counterexample(
+    problem: &Problem,
+    cert: &CounterexampleCert,
+) -> Result<(), VerifyError> {
+    let mut env = BTreeMap::new();
+    for v in &problem.variables {
+        let val = cert
+            .assignment
+            .get(v)
+            .ok_or_else(|| VerifyError::MissingVariable(v.clone()))?;
+        env.insert(v.clone(), Interval::point(val.clone()));
+    }
+    let bits = cert.precision_bits.clamp(32, 1024);
+
+    // Every assumption must be provably satisfied.
+    for (idx, assumption) in problem.assumptions.iter().enumerate() {
+        let holds = eval_relation_interval(assumption, &env, bits)?;
+        if holds != Some(true) {
+            return Err(VerifyError::CounterexampleViolatesAssumption(idx));
+        }
+    }
+
+    // Every denominator in the goal must be provably non-zero.
+    for d in problem
+        .goal
+        .lhs
+        .denominators()
+        .into_iter()
+        .chain(problem.goal.rhs.denominators())
+    {
+        let iv = d.eval_interval(&env, bits)?;
+        if iv.contains_zero() {
+            return Err(VerifyError::MissingDenomGuard(d.to_string()));
+        }
+    }
+
+    // The goal must be provably false.
+    let goal_holds = eval_relation_interval(&problem.goal, &env, bits)?;
+    if goal_holds != Some(false) {
+        return Err(VerifyError::CounterexampleDoesNotViolateGoal);
+    }
+    Ok(())
+}

@@ -41,6 +41,7 @@ fn numerical_opt_bound(problem: &Problem, is_ge: bool) -> Option<f64> {
     let mut sum_target: Option<f64> = None;
     let mut prod_target: Option<f64> = None;
     let mut sq_target: Option<f64> = None;
+    let mut generic_eq: Option<&Relation> = None;
 
     for a in &problem.assumptions {
         match (&a.lhs, a.op, &a.rhs) {
@@ -71,12 +72,26 @@ fn numerical_opt_bound(problem: &Problem, is_ge: bool) -> Option<f64> {
                         prod_target = Some(k);
                     } else if s == sq_s {
                         sq_target = Some(k);
+                    } else if generic_eq.is_none() {
+                        generic_eq = Some(a);
                     }
+                } else if generic_eq.is_none() {
+                    generic_eq = Some(a);
                 }
             }
             _ => {}
         }
     }
+
+    let eval_eq_scaled = |eq: &Relation, vals: &[f64], t: f64| -> Option<f64> {
+        let env: BTreeMap<String, f64> = problem
+            .variables
+            .iter()
+            .cloned()
+            .zip(vals.iter().map(|v| v * t))
+            .collect();
+        Some(eq.lhs.eval_f64(&env)? - eq.rhs.eval_f64(&env)?)
+    };
 
     let project = |vals: &mut [f64]| -> bool {
         for v in vals.iter_mut() {
@@ -116,6 +131,41 @@ fn numerical_opt_bound(problem: &Problem, is_ge: bool) -> Option<f64> {
             let sc = (k / s2).sqrt();
             for v in vals.iter_mut() {
                 *v *= sc;
+            }
+        } else if let Some(eq) = generic_eq {
+            // General 1D radial scaling projection `x -> t * x` via bisection on `t > 0`.
+            // Handles `ab+bc+ca = K`, `a+b+c = abc`, `1/a+1/b+1/c = K`, `a^3+b^3+c^3 = K`, etc.
+            let mut lo = 1e-3f64;
+            let mut hi = 1e2f64;
+            let Some(mut f_lo) = eval_eq_scaled(eq, vals, lo) else {
+                return false;
+            };
+            let Some(f_hi) = eval_eq_scaled(eq, vals, hi) else {
+                return false;
+            };
+            if f_lo * f_hi > 0.0 {
+                return false;
+            }
+            for _ in 0..36 {
+                let mid = (lo * hi).sqrt();
+                let Some(f_mid) = eval_eq_scaled(eq, vals, mid) else {
+                    return false;
+                };
+                if f_mid.abs() < 1e-10 {
+                    lo = mid;
+                    hi = mid;
+                    break;
+                }
+                if f_lo * f_mid <= 0.0 {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                    f_lo = f_mid;
+                }
+            }
+            let t = (lo * hi).sqrt();
+            for v in vals.iter_mut() {
+                *v *= t;
             }
         }
         true
@@ -289,12 +339,13 @@ pub fn solve_bound(
         }
     }
 
-    // Also run multi-start numerical optimizer to discover tight rational constants not hit by canonical points!
+    // Also run multi-start numerical optimizer once to discover tight rational constants not hit by canonical points!
     // Require tight agreement (< 1e-6) and clean denominator (<= 60) so irrational optima are never falsely snapped.
-    if let Some(num_opt) = numerical_opt_bound(problem, is_ge)
-        && let Some(snapped) = snap_rational(num_opt, 60)
+    let num_opt = numerical_opt_bound(problem, is_ge);
+    if let Some(opt_v) = num_opt
+        && let Some(snapped) = snap_rational(opt_v, 60)
         && let Some(sf) = snapped.to_f64()
-        && (sf - num_opt).abs() < 1e-6
+        && (sf - opt_v).abs() < 1e-6
         && !candidates.iter().any(|(c, _)| c == &snapped)
     {
         candidates.push((snapped, None));
@@ -310,13 +361,13 @@ pub fn solve_bound(
 
     for (cand, witness) in candidates {
         // Guard against proving a loose bound when numerical optimizer found a strictly tighter value!
-        if let Some(num_opt) = numerical_opt_bound(problem, is_ge)
+        if let Some(opt_v) = num_opt
             && let Some(cf) = cand.to_f64()
         {
             let is_loose = if is_ge {
-                cf < num_opt - 1e-3
+                cf < opt_v - 1e-3
             } else {
-                cf > num_opt + 1e-3
+                cf > opt_v + 1e-3
             };
             if is_loose {
                 continue;

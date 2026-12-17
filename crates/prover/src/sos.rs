@@ -166,14 +166,14 @@ fn monomial_to_poly(m: &Monomial, limits: PolyLimits) -> Option<Poly> {
     Some(p)
 }
 
-/// Detect a homogeneous positive sum equality constraint `S = K` (`K > 0`) of degree `d_eq` in {1, 2}
-/// (e.g. `a + b + c = 1`, `a^2 + b^2 + c^2 = 3`, `a*b + b*c + c*a = 1`).
+/// Detect a homogeneous positive sum/product equality constraint `S = K` (`K > 0`) of degree `d_eq` in {1, 2, 3}
+/// (e.g. `a + b + c = 1`, `a^2 + b^2 + c^2 = 3`, `a*b + b*c + c*a = 1`, `a*b*c = 1`).
 /// Returns `(S, d_eq, K, eq_step, sign)` where `eq_poly = sign * (S - K)`.
 fn detect_homog_sum_eq(
     eq_constraints: &[(Poly, usize)],
     limits: PolyLimits,
 ) -> Option<(Poly, u32, BigRational, usize, BigRational)> {
-    for target_deg in [1u32, 2u32] {
+    for target_deg in [1u32, 2u32, 3u32] {
         for (eq_p, eq_step) in eq_constraints {
             if eq_p.degree() != target_deg {
                 continue;
@@ -344,7 +344,7 @@ fn solve_weighted_sos(
         eq_var_offsets.push((total_vars, basis.len()));
         total_vars += basis.len();
     }
-    if total_vars == 0 || total_vars > 900 {
+    if total_vars == 0 || total_vars > 1200 {
         return None;
     }
 
@@ -700,7 +700,7 @@ fn solve_weighted_sos_facial(
         eq_var_offsets.push((total_vars, basis.len()));
         total_vars += basis.len();
     }
-    if total_vars == 0 || total_vars > 900 {
+    if total_vars == 0 || total_vars > 1200 {
         return None;
     }
 
@@ -1579,12 +1579,45 @@ pub fn prove_inequality_sos(
                 if deg == 0 {
                     let one_gt = builder.push_step(L0Rule::ConstPos(BigRational::one()));
                     margin_candidates.push((Poly::one(), one_gt));
-                } else if let Ok(pow_p) = sum_p.pow(deg, limits) {
-                    let mut pow_s = sum_s;
-                    for _ in 1..deg {
-                        pow_s = builder.push_step(L0Rule::MulPos(pow_s, sum_s));
+                } else {
+                    // First try `prod(pos_vars) * (sum pos_vars)^(deg - n)` when `deg >= n`,
+                    // because it vanishes on coordinate axes while staying strictly positive on `x_i > 0`!
+                    let n_pos = pos_vars.len() as u32;
+                    if deg >= n_pos {
+                        let mut prod_p = Poly::var(&pos_vars[0].0);
+                        let mut prod_s = pos_vars[0].1;
+                        let mut ok_prod = true;
+                        for (v, s) in &pos_vars[1..] {
+                            if let Ok(next_p) = prod_p.mul(&Poly::var(v), limits) {
+                                prod_p = next_p;
+                                prod_s = builder.push_step(L0Rule::MulPos(prod_s, *s));
+                            } else {
+                                ok_prod = false;
+                                break;
+                            }
+                        }
+                        if ok_prod {
+                            let rem = deg - n_pos;
+                            if rem == 0 {
+                                margin_candidates.push((prod_p, prod_s));
+                            } else if let Ok(sum_rem) = sum_p.pow(rem, limits)
+                                && let Ok(full_p) = prod_p.mul(&sum_rem, limits)
+                            {
+                                let mut full_s = prod_s;
+                                for _ in 0..rem {
+                                    full_s = builder.push_step(L0Rule::MulPos(full_s, sum_s));
+                                }
+                                margin_candidates.push((full_p, full_s));
+                            }
+                        }
                     }
-                    margin_candidates.push((pow_p, pow_s));
+                    if let Ok(pow_p) = sum_p.pow(deg, limits) {
+                        let mut pow_s = sum_s;
+                        for _ in 1..deg {
+                            pow_s = builder.push_step(L0Rule::MulPos(pow_s, sum_s));
+                        }
+                        margin_candidates.push((pow_p, pow_s));
+                    }
                 }
             }
         }
@@ -1646,7 +1679,25 @@ pub fn prove_inequality_sos(
         let boosted = target_poly.mul(&mult_poly, limits).ok()?;
         let base_deg = boosted.degree();
         let mut try_degs = vec![base_deg];
-        if min_eq_deg > base_deg && min_eq_deg <= max_sos_deg {
+        // For non-homogeneous odd-degree polynomials (e.g. deg 3), lifting SOS degree to `base_deg + 1`
+        // (e.g. deg 4) enables quadratic squares in the `1` block.
+        if boosted.is_homogeneous().is_none()
+            && !base_deg.is_multiple_of(2)
+            && base_deg < max_sos_deg.min(6)
+            && !try_degs.contains(&(base_deg + 1))
+        {
+            try_degs.push(base_deg + 1);
+        }
+        // Under equality constraints (e.g. `a*b*c = 1`), allow one degree-2 Putinar lift up to deg 6.
+        if !eq_constraints.is_empty()
+            && all_vars.len() <= 3
+            && mult_step.is_none()
+            && base_deg + 2 <= max_sos_deg.min(6)
+            && !try_degs.contains(&(base_deg + 2))
+        {
+            try_degs.push(base_deg + 2);
+        }
+        if min_eq_deg > base_deg && min_eq_deg <= max_sos_deg && !try_degs.contains(&min_eq_deg) {
             try_degs.push(min_eq_deg);
         }
         for sos_deg in try_degs {

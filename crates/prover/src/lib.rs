@@ -11,7 +11,10 @@ pub mod tangent;
 
 pub use bound_rel::{solve_bound, solve_relation};
 pub use counterexample::find_counterexample;
-pub use discover::{L1Lemma, discover_l1_lemmas, save_l1_lemmas};
+pub use discover::{
+    DiscoveryBudget, DiscoveryStats, L1Lemma, discover_l1_lemmas, discover_l1_lemmas_with_stats,
+    save_l1_lemmas,
+};
 pub use strategy::{BoundOutcome, ProverConfig, RelationOutcome, SolveOutcome, Strategy};
 
 use egraph::prove_equality_cert;
@@ -64,8 +67,17 @@ impl Strategy for BaselineStrategy {
             return SolveOutcome::Proved(cert);
         }
 
-        // Step 3b: L1 radical upper-bound application (`sqrt(A) <= (A + c^2)/(2c)`) with L0 expansion.
+        // Step 3b: L1 radical upper/lower-bound application with 100% pure-L0 inline expansion.
         if let Some(cert) = l1_apply::prove_radical_sum_via_l1(
+            problem,
+            config.max_multiplier_degree,
+            config.max_sos_degree,
+            config.max_sos_vars,
+            limits,
+        ) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = l1_apply::prove_recip_radical_sum_via_l1(
             problem,
             config.max_multiplier_degree,
             config.max_sos_degree,
@@ -285,6 +297,22 @@ mod tests {
             SolveOutcome::Proved(cert) => verify_proof(&p_d2, &cert, PolyLimits::default())?,
             other => panic!("expected deg-2 homogenized inequality to be proved, got {other:?}"),
         }
+
+        // Reciprocal-radical L1 inline expansion: a+b+c = 3 |- 1/sqrt(3*a+1) + 1/sqrt(3*b+1) + 1/sqrt(3*c+1) >= 3/2
+        let p_recip = Problem {
+            variables: vec!["a".into(), "b".into(), "c".into()],
+            assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("c > 0")?,
+                parse_relation("a + b + c = 3")?,
+            ],
+            goal: parse_relation("1/sqrt(3*a + 1) + 1/sqrt(3*b + 1) + 1/sqrt(3*c + 1) >= 3/2")?,
+        };
+        let cert_recip =
+            l1_apply::prove_recip_radical_sum_via_l1(&p_recip, 2, 6, 4, PolyLimits::default())
+                .ok_or("expected reciprocal radical L1 proof")?;
+        verify_proof(&p_recip, &cert_recip, PolyLimits::default())?;
         Ok(())
     }
 }

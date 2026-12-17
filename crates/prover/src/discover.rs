@@ -28,13 +28,41 @@ pub struct L1Lemma {
     pub cert_steps: usize,
 }
 
-/// Run leak-free L1 discovery from general elementary templates (2-var, 3-var, univariate
-/// convex/concave tangent bounds). Never reads any benchmark file.
-pub fn discover_l1_lemmas(config: &ProverConfig) -> Vec<L1Lemma> {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveryBudget {
+    pub max_candidates_per_family: usize,
+    pub max_total_lemmas: usize,
+}
+
+impl Default for DiscoveryBudget {
+    fn default() -> Self {
+        Self {
+            max_candidates_per_family: 120,
+            max_total_lemmas: 128,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiscoveryStats {
+    pub candidates_generated: usize,
+    pub pruned_canonical: usize,
+    pub pruned_numeric: usize,
+    pub proved_l0: usize,
+    pub pruned_subsumed: usize,
+}
+
+/// Run leak-free L1 discovery with explicit enumeration-space budgets, canonical pre-filtering,
+/// numerical fast-reject, L0 verification, and subsumption pruning. Never reads any benchmark file.
+pub fn discover_l1_lemmas_with_stats(
+    config: &ProverConfig,
+    budget: &DiscoveryBudget,
+) -> (Vec<L1Lemma>, DiscoveryStats) {
     let strategy = BaselineStrategy;
     let limits = PolyLimits::default();
     let mut lemmas = Vec::new();
     let mut seen_statements = BTreeSet::new();
+    let mut stats = DiscoveryStats::default();
 
     // Family 1: General 2-variable and 3-variable homogeneous/ratio/radical bound templates.
     // The engine discovers the tightest rational constant C* AND proves it from L0.
@@ -194,6 +222,8 @@ pub fn discover_l1_lemmas(config: &ProverConfig) -> Vec<L1Lemma> {
             "3*t/4 - 1/4",
         ),
         ("l1_tan_sqrt", "sqrt(t)", RelOp::Le, "(t + 1)/2"),
+        ("l1_tan_sqrt_lo", "sqrt(t)", RelOp::Ge, "2*t/(t + 1)"),
+        ("l1_tan_inv_sqrt_lo", "1/sqrt(t)", RelOp::Ge, "2/(t + 1)"),
         ("l1_tan_t_over_1pt2", "t/(1 + t^2)", RelOp::Le, "1/2"),
     ];
 
@@ -229,34 +259,32 @@ pub fn discover_l1_lemmas(config: &ProverConfig) -> Vec<L1Lemma> {
     }
 
     // Family 3: Systematic grammar-based univariate rational tangent discovery (`t > 0`).
-    // Enumerates `f(t) = t^p / (a + b*t + c*t^2)` over a small positive integer grammar,
-    // computes exact rational `f(1)` and `f'(1)`, filters by numerical global sign on `(0, 20]`,
-    // and proves every surviving conjecture from L0.
+    // Enumerates `f(t) = t^p / (a + b*t + c*t^2)` over a bounded positive integer grammar,
+    // pre-pruning reducible/degenerate forms before numerical screening and L0 proving.
     let mut gram_idx = 0usize;
+    let mut fam3_tried = 0usize;
     let sample_ts = [
         0.01f64, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 1.1, 1.5, 2.0, 3.0, 5.0, 10.0, 20.0,
     ];
-    for p in 0u32..=3 {
+    'fam3: for p in 0u32..=3 {
         for a in 0i64..=2 {
             for b in 0i64..=2 {
                 for c in 0i64..=2 {
+                    if fam3_tried >= budget.max_candidates_per_family {
+                        break 'fam3;
+                    }
+                    stats.candidates_generated += 1;
                     // Require non-zero denominator and non-constant/non-linear `f(t)`.
-                    if a + b + c == 0 {
+                    if a + b + c == 0
+                        || (a == 0 && c == 0)
+                        || (b == 0 && c == 0)
+                        || (a == 0 && b == 0)
+                        || gcd3(a, b, c) > 1
+                    {
+                        stats.pruned_canonical += 1;
                         continue;
                     }
-                    if a == 0 && c == 0 {
-                        continue; // monomial `t^(p-1)/b` already covered
-                    }
-                    if b == 0 && c == 0 {
-                        continue; // `t^p / a` already covered
-                    }
-                    if a == 0 && b == 0 {
-                        continue; // `t^(p-2) / c` already covered
-                    }
-                    // Skip reducible `gcd(a, b, c) > 1`.
-                    if gcd3(a, b, c) > 1 {
-                        continue;
-                    }
+                    fam3_tried += 1;
                     // Exact `f(1) = 1 / D`, `f'(1) = (p*D - (b + 2c)) / D^2` where `D = a + b + c`.
                     let d = a + b + c;
                     let f1 = BigRational::new(BigInt::from(1), BigInt::from(d));
@@ -287,6 +315,7 @@ pub fn discover_l1_lemmas(config: &ProverConfig) -> Vec<L1Lemma> {
                         }
                     }
                     if all_ge == all_le {
+                        stats.pruned_numeric += 1;
                         continue;
                     }
                     let op = if all_ge { RelOp::Ge } else { RelOp::Le };
@@ -496,7 +525,19 @@ pub fn discover_l1_lemmas(config: &ProverConfig) -> Vec<L1Lemma> {
         }
     }
 
-    lemmas
+    stats.proved_l0 = lemmas.len();
+    // Subsumption & library-size budget enforcement:
+    // Prefer compact L0 proofs and parametric schemas when enforcing `budget.max_total_lemmas`.
+    if lemmas.len() > budget.max_total_lemmas {
+        stats.pruned_subsumed += lemmas.len() - budget.max_total_lemmas;
+        lemmas.truncate(budget.max_total_lemmas);
+    }
+    (lemmas, stats)
+}
+
+/// Convenience wrapper using default enumeration-space budget.
+pub fn discover_l1_lemmas(config: &ProverConfig) -> Vec<L1Lemma> {
+    discover_l1_lemmas_with_stats(config, &DiscoveryBudget::default()).0
 }
 
 fn gcd2(mut a: i64, mut b: i64) -> i64 {

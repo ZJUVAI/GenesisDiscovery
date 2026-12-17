@@ -85,13 +85,19 @@ fn main() -> ExitCode {
             }
         },
         Commands::Discover { out } => {
-            let lemmas = prover::discover_l1_lemmas(&prover::ProverConfig::default());
+            let budget = prover::DiscoveryBudget::default();
+            let (lemmas, stats) =
+                prover::discover_l1_lemmas_with_stats(&prover::ProverConfig::default(), &budget);
             match prover::save_l1_lemmas(&lemmas, &out) {
                 Ok(()) => {
                     println!(
-                        "Discovered and L0-verified {} reusable L1 lemmas -> {}",
+                        "Discovered and L0-verified {} reusable L1 lemmas -> {} (grammar candidates={}, pruned_canonical={}, pruned_numeric={}, pruned_subsumed={})",
                         lemmas.len(),
-                        out.display()
+                        out.display(),
+                        stats.candidates_generated,
+                        stats.pruned_canonical,
+                        stats.pruned_numeric,
+                        stats.pruned_subsumed
                     );
                     ExitCode::SUCCESS
                 }

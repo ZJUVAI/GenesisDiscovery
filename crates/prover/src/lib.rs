@@ -7,6 +7,7 @@ pub mod discover;
 pub mod l1_apply;
 pub mod sos;
 pub mod strategy;
+pub mod subst;
 pub mod tangent;
 
 pub use bound_rel::{solve_bound, solve_relation};
@@ -87,9 +88,31 @@ impl Strategy for BaselineStrategy {
             return SolveOutcome::Proved(cert);
         }
 
+        // Step 3c: even-power variable halving (`x^2 -> u >= 0`), cutting degree in half in pure L0.
+        if let Some(cert) = subst::prove_via_even_power_subst(
+            problem,
+            config.max_multiplier_degree,
+            config.max_sos_degree,
+            config.max_sos_vars,
+            limits,
+        ) {
+            return SolveOutcome::Proved(cert);
+        }
+
         // Step 4: pure-L0 SOS proving (with radical lift, denominator guards, positive-orthant
         // product weights, and `(sum x_i)^k` multipliers).
         if let Some(cert) = sos::prove_inequality_sos(
+            problem,
+            config.max_multiplier_degree,
+            config.max_sos_degree,
+            config.max_sos_vars,
+            limits,
+        ) {
+            return SolveOutcome::Proved(cert);
+        }
+
+        // Step 4b: unit-product parametrization (`a_1 * ... * a_n = 1` -> `a_i = u_i / u_{i+1}`) in pure L0.
+        if let Some(cert) = subst::prove_via_prod_one_param(
             problem,
             config.max_multiplier_degree,
             config.max_sos_degree,
@@ -313,6 +336,33 @@ mod tests {
             l1_apply::prove_recip_radical_sum_via_l1(&p_recip, 2, 6, 4, PolyLimits::default())
                 .ok_or("expected reciprocal radical L1 proof")?;
         verify_proof(&p_recip, &cert_recip, PolyLimits::default())?;
+
+        // `abc = 1` parametrization: `1/a + 1/b + 1/c >= 3`!
+        let p_abc = Problem {
+            variables: vec!["a".into(), "b".into(), "c".into()],
+            assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("c > 0")?,
+                parse_relation("a*b*c = 1")?,
+            ],
+            goal: parse_relation("1/a + 1/b + 1/c >= 3")?,
+        };
+        match BaselineStrategy.solve(&p_abc, &ProverConfig::default()) {
+            SolveOutcome::Proved(cert) => verify_proof(&p_abc, &cert, PolyLimits::default())?,
+            other => panic!("expected abc=1 reciprocal sum to be proved, got {other:?}"),
+        }
+
+        // Even-power halving (`x^2 -> u >= 0`): `x^6 + y^6 + z^6 >= 3*x^2*y^2*z^2`!
+        let p_even = Problem {
+            variables: vec!["x".into(), "y".into(), "z".into()],
+            assumptions: vec![],
+            goal: parse_relation("x^6 + y^6 + z^6 >= 3*x^2*y^2*z^2")?,
+        };
+        match BaselineStrategy.solve(&p_even, &ProverConfig::default()) {
+            SolveOutcome::Proved(cert) => verify_proof(&p_even, &cert, PolyLimits::default())?,
+            other => panic!("expected even-power deg-6 AM-GM to be proved, got {other:?}"),
+        }
         Ok(())
     }
 }

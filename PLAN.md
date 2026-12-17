@@ -73,12 +73,13 @@ and **100% independent `bench replay`** verification.
 | **Iter 4** | `6d11337` | Product-based strict margins $\prod x_i (\sum x_i)^{d-n}$, deg-3 homogenization (`abc=K`), quadratic tangent bounds (`S - t^2 >= 0` & strict slack), general 1D scaling projection in `bound` | 368 (34.2%) | 181 (27.2%) | 85 | 44 | 102 | 933 ms |
 | **Iter 5** | `bf85fa8` | Strict `RadicalNonNeg` ($A>0 \implies \sqrt{A}>0$), rational radicands $\sqrt{N/D}$, reciprocal-radical L1 inline expansion, `DiscoveryBudget` + canonical/subsumption pruning (`107` lemmas), 2-var Putinar lift | 370 (34.4%) | 182 (27.4%) | 85 | 44 | 103 | 994 ms |
 | **Iter 6** | `40272a7` | **Exact Rational Linear Projection** (Peyrl-Parrilo RREF residual repair), `Ne*Ne -> Ne` product denominator guards, balanced `Poly::to_expr()` tree | 377 (35.1%) | 187 (28.1%) | 91 | 45 | 105 | 976 ms |
-| **Iter 7** | *(this commit)* | Nested rational denominator guards (`Suite 1 = 150/150 = 100%`), unit-sphere homogenization $\sum x_i^2 = 1$ + Artin $\sum x_i^2$ multiplier | **378 (35.2%)** | **187 (28.1%)** | **91** | **45** | **105** | 1,102 ms |
+| **Iter 7** | `247eece` | Nested rational denominator guards (`Suite 1 = 150/150 = 100%`), unit-sphere homogenization $\sum x_i^2 = 1$ + Artin $\sum x_i^2$ multiplier | 378 (35.2%) | 187 (28.1%) | 91 | 45 | 105 | 1,102 ms |
+| **Iter 8** | *(this commit)* | Pure-L0 algebraic substitutions (`subst.rs`): unit-product parametrization (`a_i = u_i/u_{i+1}`) + even-power halving (`x^2 -> u >= 0`) | **380 (35.3%)** | **189 (28.4%)** | **93** | **46** | **106** | 987 ms |
 
-### Current Suite Status (584 / 1,075 Verified Solutions, 100% `bench replay`, 0% False Proofs)
+### Current Suite Status (586 / 1,075 Verified Solutions, 100% `bench replay`, 0% False Proofs)
 - **Suite 0 (Soundness, 210 items)**: **205 / 205** disprovable traps disproved (100%); 5 intentional $0/0$ undefined traps safely `Unknown`; **0 false proofs**.
 - **Suite 1 (Algebraic, 150 items)**: **150 / 150 (100.0% proved!)** (`Equiv` 40/40, `conditional` 34/34, `lagrange` 33/33, `lagrange_interp` 1/1).
-- **Suite 2 (Inequalities, 715 items)**: **229 / 715** verified (`187 / 665 = 28.1%` IneqMath, more than $2\times$ v0.1 baseline `13.7%`; 491 remaining `Unknown`: 249 `relation_undetermined`, 128 `bound_not_proved`, 76 `non_sos_or_high_degree`, 32 `radical_not_sos`, 3 `proved_nonstrict_only`, 3 `equality_not_proved`).
+- **Suite 2 (Inequalities, 715 items)**: **231 / 715** verified (`189 / 665 = 28.4%` IneqMath, `dev` 11/44 = 25.0%; 489 remaining `Unknown`).
 
 ### Leak-Free L1 Discovery & Enumeration-Space Control (`library/l1_lemmas.jsonl`)
 - **Explicit Budget (`DiscoveryBudget`)**: caps per-family grammar candidates (`120`) and total library size (`128`), with canonical pre-filtering (pruned **44 / 108 = 40.7%** of raw grammar candidates before numeric/L0 checks), numerical fast-reject (**8 / 108**), and subsumption/size pruning.

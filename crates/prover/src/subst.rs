@@ -1,0 +1,546 @@
+//! Pure-L0 Algebraic Variable Substitutions (Zero New Verifier Axioms).
+//!
+//! 1. **Even-Power Halving (`x_i^2 -> __e_i >= 0`)**:
+//!    When every occurrence of every variable in `problem` has even exponent (e.g., Motzkin's
+//!    degree-6 polynomial `x^4*y^2 + x^2*y^4 + z^6 - 3*x^2*y^2*z^2 >= 0`), substitutes
+//!    `x_i^2 -> __e_i` with `__e_i >= 0`, cutting polynomial degree in HALF, solves via pure-L0
+//!    SOS, and back-substitutes `__e_i -> x_i^2` (mapping `Assume(__e_i >= 0)` to
+//!    `L0Rule::SquareNonNeg(x_i)`).
+//!
+//! 2. **Product-One Parametrization (`a_1 * ... * a_n = 1` -> `a_i = __u_i / __u_{(i+1)%n}`)**:
+//!    For positive variables `a_i > 0` with `a_1 * ... * a_n = 1` (e.g. `a*b*c = 1` or `a*b*c*d = 1`),
+//!    eliminates the product constraint completely into an unconstrained homogeneous problem in
+//!    `__u_0, ..., __u_{n-1} > 0`, solves via pure-L0 SOS, and back-substitutes the polynomial map
+//!    `__u_k -> prod_{j=k}^{n-2} a_j` (`__u_{n-1} -> 1`), linking to `problem.goal` via
+//!    `PolyIdentity` + `DivPosFactor` in 100% pure L0!
+
+use crate::sos::prove_inequality_sos;
+use egraph::CertBuilder;
+use expr::{Expr, Poly, PolyLimits, RelOp, Relation};
+use num_bigint::BigInt;
+use num_rational::BigRational;
+use num_traits::{One, Signed, Zero};
+use std::collections::BTreeMap;
+use verify::{L0Rule, Problem, ProofCert, verify_proof};
+
+/// Try halving all even-power variables `v^2 -> __ev_i >= 0` (e.g., Motzkin's polynomial).
+pub fn prove_via_even_power_subst(
+    problem: &Problem,
+    max_mult_deg: u32,
+    max_sos_deg: u32,
+    max_sos_vars: usize,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    if !matches!(problem.goal.op, RelOp::Ge | RelOp::Le) {
+        return None;
+    }
+    if problem.goal.lhs.has_transcendental()
+        || problem.goal.rhs.has_transcendental()
+        || problem.goal.lhs.has_radicals()
+        || problem.goal.rhs.has_radicals()
+    {
+        return None;
+    }
+    if !problem.assumptions.is_empty() {
+        return None;
+    }
+    let n = problem.variables.len();
+    if n == 0 || n > max_sos_vars {
+        return None;
+    }
+
+    let var_map: BTreeMap<String, String> = problem
+        .variables
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (v.clone(), format!("__ev{i}")))
+        .collect();
+    let new_lhs = replace_even_powers(&problem.goal.lhs, &var_map)?;
+    let new_rhs = replace_even_powers(&problem.goal.rhs, &var_map)?;
+
+    let new_vars: Vec<String> = (0..n).map(|i| format!("__ev{i}")).collect();
+    let new_assumps: Vec<Relation> = new_vars
+        .iter()
+        .map(|v| Relation {
+            lhs: Expr::Var(v.clone()),
+            op: RelOp::Ge,
+            rhs: Expr::int(0),
+        })
+        .collect();
+    let reduced_prob = Problem {
+        variables: new_vars.clone(),
+        assumptions: new_assumps,
+        goal: Relation {
+            lhs: new_lhs,
+            op: problem.goal.op,
+            rhs: new_rhs,
+        },
+    };
+
+    let sub_cert = prove_inequality_sos(
+        &reduced_prob,
+        max_mult_deg,
+        max_sos_deg,
+        max_sos_vars,
+        limits,
+    )?;
+    if !sub_cert.radical_lifts.is_empty() {
+        return None;
+    }
+
+    // Back-substitute `__ev{i} -> v_i^2` into every step of `sub_cert`.
+    let mut sub_map: BTreeMap<String, Expr> = BTreeMap::new();
+    for (i, v) in problem.variables.iter().enumerate() {
+        sub_map.insert(
+            format!("__ev{i}"),
+            Expr::mk_pow(Expr::Var(v.clone()), Expr::int(2)),
+        );
+    }
+
+    let mut builder = CertBuilder::new(limits);
+    let mut sq_steps: Vec<usize> = Vec::with_capacity(n);
+    for v in &problem.variables {
+        sq_steps.push(builder.push_step(L0Rule::SquareNonNeg(Expr::Var(v.clone()))));
+    }
+
+    let mut step_remap: Vec<usize> = Vec::with_capacity(sub_cert.steps.len());
+    for rule in &sub_cert.steps {
+        let mapped = match rule {
+            L0Rule::Assume(idx) => *sq_steps.get(*idx)?,
+            other => {
+                let r = map_rule_exprs(other, &sub_map, &step_remap)?;
+                builder.push_step(r)
+            }
+        };
+        step_remap.push(mapped);
+    }
+    let mut denom_guards = Vec::new();
+    for (g_expr, g_step) in &sub_cert.denom_guards {
+        denom_guards.push((g_expr.substitute(&sub_map), step_remap[*g_step]));
+    }
+    let homogenization = sub_cert.homogenization.map(|h| verify::Homogenization {
+        scale_sum: h.scale_sum.substitute(&sub_map),
+        pos_sum_step: h.pos_sum_step.map(|s| step_remap[s]),
+        check_origin: h.check_origin,
+    });
+    let concl = step_remap[sub_cert.conclusion];
+    let cert = ProofCert {
+        radical_lifts: vec![],
+        homogenization,
+        steps: builder.steps,
+        denom_guards,
+        conclusion: concl,
+    };
+    if verify_proof(problem, &cert, limits).is_ok() {
+        return Some(cert);
+    }
+    None
+}
+
+/// Replace every variable `v` in `e` if all its occurrences have even power (`v^(2k) -> ev^k`).
+fn replace_even_powers(e: &Expr, var_map: &BTreeMap<String, String>) -> Option<Expr> {
+    match e {
+        Expr::Num(r) => Some(Expr::Num(r.clone())),
+        Expr::Var(_) => None, // bare odd-power variable!
+        Expr::Neg(a) => Some(Expr::mk_neg(replace_even_powers(a, var_map)?)),
+        Expr::Add(a, b) => Some(Expr::mk_add(
+            replace_even_powers(a, var_map)?,
+            replace_even_powers(b, var_map)?,
+        )),
+        Expr::Sub(a, b) => Some(Expr::mk_sub(
+            replace_even_powers(a, var_map)?,
+            replace_even_powers(b, var_map)?,
+        )),
+        Expr::Mul(a, b) => Some(Expr::mk_mul(
+            replace_even_powers(a, var_map)?,
+            replace_even_powers(b, var_map)?,
+        )),
+        Expr::Div(a, b) => Some(Expr::mk_div(
+            replace_even_powers(a, var_map)?,
+            replace_even_powers(b, var_map)?,
+        )),
+        Expr::Pow(base, exp) => {
+            if let Expr::Var(v) = base.as_ref()
+                && let Some(ev) = var_map.get(v)
+                && let Expr::Num(r) = exp.as_ref()
+                && r.is_integer()
+                && r.is_positive()
+            {
+                let k = r.numer();
+                let two = BigInt::from(2);
+                if (k % &two).is_zero() {
+                    let half = k / &two;
+                    if half.is_one() {
+                        return Some(Expr::Var(ev.clone()));
+                    }
+                    return Some(Expr::mk_pow(
+                        Expr::Var(ev.clone()),
+                        Expr::Num(BigRational::from_integer(half)),
+                    ));
+                }
+                return None;
+            }
+            Some(Expr::mk_pow(
+                replace_even_powers(base, var_map)?,
+                replace_even_powers(exp, var_map)?,
+            ))
+        }
+        Expr::Call(_, _) => None,
+    }
+}
+
+/// Try eliminating a unit-product constraint `a_0 * a_1 * ... * a_{n-1} = 1` (`a_i > 0`)
+/// via the exact rational parametrization `a_i = u_i / u_{(i+1)%n}` (`u_i > 0`),
+/// solving the resulting unconstrained homogeneous inequality via pure-L0 SOS, and
+/// back-substituting the polynomial map `u_k = prod_{j=k}^{n-2} a_j` (`u_{n-1} = 1`) in pure L0!
+pub fn prove_via_prod_one_param(
+    problem: &Problem,
+    max_mult_deg: u32,
+    max_sos_deg: u32,
+    max_sos_vars: usize,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    if !matches!(
+        problem.goal.op,
+        RelOp::Ge | RelOp::Gt | RelOp::Le | RelOp::Lt
+    ) {
+        return None;
+    }
+    if problem.goal.lhs.has_transcendental() || problem.goal.rhs.has_transcendental() {
+        return None;
+    }
+    let n = problem.variables.len();
+    if !(2..=4).contains(&n) || n > max_sos_vars {
+        return None;
+    }
+
+    let mut builder = CertBuilder::new(limits);
+    builder.seed_assumptions(problem);
+
+    // Require every variable to be strictly positive (`v_i > 0`).
+    let mut var_pos_steps: Vec<usize> = Vec::with_capacity(n);
+    for v in &problem.variables {
+        var_pos_steps.push(*builder.pos_steps.get(&Poly::var(v))?);
+    }
+
+    // Require an equality assumption `prod(v_i) = 1` (i.e., `prod - 1 = 0` or `1 - prod = 0`).
+    let mut prod_poly = Poly::one();
+    for v in &problem.variables {
+        prod_poly = prod_poly.mul(&Poly::var(v), limits).ok()?;
+    }
+    let eq_p_pos = prod_poly.sub(&Poly::one(), limits).ok()?;
+    let eq_p_neg = Poly::one().sub(&prod_poly, limits).ok()?;
+    let (eq_step, eq_poly) = if let Some(&s) = builder.eq_steps.get(&eq_p_pos) {
+        (s, eq_p_pos)
+    } else if let Some(&s) = builder.eq_steps.get(&eq_p_neg) {
+        (s, eq_p_neg)
+    } else {
+        return None;
+    };
+
+    // Only apply when there are no OTHER non-trivial assumptions besides `v_i > 0` and `prod = 1`.
+    // (Other assumptions would also need to be substituted; we substitute them cleanly too!)
+    let u_vars: Vec<String> = (0..n).map(|i| format!("__u{i}")).collect();
+    let mut fwd_sub: BTreeMap<String, Expr> = BTreeMap::new();
+    for (i, v) in problem.variables.iter().enumerate() {
+        let next_i = (i + 1) % n;
+        fwd_sub.insert(
+            v.clone(),
+            Expr::mk_div(
+                Expr::Var(u_vars[i].clone()),
+                Expr::Var(u_vars[next_i].clone()),
+            ),
+        );
+    }
+
+    let mut red_assumps: Vec<Relation> = u_vars
+        .iter()
+        .map(|u| Relation {
+            lhs: Expr::Var(u.clone()),
+            op: RelOp::Gt,
+            rhs: Expr::int(0),
+        })
+        .collect();
+    // Skip any extra equality/inequality assumptions for now (keep sound & clean).
+    for a in &problem.assumptions {
+        let is_var_pos = matches!((&a.lhs, a.op, &a.rhs), (Expr::Var(_), RelOp::Gt | RelOp::Ge, Expr::Num(r)) if r.is_zero());
+        let is_prod_eq = a.op == RelOp::Eq
+            && Poly::from_expr(&a.lhs, limits)
+                .ok()
+                .and_then(|l| Poly::from_expr(&a.rhs, limits).ok().map(|r| (l, r)))
+                .is_some_and(|(l, r)| {
+                    l.sub(&r, limits)
+                        .ok()
+                        .is_some_and(|d| d == eq_poly || d == eq_poly.neg())
+                });
+        if !is_var_pos && !is_prod_eq {
+            // Substitute extra assumptions too!
+            red_assumps.push(Relation {
+                lhs: a.lhs.substitute(&fwd_sub),
+                op: a.op,
+                rhs: a.rhs.substitute(&fwd_sub),
+            });
+            return None; // Only map the clean `v_i > 0, prod = 1` assumptions for exact step remapping.
+        }
+    }
+
+    let reduced_prob = Problem {
+        variables: u_vars.clone(),
+        assumptions: red_assumps,
+        goal: Relation {
+            lhs: problem.goal.lhs.substitute(&fwd_sub),
+            op: problem.goal.op,
+            rhs: problem.goal.rhs.substitute(&fwd_sub),
+        },
+    };
+
+    let sub_cert = prove_inequality_sos(
+        &reduced_prob,
+        max_mult_deg,
+        max_sos_deg,
+        max_sos_vars,
+        limits,
+    )?;
+    if sub_cert.homogenization.is_some() || !sub_cert.radical_lifts.is_empty() {
+        return None;
+    }
+
+    // Guard all denominators of the original problem.
+    if !builder.guard_all_denominators(&problem.goal.lhs)
+        || !builder.guard_all_denominators(&problem.goal.rhs)
+    {
+        return None;
+    }
+
+    // Back-substitution map:
+    // `__u_{n-1} = 1`, `__u_k = a_k * a_{k+1} * ... * a_{n-2}` for `k < n - 1`!
+    // Check: `u_0/u_1 = a_0`, ..., `u_{n-2}/u_{n-1} = a_{n-2}`, `u_{n-1}/u_0 = 1/(a_0*...*a_{n-2}) = a_{n-1}`!
+    let mut back_sub: BTreeMap<String, Expr> = BTreeMap::new();
+    let mut u_pos_steps: Vec<usize> = vec![0; n];
+    let one_pos = builder.push_step(L0Rule::ConstPos(BigRational::one()));
+    back_sub.insert(u_vars[n - 1].clone(), Expr::int(1));
+    u_pos_steps[n - 1] = one_pos;
+    for k in (0..n - 1).rev() {
+        let expr_k = if k == n - 2 {
+            Expr::Var(problem.variables[k].clone())
+        } else {
+            Expr::mk_mul(
+                Expr::Var(problem.variables[k].clone()),
+                back_sub[&u_vars[k + 1]].clone(),
+            )
+        };
+        let step_k = if k == n - 2 {
+            var_pos_steps[k]
+        } else {
+            builder.push_step(L0Rule::MulPos(var_pos_steps[k], u_pos_steps[k + 1]))
+        };
+        back_sub.insert(u_vars[k].clone(), expr_k);
+        u_pos_steps[k] = step_k;
+    }
+
+    // Replay `sub_cert.steps` into `builder` under `back_sub`!
+    let mut step_remap: Vec<usize> = Vec::with_capacity(sub_cert.steps.len());
+    for rule in &sub_cert.steps {
+        let mapped = match rule {
+            L0Rule::Assume(idx) => *u_pos_steps.get(*idx)?,
+            other => {
+                let r = map_rule_exprs(other, &back_sub, &step_remap)?;
+                builder.push_step(r)
+            }
+        };
+        step_remap.push(mapped);
+    }
+    let sub_concl_step = step_remap[sub_cert.conclusion];
+
+    // Compute the polynomial proved by `sub_concl_step` (i.e. `reduced_prob`'s cleared goal under `back_sub`)
+    // AND `problem`'s cleared `target_poly`.
+    let (r_nl, r_dl) = Poly::rational_from_expr(&reduced_prob.goal.lhs, limits).ok()?;
+    let (r_nr, r_dr) = Poly::rational_from_expr(&reduced_prob.goal.rhs, limits).ok()?;
+    let r_raw = r_nl
+        .mul(&r_dr, limits)
+        .ok()?
+        .sub(&r_nr.mul(&r_dl, limits).ok()?, limits)
+        .ok()?;
+    let r_target = match problem.goal.op {
+        RelOp::Ge | RelOp::Gt => r_raw,
+        RelOp::Le | RelOp::Lt => r_raw.neg(),
+        _ => return None,
+    };
+    let sub_proved_poly =
+        Poly::from_expr(&r_target.to_expr().substitute(&back_sub), limits).ok()?;
+
+    let (nl, dl) = Poly::rational_from_expr(&problem.goal.lhs, limits).ok()?;
+    let (nr, dr) = Poly::rational_from_expr(&problem.goal.rhs, limits).ok()?;
+    let raw_diff = nl
+        .mul(&dr, limits)
+        .ok()?
+        .sub(&nr.mul(&dl, limits).ok()?, limits)
+        .ok()?;
+    let target_poly = match problem.goal.op {
+        RelOp::Ge | RelOp::Gt => raw_diff,
+        RelOp::Le | RelOp::Lt => raw_diff.neg(),
+        _ => return None,
+    };
+
+    // Under `a_0 * ... * a_{n-1} = 1`, `sub_proved_poly` equals `M * target_poly (mod eq_poly)`
+    // where `M = a_0^{e_0} * ... * a_{n-1}^{e_{n-1}}` (a positive monomial!) — or `M * sub_proved_poly = N * target_poly (mod eq_poly)`!
+    // Check cleanly: reduce `sub_proved_poly` and `target_poly` modulo `eq_poly`?
+    // Even simpler: compute `factor_poly = (d_reduced(back_sub)) / (d_orig)`!
+    // Look: `r_target(u) = (dl_r * dr_r) * (lhs(u) - rhs(u))` and `target(a) = (dl * dr) * (lhs(a) - rhs(a))`!
+    // Since `lhs(u(a)) - rhs(u(a)) == lhs(a) - rhs(a)` on `prod = 1`, we have:
+    // `(dl * dr) * sub_proved_poly == (dl_r * dr_r)(back_sub) * target_poly  (mod eq_poly)`!
+    let d_orig = dl.mul(&dr, limits).ok()?;
+    let d_red_sub = Poly::from_expr(
+        &r_dl
+            .mul(&r_dr, limits)
+            .ok()?
+            .to_expr()
+            .substitute(&back_sub),
+        limits,
+    )
+    .ok()?;
+
+    // Prove `d_orig > 0` and `d_red_sub > 0`!
+    let d_orig_pos = builder.prove_pos(&d_orig.to_expr())?;
+    let d_red_pos = builder.prove_pos(&d_red_sub.to_expr())?;
+
+    // Multiply `sub_concl_step` by `d_orig > 0` -> proves `d_orig * sub_proved_poly >= 0` (or `> 0`)!
+    let lhs_prod_step = if matches!(problem.goal.op, RelOp::Gt | RelOp::Lt) {
+        builder.push_step(L0Rule::MulPos(d_orig_pos, sub_concl_step))
+    } else {
+        builder.push_step(L0Rule::MulNonNeg(d_orig_pos, sub_concl_step))
+    };
+
+    // Now compute exact difference: `diff = d_red_sub * target_poly - d_orig * sub_proved_poly`
+    // and divide `diff` by `eq_poly` (exact polynomial division modulo `prod - 1`)!
+    let wanted_prod = d_red_sub.mul(&target_poly, limits).ok()?;
+    let have_prod = d_orig.mul(&sub_proved_poly, limits).ok()?;
+    let diff = wanted_prod.sub(&have_prod, limits).ok()?;
+
+    let ideal_terms = if diff.is_zero() {
+        vec![]
+    } else {
+        let q_poly = exact_div_by_prod_minus_one(&diff, &eq_poly, limits)?;
+        vec![(q_poly.to_expr(), eq_step)]
+    };
+
+    let prod_step = builder.push_step(L0Rule::PolyIdentity {
+        target: wanted_prod.to_expr(),
+        base: Some(lhs_prod_step),
+        ideal_terms,
+    });
+    let concl = builder.push_step(L0Rule::DivPosFactor {
+        product_step: prod_step,
+        pos_factor_step: d_red_pos,
+        quotient: target_poly.to_expr(),
+    });
+    let cert = builder.finish(concl);
+    if verify_proof(problem, &cert, limits).is_ok() {
+        return Some(cert);
+    }
+    None
+}
+
+/// Exact polynomial division `diff / eq_poly` where `eq_poly = +/-(M - 1)` (`M` is a monomial).
+fn exact_div_by_prod_minus_one(diff: &Poly, eq_poly: &Poly, limits: PolyLimits) -> Option<Poly> {
+    if eq_poly.num_terms() != 2 {
+        return None;
+    }
+    let c0 = eq_poly.terms().get(&expr::Monomial::one())?;
+    let (m_mon, c1) = eq_poly
+        .terms()
+        .iter()
+        .find(|(m, _)| **m != expr::Monomial::one())?;
+    if c1.is_zero() || c0.is_zero() {
+        return None;
+    }
+    let k_val = -c0 / c1;
+    let mut rem = diff.clone();
+    let mut quot = Poly::zero();
+    for _ in 0..32 {
+        let mut changed = false;
+        let mut next_rem = Poly::zero();
+        for (tm, tc) in rem.terms() {
+            if let Some(sub_m) = monom_div(tm, m_mon) {
+                changed = true;
+                let sub_p = monom_to_poly(&sub_m, limits)?;
+                quot = quot.add(&sub_p.scale(&(tc / c1)), limits).ok()?;
+                next_rem = next_rem.add(&sub_p.scale(&(tc * &k_val)), limits).ok()?;
+            } else {
+                let tp = monom_to_poly(tm, limits)?;
+                next_rem = next_rem.add(&tp.scale(tc), limits).ok()?;
+            }
+        }
+        rem = next_rem;
+        if !changed || rem.is_zero() {
+            break;
+        }
+    }
+    if rem.is_zero() { Some(quot) } else { None }
+}
+
+fn monom_div(a: &expr::Monomial, b: &expr::Monomial) -> Option<expr::Monomial> {
+    let mut out = a.powers().clone();
+    for (v, &eb) in b.powers() {
+        let ea = *out.get(v)?;
+        if ea < eb {
+            return None;
+        }
+        if ea == eb {
+            out.remove(v);
+        } else {
+            out.insert(v.clone(), ea - eb);
+        }
+    }
+    Some(expr::Monomial::from_powers(out))
+}
+
+fn monom_to_poly(m: &expr::Monomial, limits: PolyLimits) -> Option<Poly> {
+    let mut p = Poly::one();
+    for (v, &e) in m.powers() {
+        p = p.mul(&Poly::var(v).pow(e, limits).ok()?, limits).ok()?;
+    }
+    Some(p)
+}
+
+fn map_rule_exprs(
+    rule: &L0Rule,
+    sub_map: &BTreeMap<String, Expr>,
+    step_remap: &[usize],
+) -> Option<L0Rule> {
+    Some(match rule {
+        L0Rule::Assume(_) => return None,
+        L0Rule::ConstPos(c) => L0Rule::ConstPos(c.clone()),
+        L0Rule::ConstZero => L0Rule::ConstZero,
+        L0Rule::SquareNonNeg(e) => L0Rule::SquareNonNeg(e.substitute(sub_map)),
+        L0Rule::AddNonNeg(a, b) => L0Rule::AddNonNeg(step_remap[*a], step_remap[*b]),
+        L0Rule::MulNonNeg(a, b) => L0Rule::MulNonNeg(step_remap[*a], step_remap[*b]),
+        L0Rule::MulPos(a, b) => L0Rule::MulPos(step_remap[*a], step_remap[*b]),
+        L0Rule::WeakenGtToGe(a) => L0Rule::WeakenGtToGe(step_remap[*a]),
+        L0Rule::PolyIdentity {
+            target,
+            base,
+            ideal_terms,
+        } => L0Rule::PolyIdentity {
+            target: target.substitute(sub_map),
+            base: base.map(|b| step_remap[b]),
+            ideal_terms: ideal_terms
+                .iter()
+                .map(|(h, id)| (h.substitute(sub_map), step_remap[*id]))
+                .collect(),
+        },
+        L0Rule::InvertPos(a) => L0Rule::InvertPos(step_remap[*a]),
+        L0Rule::InvertNeg(a) => L0Rule::InvertNeg(step_remap[*a]),
+        L0Rule::DivPosFactor {
+            product_step,
+            pos_factor_step,
+            quotient,
+        } => L0Rule::DivPosFactor {
+            product_step: step_remap[*product_step],
+            pos_factor_step: step_remap[*pos_factor_step],
+            quotient: quotient.substitute(sub_map),
+        },
+        L0Rule::RadicalNonNeg(_) | L0Rule::RadicalEq(_) => return None,
+        L0Rule::HomogUnit => L0Rule::HomogUnit,
+    })
+}

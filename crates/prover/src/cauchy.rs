@@ -155,6 +155,86 @@ pub fn prove_via_titu_cauchy(
     None
 }
 
+/// Pure-L0 Complement Titu for UPPER-BOUND rational sums:
+/// Rewrites `sum_{i=1}^k (N_i / D_i) <= R` (or `< R`, or `R >= sum ...`) into the
+/// algebraically identical lower-bound problem `sum_{i=1}^k ((D_i - N_i) / D_i) >= k - R`
+/// whenever every `D_i - N_i` is non-zero, solves via `prove_via_titu_cauchy`, and verifies
+/// the resulting certificate directly on `problem` (same cleared-denominator polynomial!).
+pub fn prove_via_complement_titu(
+    problem: &Problem,
+    max_mult_deg: u32,
+    max_sos_deg: u32,
+    max_sos_vars: usize,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    if !matches!(
+        problem.goal.op,
+        RelOp::Le | RelOp::Lt | RelOp::Ge | RelOp::Gt
+    ) {
+        return None;
+    }
+    if problem.goal.lhs.has_transcendental()
+        || problem.goal.rhs.has_transcendental()
+        || problem.goal.lhs.has_radicals()
+        || problem.goal.rhs.has_radicals()
+    {
+        return None;
+    }
+
+    let is_strict = matches!(problem.goal.op, RelOp::Lt | RelOp::Gt);
+    let (sum_side, other_side) = match problem.goal.op {
+        RelOp::Le | RelOp::Lt => (&problem.goal.lhs, &problem.goal.rhs),
+        RelOp::Ge | RelOp::Gt => (&problem.goal.rhs, &problem.goal.lhs),
+        _ => return None,
+    };
+
+    let mut raw_terms = Vec::new();
+    flatten_add(sum_side, &mut raw_terms);
+    let k = raw_terms.len();
+    if !(2..=6).contains(&k) {
+        return None;
+    }
+
+    let mut comp_terms: Vec<Expr> = Vec::with_capacity(k);
+    let mut non_unit_dens = 0usize;
+    for t in &raw_terms {
+        let (n_p, d_p) = Poly::rational_from_expr(t, limits).ok()?;
+        if d_p != Poly::one() {
+            non_unit_dens += 1;
+        }
+        let comp_p = d_p.sub(&n_p, limits).ok()?;
+        if comp_p.is_zero() {
+            return None;
+        }
+        // Fast filter: skip if `D_i - N_i` has all negative coefficients.
+        if !comp_p.terms().values().any(Signed::is_positive) {
+            return None;
+        }
+        comp_terms.push(Expr::mk_div(comp_p.to_expr(), d_p.to_expr()));
+    }
+    if non_unit_dens < 2 {
+        return None;
+    }
+
+    let comp_lhs = comp_terms.into_iter().reduce(Expr::mk_add)?;
+    let comp_rhs = Expr::mk_sub(Expr::int(k as i64), other_side.clone());
+    let comp_prob = Problem {
+        variables: problem.variables.clone(),
+        assumptions: problem.assumptions.clone(),
+        goal: Relation {
+            lhs: comp_lhs,
+            op: if is_strict { RelOp::Gt } else { RelOp::Ge },
+            rhs: comp_rhs,
+        },
+    };
+
+    let cert = prove_via_titu_cauchy(&comp_prob, max_mult_deg, max_sos_deg, max_sos_vars, limits)?;
+    if verify_proof(problem, &cert, limits).is_ok() {
+        return Some(cert);
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_titu_candidate(
     problem: &Problem,

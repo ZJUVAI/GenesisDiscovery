@@ -66,6 +66,27 @@ enum Commands {
         #[arg(long, default_value_t = 40)]
         max_candidates: usize,
     },
+    /// Run leak-free evolutionary Conjecture-Refutation + Multi-Zero SOS Certificate-First discovery.
+    EvoDiscover {
+        #[arg(long, default_value = "library/evo_inequalities.jsonl")]
+        out: PathBuf,
+        #[arg(long, default_value_t = 6)]
+        generations: usize,
+        #[arg(long, default_value_t = 48)]
+        population: usize,
+        #[arg(long, default_value_t = 90)]
+        max_prove: usize,
+        #[arg(long, default_value_t = 40)]
+        max_results: usize,
+        #[arg(long, default_value_t = 3)]
+        max_per_family: usize,
+        #[arg(long, default_value_t = 40)]
+        cert_first: usize,
+        #[arg(long, default_value_t = 16)]
+        threads: usize,
+        #[arg(long, default_value_t = 20261218)]
+        seed: u64,
+    },
 }
 
 fn main() -> ExitCode {
@@ -73,10 +94,11 @@ fn main() -> ExitCode {
     match cli.command {
         Commands::Doctor => {
             println!(
-                "expr={} verify={} prover={}",
+                "expr={} verify={} prover={} discover={}",
                 expr::version(),
                 verify::version(),
-                prover::version()
+                prover::version(),
+                discover::version()
             );
             ExitCode::SUCCESS
         }
@@ -110,10 +132,10 @@ fn main() -> ExitCode {
             }
         },
         Commands::Discover { out } => {
-            let budget = prover::DiscoveryBudget::default();
+            let budget = discover::DiscoveryBudget::default();
             let (lemmas, stats) =
-                prover::discover_l1_lemmas_with_stats(&prover::ProverConfig::default(), &budget);
-            match prover::save_l1_lemmas(&lemmas, &out) {
+                discover::discover_l1_lemmas_with_stats(&prover::ProverConfig::default(), &budget);
+            match discover::save_l1_lemmas(&lemmas, &out) {
                 Ok(()) => {
                     println!(
                         "Discovered and L0-verified {} reusable L1 lemmas -> {} (grammar candidates={}, pruned_canonical={}, pruned_numeric={}, pruned_subsumed={})",
@@ -290,8 +312,8 @@ fn main() -> ExitCode {
             out,
             max_candidates,
         } => {
-            let budget = prover::ParametricDiscoveryBudget { max_candidates };
-            let cands = prover::discover_parametric_bounds(&budget);
+            let budget = discover::ParametricDiscoveryBudget { max_candidates };
+            let cands = discover::discover_parametric_bounds(&budget);
             if let Some(parent) = out.parent()
                 && let Err(e) = std::fs::create_dir_all(parent)
             {
@@ -320,6 +342,71 @@ fn main() -> ExitCode {
                 cands.len(),
                 out.display()
             );
+            ExitCode::SUCCESS
+        }
+        Commands::EvoDiscover {
+            out,
+            generations,
+            population,
+            max_prove,
+            max_results,
+            max_per_family,
+            cert_first,
+            threads,
+            seed,
+        } => {
+            let budget = discover::EvoDiscoveryBudget {
+                seed,
+                generations,
+                population_size: population,
+                max_prove_attempts: max_prove,
+                max_results,
+                max_per_family,
+                cert_first_samples: cert_first,
+                threads: threads.min(runner::MAX_THREADS),
+            };
+            let (items, stats) = discover::discover_evo_inequalities(&budget);
+            if let Err(e) = discover::save_evo_inequalities(&items, &out) {
+                eprintln!("Evo discovery write error: {e}");
+                return ExitCode::FAILURE;
+            }
+            println!(
+                "Evo-Discover finished -> {} ({} ranked L0-proved inequalities across {} distinct families, literature_checked=false)",
+                out.display(),
+                items.len(),
+                stats.distinct_families
+            );
+            println!(
+                "Stats: evaluated={}, ce_filtered={}, multi_point_balanced={}, prove_attempts={}, evo_proved={}, cert_first_proved={}, dup_dropped={}, dominated_pruned={}, family_capped={}",
+                stats.candidates_evaluated,
+                stats.counterexample_filtered,
+                stats.balanced_multi_point,
+                stats.prove_attempts,
+                stats.l0_proved,
+                stats.cert_first_proved,
+                stats.duplicates_dropped,
+                stats.dominated_pruned,
+                stats.family_capped
+            );
+            for (rank, item) in items.iter().take(25).enumerate() {
+                let constraint_tag = item
+                    .assumptions
+                    .iter()
+                    .find(|a| a.contains('='))
+                    .map(|c| format!(" [{c}]"))
+                    .unwrap_or_default();
+                println!(
+                    "  #{:02} [score={:5.2} | steps={:3} | ast={:3} | {} | eq={:?}]{} {}",
+                    rank + 1,
+                    item.interestingness,
+                    item.cert_steps,
+                    item.ast_nodes,
+                    item.family,
+                    item.equality_points,
+                    constraint_tag,
+                    item.goal
+                );
+            }
             ExitCode::SUCCESS
         }
     }

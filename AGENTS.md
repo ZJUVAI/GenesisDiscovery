@@ -31,6 +31,10 @@ inequalities, built on `egglog` (equality saturation + Datalog) and a minimal tr
     radical lift, pure-L0 SOS (`clarabel` 0.11.1 `sdp-openblas` + Facial Reduction + exact
     rational $LDL^T$ + positive-orthant product SOS + $(\sum x_i)^k$ multipliers), `bound`
     and `relation` engines.
+  - `crates/discover/`: leak-free mathematical knowledge discovery engine (zero benchmark
+    access): L1 reusable lemma discovery (`l1.rs`), parametric sharp-constant discovery
+    (`parametric.rs`), and evolutionary Conjecture-Refutation + multi-zero SOS
+    certificate-first synthesis (`evo.rs`) with interestingness ranking.
   - `crates/bench/`: CLI and parallel benchmark runner (`rayon`, ≤ 48 threads), scoreboard,
     and structured JSONL proof-trace logging.
 - `benchmarks/`: unified JSONL competition-level suites (P1.5 Seed + P4 Full Suite 0, 1, 2).

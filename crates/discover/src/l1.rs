@@ -3,13 +3,13 @@
 //! templates (ZERO access to `benchmarks/`), proves every lemma from L0, verifies it via
 //! `verify::verify_proof`, deduplicates, and exports to `library/l1_lemmas.jsonl`.
 
-use crate::BaselineStrategy;
-use crate::bound_rel::solve_bound;
-use crate::strategy::{ProverConfig, SolveOutcome, Strategy};
 use expr::{PolyLimits, RelOp, parse, parse_relation};
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{Signed, ToPrimitive, Zero};
+use prover::BaselineStrategy;
+use prover::bound_rel::solve_bound;
+use prover::strategy::{ProverConfig, SolveOutcome, Strategy};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

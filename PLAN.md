@@ -35,8 +35,9 @@ crates/
   expr/      # Safe AST (no eval), parser, BigRational, rational intervals, sparse polynomials (DoS caps)
   egraph/    # Native egglog 3.0.0 bridge, demand-gated L0 rules, explicit step-table -> L0 DAG export
   verify/    # 100% pure-Rust minimal L0 DAG verifier & exact rational/interval counterexample checker
-  prover/    # Baseline solver, Strategy trait (AI hook), L1 discovery, tangent-line & pure-L0 SOS engines
-  bench/     # CLI: validate | discover | run (<= 48 threads) | replay
+  prover/    # Baseline solver, Strategy trait (AI hook), tangent-line & pure-L0 SOS engines
+  discover/  # Leak-free discovery: L1 lemmas, parametric bounds, evolutionary & cert-first synthesis
+  bench/     # CLI: validate | discover | evo-discover | run (<= 48 threads) | replay
 benchmarks/  # Suite 0–5 JSONL + replayable *_solution.jsonl.gz certificates (3,000 items total)
 library/     # Leak-free L0-verified L1 lemmas (l1_lemmas.jsonl)
 results/     # Scoreboards and traces (git-ignored)

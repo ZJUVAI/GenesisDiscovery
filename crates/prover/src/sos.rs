@@ -1880,6 +1880,21 @@ fn solve_weighted_sos_dynamic_facial(
         let r = BigRational::new(BigInt::from(num), BigInt::from(den));
         try_add_pt(vec![r; nv]);
     }
+    // For 3-variable problems (e.g., sphere `a^2+b^2+c^2 = 9` with zeros `(-1, 2, 2)`),
+    // scan the tiny `[-2..=2]^3` integer lattice (125 points, < 0.1 ms)!
+    if nv == 3 {
+        for a in -2..=2i64 {
+            for b in -2..=2i64 {
+                for c in -2..=2i64 {
+                    try_add_pt(vec![
+                        BigRational::from_integer(BigInt::from(a)),
+                        BigRational::from_integer(BigInt::from(b)),
+                        BigRational::from_integer(BigInt::from(c)),
+                    ]);
+                }
+            }
+        }
+    }
 
     // Fast numerical minimization from 16 deterministic starts to discover asymmetric rational zeros
     // (e.g., `(2, 4, 8)`, `(4/5, 1/5, 0)`, `(1/6, 1/6, 2/3)`).

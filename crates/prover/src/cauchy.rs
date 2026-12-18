@@ -938,13 +938,6 @@ fn assemble_weighted_radical_cauchy_leaf(
     let mut builder = CertBuilder::new(limits);
     builder.seed_assumptions(problem);
 
-    // Guard all denominators in `problem.goal` and prove `w_i > 0`, `B_i > 0`.
-    if !builder.guard_all_denominators(&problem.goal.lhs)
-        || !builder.guard_all_denominators(&problem.goal.rhs)
-    {
-        return None;
-    }
-
     let mut w_pos_steps: Vec<usize> = Vec::with_capacity(k);
     let mut w_prod = Poly::one();
     let mut w_prod_pos: Option<usize> = None;
@@ -1008,12 +1001,20 @@ fn assemble_weighted_radical_cauchy_leaf(
         builder.nonneg_steps.insert(Poly::var(&v), r_nn);
         if is_pos {
             builder.pos_steps.insert(Poly::var(&v), r_nn);
+            builder
+                .denom_guards
+                .push((Expr::Call("sqrt".into(), vec![raw_rad.clone()]), r_nn));
+            builder.denom_guards.push((Expr::Var(v.clone()), r_nn));
         }
         rad_lift_map.insert(raw_rad.clone(), (v, r_nn, r_eq));
     }
 
     // Lift RHS radical `rad_R = N_R / D_R` if present.
-    let rhs_lifted: (Expr, Option<(Poly, Poly, usize)>) =
+    let rhs_is_div_sqrt = matches!(
+        other_side,
+        Expr::Div(_, den) if matches!(den.as_ref(), Expr::Call(fn_name, args) if fn_name == "sqrt" && args.len() == 1)
+    );
+    let rhs_lifted: (Expr, Option<(Poly, Poly, usize, bool)>) =
         if let Some((pr, raw_rad_r, nr, dr)) = rhs_rad {
             let (v, _, r_eq) = if let Some(existing) = rad_lift_map.get(raw_rad_r) {
                 existing.clone()
@@ -1036,19 +1037,51 @@ fn assemble_weighted_radical_cauchy_leaf(
                 builder.nonneg_steps.insert(Poly::var(&v), r_nn);
                 if is_pos {
                     builder.pos_steps.insert(Poly::var(&v), r_nn);
+                    builder
+                        .denom_guards
+                        .push((Expr::Call("sqrt".into(), vec![raw_rad_r.clone()]), r_nn));
+                    builder.denom_guards.push((Expr::Var(v.clone()), r_nn));
                 }
                 rad_lift_map.insert(raw_rad_r.clone(), (v.clone(), r_nn, r_eq));
                 (v, r_nn, r_eq)
             };
-            let rhs_e = if *pr == Poly::one() {
+            let rhs_e = if rhs_is_div_sqrt {
+                other_side.replace_frac_power(raw_rad_r, 2, &v)
+            } else if *pr == Poly::one() {
                 Expr::Var(v)
             } else {
                 Expr::mk_mul(pr.to_expr(), Expr::Var(v))
             };
-            (rhs_e, Some((pr.clone(), dr.clone(), r_eq)))
+            (rhs_e, Some((pr.clone(), dr.clone(), r_eq, rhs_is_div_sqrt)))
         } else {
             (other_side.clone(), None)
         };
+
+    // Guard all denominators inside radicands first (before `replace_frac_power` hides them!),
+    // then guard remaining denominators in `lifted_rad_side` and `rhs_lifted.0` (so `1 / sqrt(d)` is guarded via `__cr > 0`).
+    for (_, raw_rad, _, _) in rad_terms {
+        if !builder.guard_all_denominators(raw_rad) {
+            return None;
+        }
+    }
+    if let Some((_, raw_rad_r, _, _)) = rhs_rad
+        && !builder.guard_all_denominators(raw_rad_r)
+    {
+        return None;
+    }
+    let mut lifted_rad_side = if _rad_on_lhs {
+        problem.goal.lhs.clone()
+    } else {
+        problem.goal.rhs.clone()
+    };
+    for (raw_rad, (v, _, _)) in &rad_lift_map {
+        lifted_rad_side = lifted_rad_side.replace_frac_power(raw_rad, 2, v);
+    }
+    if !builder.guard_all_denominators(&lifted_rad_side)
+        || !builder.guard_all_denominators(&rhs_lifted.0)
+    {
+        return None;
+    }
 
     // Build `sum_pr_poly = sum_i P_i * r_i`.
     let mut sum_pr_poly = Poly::zero();
@@ -1230,23 +1263,33 @@ fn assemble_weighted_radical_cauchy_leaf(
     let expected_prod = conj_poly.mul(&target_poly, limits).ok()?;
 
     // Handle RHS radical substitution (`dr * r_rhs^2 - nr = 0`) if `R` had a `sqrt`.
-    let (final_sq_step, rhs_ideal, extra_dr_pos) = if let Some((pr, dr_rad, r_eq)) = rhs_lifted.1 {
-        // `r_sq_expr = pr^2 * nr / dr_rad`, so `dr_r` divides `dr_rad` (usually `dr_r == dr_rad`),
-        // and `d_other == 1`, `r_num == pr * r_rhs`.
-        // `dr_rad * (r_num^2 - (sum P_i r_i)^2) = (pr^2 * nr - dr_rad * (sum P_i r_i)^2) + pr^2 * (dr_rad * r_rhs^2 - nr)`!
-        if d_other != Poly::one() || dr_r != dr_rad {
-            return None;
-        }
-        let pr2 = pr.pow(2, limits).ok()?;
-        let dr_pos = if dr_rad == Poly::one() {
-            None
+    let (final_sq_step, rhs_ideal, extra_dr_pos) =
+        if let Some((pr, dr_rad, r_eq, is_div_sqrt)) = rhs_lifted.1 {
+            if is_div_sqrt {
+                // `other_side = num / sqrt(d)`, so `r_num = num`, `d_other = r_rhs`,
+                // `expected_prod = num^2 - r_rhs^2 * (sum P_i r_i)^2`,
+                // `sq_diff_r = num^2 - d * (sum P_i r_i)^2`,
+                // `expected_prod = sq_diff_r + (-(sum P_i r_i)^2) * (r_rhs^2 - d)`!
+                let neg_sum_sq = sum_pr_poly.pow(2, limits).ok()?.neg();
+                (sq_diff_step, vec![(neg_sum_sq.to_expr(), r_eq)], None)
+            } else {
+                // `r_sq_expr = pr^2 * nr / dr_rad`, so `dr_r` divides `dr_rad` (usually `dr_r == dr_rad`),
+                // and `d_other == 1`, `r_num == pr * r_rhs`.
+                // `dr_rad * (r_num^2 - (sum P_i r_i)^2) = (pr^2 * nr - dr_rad * (sum P_i r_i)^2) + pr^2 * (dr_rad * r_rhs^2 - nr)`!
+                if d_other != Poly::one() || dr_r != dr_rad {
+                    return None;
+                }
+                let pr2 = pr.pow(2, limits).ok()?;
+                let dr_pos = if dr_rad == Poly::one() {
+                    None
+                } else {
+                    Some(builder.prove_pos(&dr_rad.to_expr())?)
+                };
+                (sq_diff_step, vec![(pr2.to_expr(), r_eq)], dr_pos)
+            }
         } else {
-            Some(builder.prove_pos(&dr_rad.to_expr())?)
+            (sq_diff_step, vec![], None)
         };
-        (sq_diff_step, vec![(pr2.to_expr(), r_eq)], dr_pos)
-    } else {
-        (sq_diff_step, vec![], None)
-    };
 
     let prod_target = if let Some((_, dr_rad, _)) = &rhs_rad.as_ref().map(|(p, _, _, d)| (p, d, 0))
         && extra_dr_pos.is_some()
@@ -1340,14 +1383,14 @@ fn extract_poly_sqrt_term(e: &Expr, limits: PolyLimits) -> Option<(Poly, Expr, P
         }
         Expr::Mul(a, b) => {
             if !a.has_radicals()
-                && a.denominators().is_empty()
+                && a.denominators().iter().all(|d| d.free_vars().is_empty())
                 && let Some((p, rad, na, nb)) = extract_poly_sqrt_term(b, limits)
             {
                 let pa = Poly::from_expr(a, limits).ok()?;
                 return Some((pa.mul(&p, limits).ok()?, rad, na, nb));
             }
             if !b.has_radicals()
-                && b.denominators().is_empty()
+                && b.denominators().iter().all(|d| d.free_vars().is_empty())
                 && let Some((p, rad, na, nb)) = extract_poly_sqrt_term(a, limits)
             {
                 let pb = Poly::from_expr(b, limits).ok()?;

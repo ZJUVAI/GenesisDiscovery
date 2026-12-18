@@ -2358,6 +2358,267 @@ pub fn prove_via_cyclic_recip_pair(problem: &Problem, limits: PolyLimits) -> Opt
     None
 }
 
+/// Pure-L0 Denominator Quadratic-Lower + Complement Cauchy-Schwarz (`a^2+b^2+c^2 = 3 |- sum a/(a^2+2b+3) <= 1/2`):
+/// 1. `a^2 + 2*b + 3 - 2*(a + b + 1) = (a - 1)^2 >= 0` -> `a/(a^2+2b+3) <= a/(2*(a+b+1))`.
+/// 2. `1/2 - sum a/(2*(a+b+1)) = (1/2) * (sum (b+1)/(a+b+1) - 2) >= 0` via Cauchy-Schwarz
+///    `(sum (b+1)/(a+b+1)) * (sum (b+1)*(a+b+1)) >= (a+b+c+3)^2 = 2 * sum (b+1)*(a+b+1)` (mod `a^2+b^2+c^2 = 3`)!
+pub fn prove_denom_quad_lower_cauchy(problem: &Problem, limits: PolyLimits) -> Option<ProofCert> {
+    if problem.variables.len() != 3 || !matches!(problem.goal.op, RelOp::Le | RelOp::Ge) {
+        return None;
+    }
+    if problem.goal.lhs.has_radicals()
+        || problem.goal.rhs.has_radicals()
+        || problem.goal.lhs.has_transcendental()
+        || problem.goal.rhs.has_transcendental()
+    {
+        return None;
+    }
+    let (sum_side, rhs_side) = match problem.goal.op {
+        RelOp::Le => (&problem.goal.lhs, &problem.goal.rhs),
+        RelOp::Ge => (&problem.goal.rhs, &problem.goal.lhs),
+        _ => return None,
+    };
+    let c_int = |n: i64| BigRational::from_integer(num_bigint::BigInt::from(n));
+    if rhs_side
+        .eval_rational(&std::collections::BTreeMap::new())
+        .ok()
+        != Some(BigRational::new(
+            num_bigint::BigInt::from(1),
+            num_bigint::BigInt::from(2),
+        ))
+    {
+        return None;
+    }
+
+    let pv = [
+        Poly::var(&problem.variables[0]),
+        Poly::var(&problem.variables[1]),
+        Poly::var(&problem.variables[2]),
+    ];
+    let s2_m_3 = pv[0]
+        .pow(2, limits)
+        .ok()?
+        .add(&pv[1].pow(2, limits).ok()?, limits)
+        .ok()?
+        .add(&pv[2].pow(2, limits).ok()?, limits)
+        .ok()?
+        .sub(&Poly::constant(c_int(3)), limits)
+        .ok()?;
+    let (eq_idx, eq_sign) = problem
+        .assumptions
+        .iter()
+        .enumerate()
+        .find_map(|(idx, a)| {
+            if a.op != RelOp::Eq || a.lhs.has_radicals() || a.rhs.has_radicals() {
+                return None;
+            }
+            let (n, d) =
+                Poly::rational_from_expr(&Expr::mk_sub(a.lhs.clone(), a.rhs.clone()), limits)
+                    .ok()?;
+            if d != Poly::one() {
+                return None;
+            }
+            if n == s2_m_3 {
+                Some((idx, 1i64))
+            } else if n == s2_m_3.neg() {
+                Some((idx, -1i64))
+            } else {
+                None
+            }
+        })?;
+
+    let mut terms = Vec::new();
+    flatten_add(sum_side, &mut terms);
+    if terms.len() != 3 {
+        return None;
+    }
+    let mut matched = [false; 3];
+    for t in &terms {
+        let Expr::Div(num, den) = t else {
+            return None;
+        };
+        let np = Poly::from_expr(num, limits).ok()?;
+        let dp = Poly::from_expr(den, limits).ok()?;
+        let mut ok = false;
+        for i in 0..3 {
+            let j = (i + 1) % 3;
+            let exp_den = pv[i]
+                .pow(2, limits)
+                .ok()?
+                .add(&pv[j].scale(&c_int(2)), limits)
+                .ok()?
+                .add(&Poly::constant(c_int(3)), limits)
+                .ok()?;
+            if np == pv[i] && dp == exp_den && !matched[i] {
+                matched[i] = true;
+                ok = true;
+                break;
+            }
+        }
+        if !ok {
+            return None;
+        }
+    }
+
+    let mut builder = CertBuilder::new(limits);
+    builder.seed_assumptions(problem);
+    if !builder.guard_all_denominators(&problem.goal.lhs)
+        || !builder.guard_all_denominators(&problem.goal.rhs)
+    {
+        return None;
+    }
+    let eq_step = builder.push_step(L0Rule::Assume(eq_idx));
+
+    // Step 1: `D_i = v_i^2 + 2*v_j + 3 > 0`, `L_i = v_i + v_j + 1 > 0`, `D_i - 2*L_i = (v_i - 1)^2 >= 0`!
+    // Step 2: Cauchy-Schwarz on `sum (v_j + 1) / L_i >= 2`!
+    let mut d_polys = Vec::with_capacity(3);
+    let mut d_pos = Vec::with_capacity(3);
+    let mut l_polys = Vec::with_capacity(3);
+    let mut l_pos = Vec::with_capacity(3);
+    let mut w_polys = Vec::with_capacity(3); // `v_j + 1`
+    let mut w_pos = Vec::with_capacity(3);
+    let mut gap_steps = Vec::with_capacity(3); // `v_i * (D_i - 2*L_i) >= 0`
+    for i in 0..3 {
+        let j = (i + 1) % 3;
+        let di = pv[i]
+            .pow(2, limits)
+            .ok()?
+            .add(&pv[j].scale(&c_int(2)), limits)
+            .ok()?
+            .add(&Poly::constant(c_int(3)), limits)
+            .ok()?;
+        let li = pv[i]
+            .add(&pv[j], limits)
+            .ok()?
+            .add(&Poly::one(), limits)
+            .ok()?;
+        let wi = pv[j].add(&Poly::one(), limits).ok()?;
+        let di_p = builder.prove_pos(&di.to_expr())?;
+        let li_p = builder.prove_pos(&li.to_expr())?;
+        let wi_p = builder.prove_pos(&wi.to_expr())?;
+        let vi_p = builder.prove_pos(&pv[i].to_expr())?;
+        let sq_i = builder.push_step(L0Rule::SquareNonNeg(
+            pv[i].sub(&Poly::one(), limits).ok()?.to_expr(),
+        ));
+        let gap_i = builder.push_step(L0Rule::MulNonNeg(vi_p, sq_i));
+        d_polys.push(di);
+        d_pos.push(di_p);
+        l_polys.push(li);
+        l_pos.push(li_p);
+        w_polys.push(wi);
+        w_pos.push(wi_p);
+        gap_steps.push(gap_i);
+    }
+
+    // Cauchy-Schwarz: `(sum w_i / L_i) * (sum w_i * L_i) - (sum w_i)^2 = sum_{i<j} w_i*w_j*(L_i - L_j)^2 / (L_i*L_j) >= 0`!
+    // Multiply by `L_0*L_1*L_2`:
+    let mut cs_acc: Option<usize> = None;
+    for i in 0..3 {
+        for j in (i + 1)..3 {
+            let k = 3 - i - j;
+            let diff_ij = l_polys[i].sub(&l_polys[j], limits).ok()?;
+            let sq_ij = builder.push_step(L0Rule::SquareNonNeg(diff_ij.to_expr()));
+            let ww = builder.push_step(L0Rule::MulPos(w_pos[i], w_pos[j]));
+            let wwl = builder.push_step(L0Rule::MulPos(ww, l_pos[k]));
+            let term = builder.push_step(L0Rule::MulNonNeg(wwl, sq_ij));
+            cs_acc = Some(match cs_acc {
+                None => term,
+                Some(prev) => builder.push_step(L0Rule::AddNonNeg(prev, term)),
+            });
+        }
+    }
+    let cs_s = cs_acc?;
+    let mut sum_wl = Poly::zero();
+    for i in 0..3 {
+        sum_wl = sum_wl
+            .add(&w_polys[i].mul(&l_polys[i], limits).ok()?, limits)
+            .ok()?;
+    }
+    let sum_wl_pos = builder.prove_pos(&sum_wl.to_expr())?;
+    let prod_l = l_polys[0]
+        .mul(&l_polys[1], limits)
+        .ok()?
+        .mul(&l_polys[2], limits)
+        .ok()?;
+    let prod_l_pos = {
+        let p01 = builder.push_step(L0Rule::MulPos(l_pos[0], l_pos[1]));
+        builder.push_step(L0Rule::MulPos(p01, l_pos[2]))
+    };
+    let prod_d_pos = {
+        let p01 = builder.push_step(L0Rule::MulPos(d_pos[0], d_pos[1]));
+        builder.push_step(L0Rule::MulPos(p01, d_pos[2]))
+    };
+
+    // `(sum w_i/L_i - 2) * prod_l * sum_wl = cs_s + prod_l * (s2 - 3)` (since `(sum w_i)^2 - 2*sum_wl = s2 - 3`!)
+    // And `(sum w_i/L_i - 2) * prod_l = (1 - sum v_i/L_i) * prod_l`!
+    let mut sum_v_over_l_num = Poly::zero();
+    for (i, pvi) in pv.iter().enumerate() {
+        let j = (i + 1) % 3;
+        let k = (i + 2) % 3;
+        sum_v_over_l_num = sum_v_over_l_num
+            .add(
+                &pvi.mul(&l_polys[j], limits)
+                    .ok()?
+                    .mul(&l_polys[k], limits)
+                    .ok()?,
+                limits,
+            )
+            .ok()?;
+    }
+    let red_target = prod_l.sub(&sum_v_over_l_num, limits).ok()?;
+    let red_prod_s = builder.push_step(L0Rule::PolyIdentity {
+        target: sum_wl.mul(&red_target, limits).ok()?.to_expr(),
+        base: Some(cs_s),
+        ideal_terms: vec![(prod_l.scale(&c_int(-eq_sign)).to_expr(), eq_step)],
+    });
+    let red_s = builder.push_step(L0Rule::DivPosFactor {
+        product_step: red_prod_s,
+        pos_factor_step: sum_wl_pos,
+        quotient: red_target.to_expr(),
+    });
+
+    // Combine `prod_d * red_s + sum_i gap_i * prod_{j!=i} (D_j * L_j) = prod_l * (prod_d - 2 * sum v_i * prod_{j!=i} D_j)`!
+    let mut total = builder.push_step(L0Rule::MulNonNeg(prod_d_pos, red_s));
+    for (i, &gi) in gap_steps.iter().enumerate() {
+        let mut t = gi;
+        for j in 0..3 {
+            if j != i {
+                t = builder.push_step(L0Rule::MulNonNeg(t, d_pos[j]));
+                t = builder.push_step(L0Rule::MulNonNeg(t, l_pos[j]));
+            }
+        }
+        total = builder.push_step(L0Rule::AddNonNeg(total, t));
+    }
+
+    let (gnl, gdl) = Poly::rational_from_expr(&problem.goal.lhs, limits).ok()?;
+    let (gnr, gdr) = Poly::rational_from_expr(&problem.goal.rhs, limits).ok()?;
+    let raw = gnl
+        .mul(&gdr, limits)
+        .ok()?
+        .sub(&gnr.mul(&gdl, limits).ok()?, limits)
+        .ok()?;
+    let goal_target = match problem.goal.op {
+        RelOp::Ge => raw,
+        RelOp::Le => raw.neg(),
+        _ => return None,
+    };
+    let pid = builder.push_step(L0Rule::PolyIdentity {
+        target: prod_l.mul(&goal_target, limits).ok()?.to_expr(),
+        base: Some(total),
+        ideal_terms: vec![],
+    });
+    let concl = builder.push_step(L0Rule::DivPosFactor {
+        product_step: pid,
+        pos_factor_step: prod_l_pos,
+        quotient: goal_target.to_expr(),
+    });
+    let cert = builder.finish(concl);
+    if verify_proof(problem, &cert, limits).is_ok() {
+        return Some(cert);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

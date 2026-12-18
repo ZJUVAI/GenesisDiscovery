@@ -83,6 +83,13 @@ fn numerical_opt_bound_with_min(problem: &Problem, is_ge: bool, min_pos: f64) ->
                     generic_eq = Some(a);
                 }
             }
+            (_, RelOp::Ge | RelOp::Le, _) => {
+                let mut vars = a.lhs.free_vars();
+                vars.extend(a.rhs.free_vars());
+                if vars.len() >= 2 && generic_eq.is_none() {
+                    generic_eq = Some(a);
+                }
+            }
             _ => {}
         }
     }
@@ -762,6 +769,17 @@ pub fn solve_relation(
     let ge_prob = make_prob(RelOp::Ge);
     if let SolveOutcome::Proved(ge_cert) = strategy.solve(&ge_prob, config) {
         let gt_prob = make_prob(RelOp::Gt);
+        if let Some(gt_cert) =
+            crate::rad_lower::prove_strict_2var_sqrt_amgm(&gt_prob, expr::PolyLimits::default())
+        {
+            return RelationOutcome {
+                relation: Some(">".to_string()),
+                evidence: EvidenceLevel::Proved,
+                proofs: vec![gt_cert],
+                counterexamples: vec![],
+                reason: None,
+            };
+        }
         if !has_near_equality_point(&gt_prob)
             && find_counterexample(&gt_prob, 256).is_none()
             && let SolveOutcome::Proved(gt_cert) = strategy.solve(&gt_prob, config)
@@ -787,6 +805,17 @@ pub fn solve_relation(
     let le_prob = make_prob(RelOp::Le);
     if let SolveOutcome::Proved(le_cert) = strategy.solve(&le_prob, config) {
         let lt_prob = make_prob(RelOp::Lt);
+        if let Some(lt_cert) =
+            crate::rad_lower::prove_strict_2var_sqrt_amgm(&lt_prob, expr::PolyLimits::default())
+        {
+            return RelationOutcome {
+                relation: Some("<".to_string()),
+                evidence: EvidenceLevel::Proved,
+                proofs: vec![lt_cert],
+                counterexamples: vec![],
+                reason: None,
+            };
+        }
         if !has_near_equality_point(&lt_prob)
             && find_counterexample(&lt_prob, 256).is_none()
             && let SolveOutcome::Proved(lt_cert) = strategy.solve(&lt_prob, config)

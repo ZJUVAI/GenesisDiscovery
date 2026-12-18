@@ -90,6 +90,14 @@ pub enum L0Rule {
         pos_factor_step: usize,
         quotient: Expr,
     },
+    /// Non-negative square difference:
+    /// given `Ge/Gt(A)`, `Ge/Gt(B)`, and `Ge(A^2 - B^2)` (or `Gt(A^2 - B^2)`),
+    /// derives `Ge(A - B)` (or `Gt(A - B)`).
+    NonNegSquareDiff {
+        lhs_nonneg: usize,
+        rhs_nonneg: usize,
+        sq_diff: usize,
+    },
     /// Introduce `r >= 0` for `radical_lifts[idx]` (requires `nonneg_step < current_step`).
     RadicalNonNeg(usize),
     /// Introduce `r^2 - radicand = 0` for `radical_lifts[idx]` (requires `nonneg_step < current_step`).

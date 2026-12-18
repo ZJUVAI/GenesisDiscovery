@@ -181,9 +181,53 @@ pub fn baseline_solve(item: &BenchItem) -> ItemOutcome {
                 (Some(p), Some(e)) => bound_constants_equal(p, e, &strategy, &config, limits),
                 _ => predicted.as_deref() == Some(item.expected.as_str()),
             };
-            let false_proof = res.evidence == EvidenceLevel::Proved && !matches_expected;
+            let (evidence, false_proof, reason, write_sol) = if res.evidence
+                == EvidenceLevel::Proved
+            {
+                if matches_expected {
+                    (EvidenceLevel::Proved, false, res.reason, true)
+                } else if let (Some(p), Some(cert)) = (&res.constant, &res.proof) {
+                    // Independently verify `cert` on the concrete bound problem and check for
+                    // counterexamples. If valid, this is a verified bound differing from the
+                    // dataset label (e.g., tighter than a loose label): report Unknown, not
+                    // False Proof, and do not inflate the Proved count.
+                    let mut sub = BTreeMap::new();
+                    sub.insert("C".to_string(), p.clone());
+                    let concrete_prob = Problem {
+                        variables: problem
+                            .variables
+                            .iter()
+                            .filter(|v| v.as_str() != "C")
+                            .cloned()
+                            .collect(),
+                        assumptions: problem.assumptions.clone(),
+                        goal: expr::Relation {
+                            lhs: problem.goal.lhs.substitute(&sub),
+                            op: problem.goal.op,
+                            rhs: problem.goal.rhs.substitute(&sub),
+                        },
+                    };
+                    let verified = verify_proof(&concrete_prob, cert, limits).is_ok();
+                    let has_ce =
+                        prover::counterexample::find_counterexample(&concrete_prob, 256).is_some();
+                    if verified && !has_ce {
+                        (
+                            EvidenceLevel::Unknown,
+                            false,
+                            Some("bound_differs_from_label".to_string()),
+                            false,
+                        )
+                    } else {
+                        (EvidenceLevel::Proved, true, res.reason, true)
+                    }
+                } else {
+                    (EvidenceLevel::Proved, true, res.reason, true)
+                }
+            } else {
+                (res.evidence, false, res.reason, false)
+            };
             let cert_steps = res.proof.as_ref().map(|p| p.step_count());
-            let solution = if res.evidence == EvidenceLevel::Proved {
+            let solution = if write_sol {
                 Some(SolutionRecord {
                     id: item.id.clone(),
                     suite: item.suite.clone(),
@@ -191,7 +235,7 @@ pub fn baseline_solve(item: &BenchItem) -> ItemOutcome {
                     variables: item.variables.clone(),
                     assumptions: item.assumptions.clone(),
                     goal: item.goal.clone(),
-                    evidence: res.evidence,
+                    evidence,
                     predicted: predicted.clone(),
                     proofs: res.proof.into_iter().collect(),
                     counterexamples: vec![],
@@ -210,10 +254,10 @@ pub fn baseline_solve(item: &BenchItem) -> ItemOutcome {
                 task: item.task,
                 tags: item.tags.clone(),
                 expected: item.expected.clone(),
-                evidence: res.evidence,
+                evidence,
                 predicted,
                 false_proof,
-                reason: res.reason,
+                reason,
                 elapsed_ms,
                 cert_steps,
                 solution,

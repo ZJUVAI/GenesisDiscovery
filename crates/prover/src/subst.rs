@@ -563,6 +563,15 @@ fn map_rule_exprs(
             pos_factor_step: step_remap[*pos_factor_step],
             quotient: quotient.substitute(sub_map),
         },
+        L0Rule::NonNegSquareDiff {
+            lhs_nonneg,
+            rhs_nonneg,
+            sq_diff,
+        } => L0Rule::NonNegSquareDiff {
+            lhs_nonneg: step_remap[*lhs_nonneg],
+            rhs_nonneg: step_remap[*rhs_nonneg],
+            sq_diff: step_remap[*sq_diff],
+        },
         L0Rule::RadicalNonNeg(_) | L0Rule::RadicalEq(_) => return None,
         L0Rule::HomogUnit => L0Rule::HomogUnit,
     })

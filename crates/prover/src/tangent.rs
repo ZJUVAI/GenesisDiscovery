@@ -62,7 +62,7 @@ pub fn prove_via_tangent_line(problem: &Problem, limits: PolyLimits) -> Option<P
                 matches!(problem.goal.op, RelOp::Le | RelOp::Lt),
             )
         } else {
-            return None;
+            return prove_via_e2_tangent_line(problem, limits);
         }
     };
 
@@ -169,49 +169,89 @@ pub fn prove_via_tangent_line(problem: &Problem, limits: PolyLimits) -> Option<P
         return None;
     }
 
-    // Evaluate exact rational `f(t0)` (fallback to snapped f64 if radical) and compute slack:
-    // For `is_ge`: require `n * f(t0) >= const_val` (and `>` if `is_strict`).
-    // For `!is_ge`: require `n * f(t0) <= const_val` (and `<` if `is_strict`).
+    // Build candidate lines `(slope, intercept, slack)`:
+    // 1. Tangent line at interior symmetric point `t0 = (S / n)^(1/p_deg)`.
+    // 2. Boundary secant line connecting `t = 0` and `t_max = S^(1/p_deg)` (for boundary-tight
+    //    separable inequalities like `a^2+b^2+c^2+d^2 = 4 |- a^3+b^3+c^3+d^3 <= 8`!).
+    let mut line_cands: Vec<(BigRational, BigRational, BigRational)> = Vec::new();
     let mut t0_env = BTreeMap::new();
     t0_env.insert("t".to_string(), t0_f64);
-    let f_t0_f64 = template_f.eval_f64(&t0_env)?;
-    let mut t0_rat_env = BTreeMap::new();
-    t0_rat_env.insert("t".to_string(), t0_val.clone());
-    let f_t0_rat = template_f
-        .eval_rational(&t0_rat_env)
-        .ok()
-        .or_else(|| snap_rational(f_t0_f64, 1000))?;
-    let n_f_t0 = &f_t0_rat * &n_rat;
-    let slack = if is_ge {
-        &n_f_t0 - &const_val
-    } else {
-        &const_val - &n_f_t0
-    };
-    if slack.is_negative() || (is_strict && slack.is_zero()) {
-        return None;
+    if let Some(f_t0_f64) = template_f.eval_f64(&t0_env) {
+        let mut t0_rat_env = BTreeMap::new();
+        t0_rat_env.insert("t".to_string(), t0_val.clone());
+        if let Some(f_t0_rat) = template_f
+            .eval_rational(&t0_rat_env)
+            .ok()
+            .or_else(|| snap_rational(f_t0_f64, 1000))
+        {
+            let n_f_t0 = &f_t0_rat * &n_rat;
+            let slack = if is_ge {
+                &n_f_t0 - &const_val
+            } else {
+                &const_val - &n_f_t0
+            };
+            if !slack.is_negative() && !(is_strict && slack.is_zero()) {
+                let h = 1e-6 * t0_f64.abs().max(1.0);
+                let mut env_p = BTreeMap::new();
+                env_p.insert("t".to_string(), t0_f64 + h);
+                let mut env_m = BTreeMap::new();
+                env_m.insert("t".to_string(), t0_f64 - h);
+                if let (Some(fp), Some(fm)) =
+                    (template_f.eval_f64(&env_p), template_f.eval_f64(&env_m))
+                {
+                    let df_dt = (fp - fm) / (2.0 * h);
+                    let du_dt = if p_deg == 1 { 1.0 } else { 2.0 * t0_f64 };
+                    if du_dt.abs() >= 1e-12
+                        && let Some(slope) = snap_rational(df_dt / du_dt, 1000)
+                    {
+                        let u0_rat = &s_val / &n_rat;
+                        let intercept = &f_t0_rat - (&slope * &u0_rat);
+                        line_cands.push((slope, intercept, slack));
+                    }
+                }
+            }
+        }
     }
 
-    // Numerically estimate derivative at t0 with respect to `u = t^p_deg`!
-    // f(t) >= f(t0) + slope * (t^p_deg - t0^p_deg)
-    let h = 1e-6 * t0_f64.abs().max(1.0);
-    let mut env_p = BTreeMap::new();
-    env_p.insert("t".to_string(), t0_f64 + h);
-    let mut env_m = BTreeMap::new();
-    env_m.insert("t".to_string(), t0_f64 - h);
-    let df_dt = (template_f.eval_f64(&env_p)? - template_f.eval_f64(&env_m)?) / (2.0 * h);
-    let du_dt = if p_deg == 1 { 1.0 } else { 2.0 * t0_f64 };
-    if du_dt.abs() < 1e-12 {
-        return None;
+    // Candidate 2: Secant line from `t = 0` to `t_max = S^(1/p_deg)` (works for `p_deg == 2` even on
+    // unconstrained reals `[-sqrt(S), sqrt(S)]`, e.g. `a^2+b^2+c^2+d^2=4 |- a^3+b^3+c^3+d^3 <= 8`!).
+    if all_pos || all_nonneg || p_deg == 2 {
+        let tmax_opt = if p_deg == 1 {
+            Some(s_val.clone())
+        } else if s_val.is_positive() {
+            let rn = s_val.numer().sqrt();
+            let rd = s_val.denom().sqrt();
+            if &rn * &rn == *s_val.numer() && &rd * &rd == *s_val.denom() {
+                Some(BigRational::new(rn, rd))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(tmax) = tmax_opt {
+            let mut e0 = BTreeMap::new();
+            e0.insert("t".to_string(), BigRational::zero());
+            let mut em = BTreeMap::new();
+            em.insert("t".to_string(), tmax);
+            if let (Ok(f0), Ok(fm)) = (template_f.eval_rational(&e0), template_f.eval_rational(&em))
+            {
+                let slope = (&fm - &f0) / &s_val;
+                let intercept = f0.clone();
+                let sum_line = &fm + &f0 * BigRational::from_integer(BigInt::from((n - 1) as i64));
+                let slack = if is_ge {
+                    &sum_line - &const_val
+                } else {
+                    &const_val - &sum_line
+                };
+                if !slack.is_negative() && !(is_strict && slack.is_zero()) {
+                    line_cands.push((slope, intercept, slack));
+                }
+            }
+        }
     }
-    let slope_f64 = df_dt / du_dt;
-    let slope = snap_rational(slope_f64, 1000)?;
 
-    // Exact tangent intercept at `t0`: `b = f(t0) - slope * (S/n)`,
-    // so `sum_i (slope * v_i^p + b) = slope * S + n * b = n * f(t0) = C +/- slack`!
-    let u0_rat = &s_val / &n_rat;
-    let intercept = &f_t0_rat - (&slope * &u0_rat);
-
-    // Quick f64 global sanity check of `f(t) >= slope * t^p_deg + intercept` on the implied domain!
+    // Pick the first candidate line that passes global f64 sanity check on the implied domain!
     let s_f64 = s_val.to_f64()?;
     let has_upper_bound = (p_deg == 1 && (all_pos || all_nonneg)) || p_deg == 2;
     let (dom_lo, dom_hi) = if p_deg == 2 {
@@ -226,26 +266,32 @@ pub fn prove_via_tangent_line(problem: &Problem, limits: PolyLimits) -> Option<P
     } else {
         (-10.0, 10.0)
     };
-    for k in 1..=200 {
-        let frac = (k as f64) / 201.0;
-        let t_test = dom_lo + frac * (dom_hi - dom_lo);
-        if all_pos && t_test <= 0.0 {
-            continue;
-        }
-        let mut env = BTreeMap::new();
-        env.insert("t".to_string(), t_test);
-        let Some(fv) = template_f.eval_f64(&env) else {
-            continue;
+    let (slope, intercept, slack) = line_cands.into_iter().find(|(sl, ic, _)| {
+        let (Some(sl_f), Some(ic_f)) = (sl.to_f64(), ic.to_f64()) else {
+            return false;
         };
-        let u_val = if p_deg == 1 { t_test } else { t_test * t_test };
-        let line_val = slope.to_f64()? * u_val + intercept.to_f64()?;
-        if is_ge && fv < line_val - 1e-6 {
-            return None;
+        for k in 1..=200 {
+            let frac = (k as f64) / 201.0;
+            let t_test = dom_lo + frac * (dom_hi - dom_lo);
+            if all_pos && t_test <= 0.0 {
+                continue;
+            }
+            let mut env = BTreeMap::new();
+            env.insert("t".to_string(), t_test);
+            let Some(fv) = template_f.eval_f64(&env) else {
+                continue;
+            };
+            let u_val = if p_deg == 1 { t_test } else { t_test * t_test };
+            let line_v = sl_f * u_val + ic_f;
+            if is_ge && fv < line_v - 1e-6 {
+                return false;
+            }
+            if !is_ge && fv > line_v + 1e-6 {
+                return false;
+            }
         }
-        if !is_ge && fv > line_val + 1e-6 {
-            return None;
-        }
-    }
+        true
+    })?;
 
     // Build the 1-variable tangent inequality: `f(t) >= slope * t^p_deg + intercept` (or `<=`).
     let t_pow = if p_deg == 1 {
@@ -425,6 +471,15 @@ pub fn prove_via_tangent_line(problem: &Problem, limits: PolyLimits) -> Option<P
                     pos_factor_step: step_remap[*pos_factor_step],
                     quotient: quotient.substitute(&sub_map),
                 }),
+                L0Rule::NonNegSquareDiff {
+                    lhs_nonneg,
+                    rhs_nonneg,
+                    sq_diff,
+                } => builder.push_step(L0Rule::NonNegSquareDiff {
+                    lhs_nonneg: step_remap[*lhs_nonneg],
+                    rhs_nonneg: step_remap[*rhs_nonneg],
+                    sq_diff: step_remap[*sq_diff],
+                }),
                 L0Rule::RadicalNonNeg(ridx) => {
                     let new_lidx = if let Some(id) = lift_registered[*ridx] {
                         id
@@ -603,5 +658,205 @@ pub fn prove_via_tangent_line(problem: &Problem, limits: PolyLimits) -> Option<P
         return Some(cert);
     }
 
+    None
+}
+
+/// Separable `e_2 = (S^2 - sum x_i^2) / 2` rewrite under `sum x_i = S`:
+/// Handles inequalities of the form `sum_i f(x_i) >= c * e_2 + C_0` (or `<=`),
+/// such as `x+y+z = 3 |- sqrt(x)+sqrt(y)+sqrt(z) >= xy+yz+zx`, by rewriting into
+/// `sum_i (f(x_i) + (c/2) * x_i^2) >= C_0 + (c/2) * S^2`, proving via `prove_via_tangent_line`,
+/// and linking back via exact `PolyIdentity` modulo `sum x_i - S = 0`.
+fn prove_via_e2_tangent_line(problem: &Problem, limits: PolyLimits) -> Option<ProofCert> {
+    let n = problem.variables.len();
+    if !(2..=6).contains(&n) {
+        return None;
+    }
+
+    // Build `sum_linear = sum v_i` and `e2 = sum_{i<j} v_i * v_j`.
+    let mut sum_linear = Poly::zero();
+    for v in &problem.variables {
+        sum_linear = sum_linear.add(&Poly::var(v), limits).ok()?;
+    }
+    let mut e2_poly = Poly::zero();
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let pair = Poly::var(&problem.variables[i])
+                .mul(&Poly::var(&problem.variables[j]), limits)
+                .ok()?;
+            e2_poly = e2_poly.add(&pair, limits).ok()?;
+        }
+    }
+
+    // Find `sum v_i = S` (`S > 0` rational) in assumptions.
+    let mut tmp_builder = CertBuilder::new(limits);
+    tmp_builder.seed_assumptions(problem);
+    let mut matched_sum: Option<(usize, BigRational, BigRational)> = None;
+    for (eq_p, &eq_step) in &tmp_builder.eq_steps {
+        if let Ok(diff_pos) = eq_p.sub(&sum_linear, limits)
+            && let Some(c) = diff_pos.as_constant()
+            && c.is_negative()
+        {
+            matched_sum = Some((eq_step, -c, BigRational::one()));
+            break;
+        }
+        if let Ok(diff_neg) = eq_p.add(&sum_linear, limits)
+            && let Some(c) = diff_neg.as_constant()
+            && c.is_positive()
+        {
+            matched_sum = Some((eq_step, c, -BigRational::one()));
+            break;
+        }
+    }
+    let (eq_step, s_val, eq_sign) = matched_sum?;
+
+    // Check if one side is `c * e_2 + C_0` (`c != 0`) and the other side is a sum of `n` univariate terms.
+    let detect_c_e2 = |e: &Expr| -> Option<(BigRational, BigRational)> {
+        if e.has_radicals() || !e.denominators().is_empty() {
+            return None;
+        }
+        let p = Poly::from_expr(e, limits).ok()?;
+        let c0 = p
+            .terms()
+            .iter()
+            .find(|(m, _)| m.degree() == 0)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(BigRational::zero);
+        let p_no_const = p.sub(&Poly::constant(c0.clone()), limits).ok()?;
+        let (m0, v0) = p_no_const.terms().iter().next()?;
+        let e2_coeff = e2_poly.terms().get(m0)?;
+        let c = v0 / e2_coeff;
+        if c.is_zero() || e2_poly.scale(&c) != p_no_const {
+            return None;
+        }
+        Some((c, c0))
+    };
+
+    let (sum_side, c_e2, c0, is_ge) = if let Some((c, c0)) = detect_c_e2(&problem.goal.rhs) {
+        (
+            &problem.goal.lhs,
+            c,
+            c0,
+            matches!(problem.goal.op, RelOp::Ge | RelOp::Gt),
+        )
+    } else if let Some((c, c0)) = detect_c_e2(&problem.goal.lhs) {
+        (
+            &problem.goal.rhs,
+            c,
+            c0,
+            matches!(problem.goal.op, RelOp::Le | RelOp::Lt),
+        )
+    } else {
+        return None;
+    };
+
+    let mut raw_terms = Vec::new();
+    flatten_add(sum_side, &mut raw_terms);
+    if raw_terms.len() != n {
+        return None;
+    }
+
+    let half_c = &c_e2 / BigRational::from_integer(BigInt::from(2));
+    let mut new_terms = Vec::with_capacity(n);
+    for t in &raw_terms {
+        let fvs = t.free_vars();
+        if fvs.len() != 1 {
+            return None;
+        }
+        let v = fvs.into_iter().next()?;
+        if !problem.variables.contains(&v) {
+            return None;
+        }
+        let quad = Expr::mk_mul(
+            Expr::Num(half_c.clone()),
+            Expr::mk_pow(Expr::Var(v), Expr::int(2)),
+        );
+        new_terms.push(Expr::mk_add(t.clone(), quad));
+    }
+    let sep_lhs = new_terms.into_iter().reduce(Expr::mk_add)?;
+    let sep_const = &c0 + &half_c * &s_val * &s_val;
+    let sep_op = match (problem.goal.op, is_ge) {
+        (RelOp::Ge | RelOp::Le, true) => RelOp::Ge,
+        (RelOp::Gt | RelOp::Lt, true) => RelOp::Gt,
+        (RelOp::Ge | RelOp::Le, false) => RelOp::Le,
+        (RelOp::Gt | RelOp::Lt, false) => RelOp::Lt,
+        _ => return None,
+    };
+    let sep_prob = Problem {
+        variables: problem.variables.clone(),
+        assumptions: problem.assumptions.clone(),
+        goal: Relation {
+            lhs: sep_lhs,
+            op: sep_op,
+            rhs: Expr::Num(sep_const),
+        },
+    };
+    let mut cert = prove_via_tangent_line(&sep_prob, limits)?;
+
+    // Recompute exact cleared polynomials for `sep_prob` and `problem` after `cert.radical_lifts`!
+    let lift_expr = |e: &Expr| -> Expr {
+        let mut out = e.clone();
+        for lift in &cert.radical_lifts {
+            let target = Expr::Call("sqrt".to_string(), vec![lift.radicand.clone()]);
+            out = out.replace_subtree(&target, &Expr::Var(lift.var.clone()));
+        }
+        out
+    };
+    let (_, sdl) = Poly::rational_from_expr(&lift_expr(&sep_prob.goal.lhs), limits).ok()?;
+    let (_, sdr) = Poly::rational_from_expr(&lift_expr(&sep_prob.goal.rhs), limits).ok()?;
+    let sep_d = sdl.mul(&sdr, limits).ok()?;
+    let (pnl, pdl) = Poly::rational_from_expr(&lift_expr(&problem.goal.lhs), limits).ok()?;
+    let (pnr, pdr) = Poly::rational_from_expr(&lift_expr(&problem.goal.rhs), limits).ok()?;
+    let prob_d = pdl.mul(&pdr, limits).ok()?;
+    let prob_raw = pnl
+        .mul(&pdr, limits)
+        .ok()?
+        .sub(&pnr.mul(&pdl, limits).ok()?, limits)
+        .ok()?;
+    let prob_target = match problem.goal.op {
+        RelOp::Ge | RelOp::Gt => prob_raw,
+        RelOp::Le | RelOp::Lt => prob_raw.neg(),
+        _ => return None,
+    };
+
+    // Ratio `prob_d / sep_d` is a positive rational constant!
+    let (m1, c1) = prob_d.terms().iter().next()?;
+    let (m2, c2) = sep_d.terms().iter().next()?;
+    if m1 != m2 || c2.is_zero() {
+        return None;
+    }
+    let scale = c1 / c2;
+    if !scale.is_positive() || sep_d.scale(&scale) != prob_d {
+        return None;
+    }
+
+    let base_step = if scale.is_one() {
+        cert.conclusion
+    } else {
+        let c_step = cert.steps.len();
+        cert.steps.push(L0Rule::ConstPos(scale.clone()));
+        let mul_step = cert.steps.len();
+        cert.steps.push(L0Rule::MulNonNeg(c_step, cert.conclusion));
+        mul_step
+    };
+
+    // `prob_target - scale * sep_target == +/- prob_d * (c/2) * (sum v + S) * (sum v - S)`!
+    let sum_plus_s = sum_linear.add(&Poly::constant(s_val), limits).ok()?;
+    let sign_factor = if is_ge {
+        -&half_c * &eq_sign
+    } else {
+        &half_c * &eq_sign
+    };
+    let h_e2 = prob_d.mul(&sum_plus_s, limits).ok()?.scale(&sign_factor);
+    let final_step = cert.steps.len();
+    cert.steps.push(L0Rule::PolyIdentity {
+        target: prob_target.to_expr(),
+        base: Some(base_step),
+        ideal_terms: vec![(h_e2.to_expr(), eq_step)],
+    });
+    cert.conclusion = final_step;
+
+    if verify_proof(problem, &cert, limits).is_ok() {
+        return Some(cert);
+    }
     None
 }

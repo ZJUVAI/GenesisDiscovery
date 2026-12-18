@@ -155,6 +155,9 @@ impl Strategy for BaselineStrategy {
         {
             return SolveOutcome::Proved(cert);
         }
+        if let Some(cert) = holder::prove_via_square_lift(problem, self, config, limits) {
+            return SolveOutcome::Proved(cert);
+        }
 
         // Step 4: pure-L0 SOS proving (with radical lift, denominator guards, positive-orthant
         // product weights, and `(sum x_i)^k` multipliers).

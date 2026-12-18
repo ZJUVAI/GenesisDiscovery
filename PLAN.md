@@ -37,21 +37,23 @@ crates/
   verify/    # 100% pure-Rust minimal L0 DAG verifier & exact rational/interval counterexample checker
   prover/    # Baseline solver, Strategy trait (AI hook), L1 discovery, tangent-line & pure-L0 SOS engines
   bench/     # CLI: validate | discover | run (<= 48 threads) | replay
-benchmarks/  # Suite 0/1/2 JSONL + replayable *_solution.jsonl certificates (1,075 items total)
+benchmarks/  # Suite 0–5 JSONL + replayable *_solution.jsonl certificates (3,000 items total)
 library/     # Leak-free L0-verified L1 lemmas (l1_lemmas.jsonl)
 results/     # Scoreboards and traces (git-ignored)
 ```
 
 ---
 
-## 3. Competition Benchmark (1,075 Items, Ordered Easy → Hard)
+## 3. Competition & Research Benchmark (3,000 Items, Partitioned by Source)
 
-| Suite | File | Items | Purpose |
+| Suite | File | Items | Source / Purpose |
 | --- | --- | ---: | --- |
-| **Suite 0** | `benchmarks/suite0_soundness.jsonl` | 210 | False inequalities/identities, $0/0$ & origin traps (**0% false proof red line**) |
-| **Suite 1** | `benchmarks/suite1_algebraic.jsonl` | 150 | Competition polynomial, symmetric, conditional & rational identities/equivalences |
-| **Suite 2** | `benchmarks/suite2_inequalities.jsonl` | 715 | 50 classic Olympiad seeds + **665 dual-gated IneqMath** (`dev` 44 + `train` 621) |
+| **Suite 0** | `benchmarks/suite0_soundness.jsonl` | 200 | False inequalities/identities, near-true poly/rational & $0/0$ traps (**0% false proof red line**) |
+| **Suite 1** | `benchmarks/suite1_algebraic.jsonl` | 200 | Competition polynomial, symmetric, conditional, composition & rational identities/equivalences |
+| **Suite 2** | `benchmarks/suite2_ineqmath.jsonl` | 1,300 | **100% Pure IneqMath Corpus** (`train` + `dev` + `expanded`, `Bound`/`Relation`/`Prove`) |
 | **Suite 3** | `benchmarks/suite3_constants.jsonl` | 300 | Pure-Rust Constants & PCF proofs: 60 soundness traps, 50 quadratics, 50 Euler series, 60 MatrixGauge, 40 shift gauges, 25 2×2 CMF, 15 3×3 CMF cocycles |
+| **Suite 4** | `benchmarks/suite4_olympiad.jsonl` | 500 | **Olympiad Competition Corpus**: NeqLIPS (IMO/567/Evan Chen), miniF2F/v2, IMO-Steps, compfiles, IndiMathBench, FIMO, Formal-IMO & national/classic Olympiads |
+| **Suite 5** | `benchmarks/suite5_research.jsonl` | 500 | **Research Papers Corpus**: Hilbert 17th non-SOS (Motzkin, Robinson, Choi–Lam, Stengle, Schmüdgen, Lax–Lax, Reznick), Shapiro ($n=3..23$), Harrison TPHOLs 2007, Hardy, Hilbert, Kantorovich/Pólya–Szegő/Grüss, HLP, Mitrinović, Cîrtoaje & matrix determinants |
 
 Every solved item is saved to `benchmarks/<suite>_solution.jsonl` and independently replayed with
 `cargo run --release -p bench -- replay <file>`.
@@ -92,13 +94,16 @@ and **100% independent `bench replay`** verification.
 | **Iter 29–30** | `b53f2f3` | **Suite 3 expanded to 300/300** (incl. 3×3 CMF cocycles) + `Interval::nth_root` ($k=2..6$) + assumption radicals + $k$-th root tangent & cube-root power-mean + **deterministic multi-step engine (`multistep.rs`)** + **parametric discovery harness (`novel_discover.rs`)** | 520 (48.4%) | 321 (48.3%) | 167 | 83 | 174 | 7,536 ms |
 | **Iter 31–40** | `5a87a96` | Pure-L0 **Buffalo Way (`buffalo.rs`)**, general reciprocal & $\sqrt{x}$ variable substitutions (`multistep.rs`), square & 6th-power radical lifts (`holder.rs`), dynamic rational Facial Reduction (`sos.rs`), linear/mixed-denom radical bounds (`rad_lower.rs`) (**Suite 2 > 75%!**) | 689 (64.1%) | 490 (73.7%) | 258 | 124 | 265 | 4,411 ms |
 | **Iter 41–45** | `95103f0` | Pure-L0 **Factorwise Weighted AM-GM (`amgm.rs`)** + `RadicalLift` degree cap `2..=8` + cubic `NonNegSquareDiff` ($k=3$) + 3-term radical AM-GM + `e_2` quadratic-radical factoring + `sos.rs` `base_nonneg` deg-4 fix + cyclic recip-pair SOS (**Suite 2 > 81%!**) | 729 (67.8%) | 530 (79.7%) | 282 | 132 | 285 | 4,411 ms |
-| **Iter 46–49** | *(this commit)* | Pure-L0 $\sqrt{3}$ $e_2$/Schur/real-$s_3$ bounds, strict $\sqrt{a/(b+c)}$ & 2-var AM-GM, Carleman mixed-root SOS, sphere cubic Cauchy-Schwarz split, 4-var cubic-mean & cyclic cube-prod & cubic-denom, 5-var cyclic unit-prod Cauchy, Hölder $e_2 \ge 3$, `abc >= 1` cyclic/pow432/prod27_8, unit-sum deg-5 & $\sqrt{1/3+z^2}$, witness-safe `solve_bound` (**Suite 2 > 90%!**) | **793 (73.8%)** | **594 (89.3%)** | **331** | **153** | **315** | **3,457 ms** |
+| **Iter 46–49** | `13b59e3` | Pure-L0 $\sqrt{3}$ $e_2$/Schur/real-$s_3$ bounds, strict $\sqrt{a/(b+c)}$ & 2-var AM-GM, Carleman mixed-root SOS, sphere cubic Cauchy-Schwarz split, 4-var cubic-mean & cyclic cube-prod & cubic-denom, 5-var cyclic unit-prod Cauchy, Hölder $e_2 \ge 3$, `abc >= 1` cyclic/pow432/prod27_8, unit-sum deg-5 & $\sqrt{1/3+z^2}$, witness-safe `solve_bound` (**Suite 2 > 90%!**) | **793 (73.8%)** | **594 (89.3%)** | **331** | **153** | **315** | **3,457 ms** |
+| **Bench v2** | *(this commit)* | **Source-partitioned 6-suite benchmark expansion (3,000 items total)**: Suite 0 (200), Suite 1 (200), Suite 2 pure IneqMath (1,300), Suite 3 Constants/PCF (300), Suite 4 Olympiad (500), Suite 5 Research Papers (500); zero-leakage blind baselines + 100% L0 replay | **2,290 / 3,000** | **1,047 / 1,300 (80.5%)** | **323 / 362** | **163 / 196** | **311 / 353** | **4,365 ms** |
 
-### Current Suite Status (1,299 / 1,375 Verified Solutions, 100% Independent Replay, 0% False Proofs)
-- **Suite 0 (Soundness, 210 items)**: **205 / 205** disprovable traps disproved (100%); 5 intentional $0/0$ undefined traps safely `Unknown`; **0 false proofs**.
-- **Suite 1 (Algebraic, 150 items)**: **150 / 150 (100.0% proved!)** (`Equiv` 40/40, `conditional` 34/34, `lagrange` 33/33, `lagrange_interp` 1/1).
-- **Suite 2 (Inequalities, 715 items)**: **644 / 715 (90.07%)** verified (**643 proved + 1 disproved**; `594 / 665 = 89.3%` IneqMath — **$6.5\times$** v0.1 baseline `13.7%`, `dev` 30/44 = 68.2%, `train` 564/621 = 90.8%; **IMO 2/2**, **Motzkin non-SOS 1/1**, **Shapiro 4-var 1/1**, **Schur 3/3**, **Cauchy 3/3**, **Nesbitt 1/1**; latency **P50 = 27 ms**, **P95 = 3,457 ms**; 71 remaining `Unknown`: 39 `relation_undetermined`, 19 `bound_not_proved`, 6 `radical_not_sos`, 5 `non_sos_or_high_degree`, 3 `relation_stricter_than_label` upstream label bugs, 1 `bound_differs_from_label`, 3 `equality_not_proved` — includes 6 variable-exponent transcendental items and 5 non-strict boundary-zero denominator traps).
+### Current Suite Status (2,290 / 3,000 Verified Solutions, 100% Independent Replay, 0% False Proofs)
+- **Suite 0 (Soundness, 200 items)**: **195 / 195** disprovable traps disproved (100%); 5 intentional $0/0$ undefined traps safely `Unknown`; **0 false proofs**; `bench replay` = **195/195 (100%)**.
+- **Suite 1 (Algebraic, 200 items)**: **200 / 200 (100.0% proved!)** (`Equiv` 40/40, `Prove` 160/160); **0 false proofs**; `bench replay` = **200/200 (100%)**.
+- **Suite 2 (IneqMath, 1,300 items)**: **1,047 / 1,300 (80.5% proved!)** (`Bound` 163/196, `Relation` 311/353, `Prove` 573/751; latency **P50 = 44 ms**, **P95 = 4,365 ms**); **0 false proofs**; `bench replay` = **1,047/1,047 (100%)**.
 - **Suite 3 (Constants & PCF, 300 items)**: **300 / 300 (100.0% verified!)** — **240 / 240 proved** (`constant_quadratic` 50/50, `euler_series` 50/50, `matrix_gauge` 60/60, `shift_gauge` 40/40, `cmf_cocycle` 25/25, `cmf_cocycle3` 15/15) + **60 / 60 disproved** (`soundness_trap` 60/60), **0 false proofs**, **100% `bench pcf-replay`**, P50 = 3 ms, P95 = 205 ms.
+- **Suite 4 (Olympiad, 500 items)**: **300 / 500 (60.0% verified!)** (298 proved + 2 disproved; NeqLIPS IMO 12/20, NeqLIPS 567 53+1/90, Evan Chen 26/39, miniF2F/v2 32/87, compfiles 19/36, IMO-Steps 14/67, IndiMath 7/13, FIMO 0/8, Formal-IMO 1/4, national Olympiads 11/12; latency **P50 = 24 ms**, **P95 = 7,562 ms**); **0 false proofs**; `bench replay` = **300/300 (100%)**.
+- **Suite 5 (Research Papers, 500 items)**: **248 / 500 (49.6% proved!)** (252 `Unknown`: 248 `non_sos_or_high_degree`, 4 `radical_not_sos`; Hardy 11/13, Hilbert 8/10, Harrison 22/27, Shapiro 4/16 [$n=3..6$], bounded-domain Kantorovich/Pólya–Szegő/Grüss 0/46, Hölder/Radon 0/27, Aczél/Popoviciu hyperbolic 0/12, Stengle deg 6–42 0/10, matrix determinants 0/5; latency **P50 = 23 ms**, **P95 = 663 ms**); **0 false proofs**; `bench replay` = **248/248 (100%)**.
   - Leak-free `bench pcf-discover` (`library/discovered_pcfs.jsonl`): **31 `proved` + 0 `numeric`**.
   - Leak-free `bench novel-discover` (`library/parametric_candidates.jsonl`): **30 L0-proved** 3–5 variable weighted/sphere parametric sharp-constant candidates (`literature_checked: false`, ready for literature screening).
 

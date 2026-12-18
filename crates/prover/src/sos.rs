@@ -425,6 +425,16 @@ fn solve_weighted_sos(
                         vars,
                         limits,
                     )
+                    .or_else(|| {
+                        solve_weighted_sos_dynamic_facial(
+                            &norm_target,
+                            sos_deg,
+                            &trunc_w,
+                            eq_constraints,
+                            vars,
+                            limits,
+                        )
+                    })
                 } else {
                     None
                 }
@@ -2438,10 +2448,15 @@ fn build_weight_blocks(
         }
     }
 
-    // Triple product weight `g_0 * g_1 * g_2 >= 0` when 3 generators (e.g. `a*b*c >= 0`).
-    if base_nonneg.len() == 3
-        && let Ok(p01) = base_nonneg[0].0.mul(&base_nonneg[1].0, limits)
-        && let Ok(p012) = p01.mul(&base_nonneg[2].0, limits)
+    // Triple product weight `v_0 * v_1 * v_2 >= 0` when 3 single-variable nonneg generators exist
+    // (even when extra higher-degree inequality assumptions are present, e.g. `a^4+b^4+c^4 <= 2*(a^2b^2+...)`).
+    let single_var_nonneg: Vec<&(Poly, usize)> = base_nonneg
+        .iter()
+        .filter(|(p, _)| p.degree() == 1 && p.num_terms() == 1)
+        .collect();
+    if single_var_nonneg.len() == 3
+        && let Ok(p01) = single_var_nonneg[0].0.mul(&single_var_nonneg[1].0, limits)
+        && let Ok(p012) = p01.mul(&single_var_nonneg[2].0, limits)
     {
         let gd = p012.degree();
         if gd <= sos_deg {
@@ -2452,20 +2467,26 @@ fn build_weight_blocks(
                 let basis = gen_monomials(all_vars, min_d, half);
                 if !basis.is_empty() {
                     let s01 = base_step_len + local_steps.len();
-                    let strict_01 = base_strict.contains(&base_nonneg[0].1)
-                        && base_strict.contains(&base_nonneg[1].1);
+                    let strict_01 = base_strict.contains(&single_var_nonneg[0].1)
+                        && base_strict.contains(&single_var_nonneg[1].1);
                     if strict_01 {
-                        local_steps.push(L0Rule::MulPos(base_nonneg[0].1, base_nonneg[1].1));
+                        local_steps.push(L0Rule::MulPos(
+                            single_var_nonneg[0].1,
+                            single_var_nonneg[1].1,
+                        ));
                         strict_set.insert(s01);
                     } else {
-                        local_steps.push(L0Rule::MulNonNeg(base_nonneg[0].1, base_nonneg[1].1));
+                        local_steps.push(L0Rule::MulNonNeg(
+                            single_var_nonneg[0].1,
+                            single_var_nonneg[1].1,
+                        ));
                     }
                     let s012 = base_step_len + local_steps.len();
-                    if strict_01 && base_strict.contains(&base_nonneg[2].1) {
-                        local_steps.push(L0Rule::MulPos(s01, base_nonneg[2].1));
+                    if strict_01 && base_strict.contains(&single_var_nonneg[2].1) {
+                        local_steps.push(L0Rule::MulPos(s01, single_var_nonneg[2].1));
                         strict_set.insert(s012);
                     } else {
-                        local_steps.push(L0Rule::MulNonNeg(s01, base_nonneg[2].1));
+                        local_steps.push(L0Rule::MulNonNeg(s01, single_var_nonneg[2].1));
                     }
                     weights.push(WeightBlock {
                         poly: p012,
@@ -2946,7 +2967,7 @@ pub fn prove_inequality_sos(
     let base_nonneg: Vec<(Poly, usize)> = builder
         .nonneg_steps
         .iter()
-        .filter(|(p, _)| p.degree() >= 1 && p.degree() <= 2)
+        .filter(|(p, _)| p.degree() >= 1 && p.degree() <= 4)
         .map(|(p, &s)| (p.clone(), s))
         .collect();
     let eq_constraints: Vec<(Poly, usize)> = builder
@@ -3304,6 +3325,38 @@ pub fn prove_inequality_sos(
             {
                 let s2_step = builder.push_step(L0Rule::MulPos(ss, ss));
                 multipliers.push((s2, Some(s2_step)));
+            }
+        }
+    }
+    // For 2-variable problems with an inequality assumption `small <= big` where `small > 0`
+    // and `big` is linear (e.g. `x^3 + y^3 <= x - y` => `x - y > 0`), add `big` as a derived
+    // positive multiplier!
+    if all_vars.len() == 2 {
+        for (a_idx, a) in problem.assumptions.iter().enumerate() {
+            if !matches!(a.op, RelOp::Le | RelOp::Lt | RelOp::Ge | RelOp::Gt)
+                || a.lhs.has_radicals()
+                || a.rhs.has_radicals()
+            {
+                continue;
+            }
+            let (big_e, small_e) = match a.op {
+                RelOp::Le | RelOp::Lt => (&a.rhs, &a.lhs),
+                RelOp::Ge | RelOp::Gt => (&a.lhs, &a.rhs),
+                _ => continue,
+            };
+            if let Ok(big_p) = Poly::from_expr(big_e, limits)
+                && big_p.degree() == 1
+                && big_p.num_terms() >= 2
+                && let Some(small_pos) = builder.prove_pos(small_e)
+            {
+                let a_step = builder.push_step(L0Rule::Assume(a_idx));
+                let sum_s = builder.push_step(L0Rule::AddNonNeg(a_step, small_pos));
+                let big_pos = builder.push_step(L0Rule::PolyIdentity {
+                    target: big_p.to_expr(),
+                    base: Some(sum_s),
+                    ideal_terms: vec![],
+                });
+                multipliers.push((big_p, Some(big_pos)));
             }
         }
     }

@@ -1883,36 +1883,12 @@ fn assemble_sixth_power_leaf(
         sq_diff: diff6_step,
     });
 
-    // Step 3: `hi^3 - lo^3 = (hi - lo) * (hi^2 + hi*lo + lo^2) >= 0` -> wait:
-    // `(hi - lo) * (hi^2 + hi*lo + lo^2)` is `>= 0` and `hi^2 + hi*lo + lo^2 >= 0` (could be 0 if `hi=lo=0`!).
-    // Even simpler: use `NonNegSquareDiff` on `(hi^2 - lo^2)`? No, `hi^3 - lo^3 >= 0` with `hi >= 0, lo >= 0`:
-    // Notice `(hi + lo)^2 * (hi - lo) = (hi^3 - lo^3) + hi*lo*(hi - lo)`!
-    // Wait: if `hi^2 + hi*lo + lo^2 > 0`, `DivPosFactor` works directly! What if `hi = lo = 0` is possible (e.g. `a,b,c >= 0`)?
-    // When `a,b,c >= 0`, `hi^3 - lo^3 >= 0` implies `hi - lo >= 0` via `CaseSplitCert` on `lo - hi`? No!
-    // Look: if `lo - hi >= 0`, then `lo >= hi >= 0`, so `lo^3 - hi^3 = (lo - hi)*(lo^2 + lo*hi + hi^2) >= 0`;
-    // wait, that gives `lo^3 - hi^3 >= 0` AND `hi^3 - lo^3 >= 0`, so `hi^3 = lo^3`, still need `DivPosFactor` on `hi^2 + hi*lo + lo^2 > 0`!
-    // Check if `hi^2 + hi*lo + lo^2 > 0` is provable (e.g. `hi > 0` or `lo > 0`):
-    let hi_lo = builder.push_step(L0Rule::MulNonNeg(hi_nn, lo_nn));
-    let sum_sq1 = builder.push_step(L0Rule::AddNonNeg(hi2, hi_lo));
-    let factor_nn = builder.push_step(L0Rule::AddNonNeg(sum_sq1, lo2));
-    // If we have `a > 0` or `b > 0`, `factor_nn` might only be `Ge`; try `DivPosFactor` (works if strictly positive),
-    // otherwise check if `hi > 0` or `lo > 0` is derivable from `an > 0` or `bn > 0`!
-    let _ = factor_nn;
-    let hi_pos_opt = if builder.prove_pos(&an.to_expr()).is_some() && hi_v == "__r6l" {
-        Some(rl_nn)
-    } else if builder.prove_pos(&bn.to_expr()).is_some() && hi_v == "__r6r" {
-        Some(rr_nn)
-    } else {
-        None
-    };
-    let hp = hi_pos_opt?;
-    let hp2 = builder.push_step(L0Rule::MulPos(hp, hp));
-    let s1 = builder.push_step(L0Rule::AddNonNeg(hp2, hi_lo));
-    let pos_fac = builder.push_step(L0Rule::AddNonNeg(s1, lo2));
-    let concl = builder.push_step(L0Rule::DivPosFactor {
-        product_step: diff3_step,
-        pos_factor_step: pos_fac,
-        quotient: p_hi.sub(&p_lo, limits).ok()?.to_expr(),
+    // Step 3: `hi >= 0, lo >= 0, hi^3 - lo^3 >= 0` -> `NonNegSquareDiff` (k=3) -> `hi - lo >= 0`!
+    // Works cleanly even for nonstrict `a, b, c >= 0` where `hi = lo = 0` is attained on the boundary!
+    let concl = builder.push_step(L0Rule::NonNegSquareDiff {
+        lhs_nonneg: hi_nn,
+        rhs_nonneg: lo_nn,
+        sq_diff: diff3_step,
     });
     let cert = builder.finish(concl);
     if verify_proof(problem, &cert, limits).is_ok() {

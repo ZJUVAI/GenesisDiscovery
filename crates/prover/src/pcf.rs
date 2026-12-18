@@ -103,7 +103,7 @@ fn pcf_prefix_mat(pcf: &Pcf, upto_n: usize) -> [[BigRational; 2]; 2] {
     acc
 }
 
-/// Try exact RREF solve for `lambda1(n)*M1(n)*U(n) == lambda2(n)*U(n-1)*M2(n)` and boundary match
+/// Try exact RREF solve for `lambda1(n)*M1(n)*U(n) == lambda2(n)*U(n-1)*M2(n + shift)` and boundary match
 /// with `deg(U_ij) <= max_u_deg`.
 #[allow(clippy::too_many_arguments)]
 fn solve_gauge_for_lambdas(
@@ -117,8 +117,13 @@ fn solve_gauge_for_lambdas(
     lambda1: &UniPoly,
     lambda2: &UniPoly,
     start_n: usize,
+    shift: i64,
     max_u_deg: usize,
 ) -> Option<PcfProofCert> {
+    let start2_i = start_n as i64 + shift;
+    if start2_i < 1 {
+        return None;
+    }
     let d_len = max_u_deg + 1;
     // Unknowns: u00[0..d_len], u01[0..d_len], u10[0..d_len], u11[0..d_len], boundary_scale (1).
     let num_cols = 4 * d_len + 1;
@@ -138,16 +143,13 @@ fn solve_gauge_for_lambdas(
     }
 
     // Build polynomial equations for the 4 entries of:
-    //   E(n) = lambda1(n)*M1(n)*U(n) - lambda2(n)*U(n-1)*M2(n) == 0.
-    // M1 = [[0, a1], [1, b1]], M2 = [[0, a2], [1, b2]].
-    // Entry (0,0): lambda1*a1*u10(n) - lambda2*u01(n-1)
-    // Entry (0,1): lambda1*a1*u11(n) - lambda2*(u00(n-1)*a2 + u01(n-1)*b2)
-    // Entry (1,0): lambda1*(u00(n) + b1*u10(n)) - lambda2*u11(n-1)
-    // Entry (1,1): lambda1*(u01(n) + b1*u11(n)) - lambda2*(u10(n-1)*a2 + u11(n-1)*b2)
+    //   E(n) = lambda1(n)*M1(n)*U(n) - lambda2(n)*U(n-1)*M2(n + shift) == 0.
+    let pcf2_a_s = pcf2.a.shift(shift).ok()?;
+    let pcf2_b_s = pcf2.b.shift(shift).ok()?;
     let l1_a1 = lambda1.mul(&pcf1.a).ok()?;
     let l1_b1 = lambda1.mul(&pcf1.b).ok()?;
-    let l2_a2 = lambda2.mul(&pcf2.a).ok()?;
-    let l2_b2 = lambda2.mul(&pcf2.b).ok()?;
+    let l2_a2 = lambda2.mul(&pcf2_a_s).ok()?;
+    let l2_b2 = lambda2.mul(&pcf2_b_s).ok()?;
 
     let max_eq_deg = (l1_a1.degree().max(l1_b1.degree()).max(lambda1.degree()))
         .max(l2_a2.degree().max(l2_b2.degree()).max(lambda2.degree()))
@@ -208,9 +210,9 @@ fn solve_gauge_for_lambdas(
     }
     add_poly_eq(&t11);
 
-    // Boundary equations: `P1(start_n - 1) * U(start_n - 1) - s * H * P2(start_n - 1) == 0`.
+    // Boundary equations: `P1(start_n - 1) * U(start_n - 1) - s * H * P2(start_n - 1 + shift) == 0`.
     let p1 = pcf_prefix_mat(pcf1, start_n - 1);
-    let p2 = pcf_prefix_mat(pcf2, start_n - 1);
+    let p2 = pcf_prefix_mat(pcf2, (start2_i - 1) as usize);
     let h = [
         [alpha.clone(), beta.clone()],
         [gamma.clone(), delta.clone()],
@@ -260,6 +262,7 @@ fn solve_gauge_for_lambdas(
             lambda1: lambda1.clone(),
             lambda2: lambda2.clone(),
             start_n,
+            shift,
             boundary_scale: vec[scale_col].clone(),
         };
         if verify_pcf_proof(goal, &cert).is_ok() {
@@ -325,13 +328,23 @@ fn find_matrix_gauge(
         }
     }
 
-    for start_n in [min_start, min_start + 1] {
-        for (l1, l2) in &lambda_pairs {
-            for max_u_deg in [0usize, 1, 2, 3] {
-                if let Some(cert) = solve_gauge_for_lambdas(
-                    goal, pcf1, pcf2, alpha, beta, gamma, delta, l1, l2, start_n, max_u_deg,
-                ) {
-                    return Some(cert);
+    for shift in [0i64, 1, -1, 2, -2, 3] {
+        let min_s = min_start.max((1 - shift).max(1) as usize);
+        let starts = if shift == 0 {
+            vec![min_s, min_s + 1]
+        } else {
+            vec![min_s]
+        };
+        let max_degs: &[usize] = if shift == 0 { &[0, 1, 2, 3] } else { &[0, 1] };
+        for start_n in starts {
+            for (l1, l2) in &lambda_pairs {
+                for &max_u_deg in max_degs {
+                    if let Some(cert) = solve_gauge_for_lambdas(
+                        goal, pcf1, pcf2, alpha, beta, gamma, delta, l1, l2, start_n, shift,
+                        max_u_deg,
+                    ) {
+                        return Some(cert);
+                    }
                 }
             }
         }
@@ -420,6 +433,14 @@ pub fn solve_pcf(goal: &PcfGoal) -> PcfSolveOutcome {
             }
             PcfSolveOutcome::Unknown {
                 reason: "pcf_gauge_not_found".to_string(),
+            }
+        }
+        PcfGoal::CmfCocycle { .. } => {
+            if verify_pcf_proof(goal, &PcfProofCert::CmfExact).is_ok() {
+                return PcfSolveOutcome::Proved(PcfProofCert::CmfExact);
+            }
+            PcfSolveOutcome::Unknown {
+                reason: "cmf_cocycle_not_proved".to_string(),
             }
         }
     }
@@ -552,14 +573,105 @@ pub fn discover_pcfs(budget: &PcfDiscoveryBudget) -> Vec<DiscoveredPcf> {
                                             }
                                             let cand = ((p as f64) * c_val + (q as f64)) / den;
                                             if (x - cand).abs() < 1e-11 {
+                                                // Attempt automatic L0 symbolic upgrade (`Numeric` -> `Proved`)
+                                                // against canonical Euler-series PCFs for `name`!
+                                                let mut upgraded_cert: Option<PcfProofCert> = None;
+                                                let bi = |v: i64| {
+                                                    BigRational::from_integer(BigInt::from(v))
+                                                };
+                                                let euler_refs: Vec<(Pcf, [BigRational; 4])> =
+                                                    match name {
+                                                        "e" => {
+                                                            // Ref 1: e^{-1} = sum_{k=0}^inf (-1)^k/k! (u=-1, v=n)
+                                                            // => e = 1/y => (p*e + q)/(r*e + s) = (q*y + p)/(s*y + r)
+                                                            let e_inv = Pcf {
+                                                                b0: BigRational::one(),
+                                                                a1: Some(bi(-1)),
+                                                                b1: Some(bi(1)),
+                                                                a: UniPoly::from_i64(&[-1, 1]),
+                                                                b: UniPoly::from_i64(&[-1, 1]),
+                                                            };
+                                                            // Ref 2: e = 1 + sum_{k=1}^inf 1/k! (u=1, v=n)
+                                                            let e_pos = Pcf {
+                                                                b0: BigRational::one(),
+                                                                a1: Some(bi(1)),
+                                                                b1: Some(bi(1)),
+                                                                a: UniPoly::from_i64(&[1, -1]),
+                                                                b: UniPoly::from_i64(&[1, 1]),
+                                                            };
+                                                            vec![
+                                                                (
+                                                                    e_inv,
+                                                                    [bi(q), bi(p), bi(s), bi(r)],
+                                                                ),
+                                                                (
+                                                                    e_pos,
+                                                                    [bi(p), bi(q), bi(r), bi(s)],
+                                                                ),
+                                                            ]
+                                                        }
+                                                        "ln2" => {
+                                                            let ln2_ref = Pcf {
+                                                                b0: BigRational::one(),
+                                                                a1: Some(bi(-1)),
+                                                                b1: Some(bi(2)),
+                                                                a: UniPoly::from_i64(&[0, 0, 1]),
+                                                                b: UniPoly::from_i64(&[1]),
+                                                            };
+                                                            vec![(
+                                                                ln2_ref,
+                                                                [bi(p), bi(q), bi(r), bi(s)],
+                                                            )]
+                                                        }
+                                                        "pi" => {
+                                                            let pi4_ref = Pcf {
+                                                                b0: BigRational::one(),
+                                                                a1: Some(bi(-1)),
+                                                                b1: Some(bi(3)),
+                                                                a: UniPoly::from_i64(&[1, -4, 4]),
+                                                                b: UniPoly::from_i64(&[2]),
+                                                            };
+                                                            vec![(
+                                                                pi4_ref,
+                                                                [
+                                                                    bi(4 * p),
+                                                                    bi(q),
+                                                                    bi(4 * r),
+                                                                    bi(s),
+                                                                ],
+                                                            )]
+                                                        }
+                                                        _ => vec![],
+                                                    };
+                                                for (ref_pcf, [al, be, ga, de]) in euler_refs {
+                                                    let eq_goal = PcfGoal::MobiusEquiv {
+                                                        pcf1: pcf.clone(),
+                                                        pcf2: ref_pcf,
+                                                        alpha: al,
+                                                        beta: be,
+                                                        gamma: ga,
+                                                        delta: de,
+                                                    };
+                                                    if let PcfSolveOutcome::Proved(cert) =
+                                                        solve_pcf(&eq_goal)
+                                                    {
+                                                        upgraded_cert = Some(cert);
+                                                        break;
+                                                    }
+                                                }
+                                                let (ev, op_sym) = if upgraded_cert.is_some() {
+                                                    (EvidenceLevel::Proved, "=")
+                                                } else {
+                                                    (EvidenceLevel::Numeric, "~=")
+                                                };
                                                 found.push(DiscoveredPcf {
                                                     pcf: pcf.clone(),
                                                     constant_name: name.to_string(),
                                                     relation: format!(
-                                                        "x ~= ({p}*{name} + {q}) / ({r}*{name} + {s})"
+                                                        "x {op_sym} ({p}*{name} + {q}) / ({r}*{name} + {s})"
                                                     ),
-                                                    evidence: EvidenceLevel::Numeric,
-                                                    proof: None,
+                                                    evidence: ev,
+                                                    proof: upgraded_cert,
                                                 });
                                                 break 'target_loop;
                                             }

@@ -3,7 +3,7 @@
 //! univariate polynomial identities in `Q[n]`, and every disproof is checked by exact
 //! `BigRational` convergent enclosures for positive-term PCFs.
 
-use expr::{Expr, Interval};
+use expr::{Expr, Interval, Poly, PolyLimits};
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{One, Signed, Zero};
@@ -27,6 +27,8 @@ pub enum PcfVerifyError {
     InvalidMatrixGauge(String),
     #[error("Mobius determinant is zero")]
     DegenerateMobius,
+    #[error("CMF cocycle identity failed: {0}")]
+    InvalidCmfCocycle(String),
     #[error("disproof enclosure failed: {0}")]
     InvalidDisproof(String),
 }
@@ -328,6 +330,12 @@ pub enum PcfGoal {
         gamma: BigRational,
         delta: BigRational,
     },
+    /// Conservative Matrix Field (CMF) cocycle identity in `Q[x, y]^{2x2}`:
+    /// `M_x(x, y) * M_y(x + 1, y) == M_y(x, y) * M_x(x, y + 1)` with non-zero determinants.
+    CmfCocycle {
+        mx: [[Expr; 2]; 2],
+        my: [[Expr; 2]; 2],
+    },
 }
 
 /// Minimal L0 PCF symbolic proof certificate.
@@ -337,14 +345,16 @@ pub enum PcfProofCert {
     ConstantQuadratic,
     /// Exact Euler continued fraction ↔ hypergeometric series identity.
     EulerDirect,
-    /// Exact 2x2 polynomial matrix gauge equivalence:
-    /// `lambda1(n) * M1(n) * U(n) == lambda2(n) * U(n-1) * M2(n)` for `n >= start_n`,
+    /// Exact 2x2 polynomial matrix gauge equivalence (with optional index shift `shift`):
+    /// `lambda1(n) * M1(n) * U(n) == lambda2(n) * U(n-1) * M2(n + shift)` for `n >= start_n`,
     /// with `det(U(n)) != 0`, `lambda1(n) != 0`, `lambda2(n) != 0`, and exact boundary match.
     MatrixGauge {
         u: [[UniPoly; 2]; 2],
         lambda1: UniPoly,
         lambda2: UniPoly,
         start_n: usize,
+        #[serde(default)]
+        shift: i64,
         boundary_scale: BigRational,
     },
     /// Prove `EqualsEulerSeries` by combining a `MatrixGauge` equivalence to an intermediate Euler PCF.
@@ -352,6 +362,8 @@ pub enum PcfProofCert {
         intermediate: Pcf,
         gauge: Box<PcfProofCert>,
     },
+    /// Exact bivariate polynomial verification of a Conservative Matrix Field cocycle identity.
+    CmfExact,
 }
 
 fn default_pcf_prec() -> u32 {
@@ -477,15 +489,23 @@ fn verify_matrix_gauge(
     lambda1: &UniPoly,
     lambda2: &UniPoly,
     start_n: usize,
+    shift: i64,
     boundary_scale: &BigRational,
 ) -> Result<(), PcfVerifyError> {
     let mob_det = alpha * delta - beta * gamma;
     if mob_det.is_zero() {
         return Err(PcfVerifyError::DegenerateMobius);
     }
-    if start_n == 0 || start_n > 12 {
+    if start_n == 0 || start_n > 12 || shift.abs() > 6 {
         return Err(PcfVerifyError::InvalidMatrixGauge(
-            "start_n must be in 1..=12".to_string(),
+            "start_n must be in 1..=12 and |shift| <= 6".to_string(),
+        ));
+    }
+    let start_i = start_n as i64;
+    let start2_i = start_i + shift;
+    if start2_i < 1 {
+        return Err(PcfVerifyError::InvalidMatrixGauge(
+            "start_n + shift must be >= 1".to_string(),
         ));
     }
     if boundary_scale.is_zero() {
@@ -493,16 +513,18 @@ fn verify_matrix_gauge(
             "boundary_scale must be non-zero".to_string(),
         ));
     }
-    if (pcf1.a1.is_some() || pcf1.b1.is_some() || pcf2.a1.is_some() || pcf2.b1.is_some())
-        && start_n < 2
-    {
+    if (pcf1.a1.is_some() || pcf1.b1.is_some()) && start_n < 2 {
         return Err(PcfVerifyError::InvalidMatrixGauge(
-            "start_n must be >= 2 when a1/b1 overrides are present".to_string(),
+            "start_n must be >= 2 when pcf1 has a1/b1 overrides".to_string(),
+        ));
+    }
+    if (pcf2.a1.is_some() || pcf2.b1.is_some()) && start2_i < 2 {
+        return Err(PcfVerifyError::InvalidMatrixGauge(
+            "start_n + shift must be >= 2 when pcf2 has a1/b1 overrides".to_string(),
         ));
     }
     // Require `det(U(n)) != 0` for all `n >= start_n - 1` and `lambda1(n), lambda2(n) != 0` for `n >= start_n`,
     // covering diagonal polynomial equivalence transforms, Bauer-Muir transforms, shifts, and Mobius maps.
-    let start_i = start_n as i64;
     let det_u = u[0][0].mul(&u[1][1])?.sub(&u[0][1].mul(&u[1][0])?);
     if !det_u.is_nonzero_from(start_i - 1) {
         return Err(PcfVerifyError::InvalidMatrixGauge(
@@ -515,27 +537,27 @@ fn verify_matrix_gauge(
         ));
     }
 
-    // Check exact polynomial matrix identity: `lambda1(n) * M1(n) * U(n) == lambda2(n) * U(n-1) * M2(n)`.
+    // Check exact polynomial matrix identity: `lambda1(n) * M1(n) * U(n) == lambda2(n) * U(n-1) * M2(n + shift)`.
     let m1: PolyMat2 = [
         [UniPoly::zero(), pcf1.a.clone()],
         [UniPoly::one(), pcf1.b.clone()],
     ];
     let m2: PolyMat2 = [
-        [UniPoly::zero(), pcf2.a.clone()],
-        [UniPoly::one(), pcf2.b.clone()],
+        [UniPoly::zero(), pcf2.a.shift(shift)?],
+        [UniPoly::one(), pcf2.b.shift(shift)?],
     ];
     let u_prev = poly_mat_shift(u, -1)?;
     let lhs = poly_mat_scale(lambda1, &poly_mat_mul(&m1, u)?)?;
     let rhs = poly_mat_scale(lambda2, &poly_mat_mul(&u_prev, &m2)?)?;
     if lhs != rhs {
         return Err(PcfVerifyError::InvalidMatrixGauge(
-            "lambda1(n)*M1(n)*U(n) != lambda2(n)*U(n-1)*M2(n)".to_string(),
+            "lambda1(n)*M1(n)*U(n) != lambda2(n)*U(n-1)*M2(n+shift)".to_string(),
         ));
     }
 
-    // Check exact boundary match: `P1(start_n - 1) * U(start_n - 1) == boundary_scale * H * P2(start_n - 1)`.
+    // Check exact boundary match: `P1(start_n - 1) * U(start_n - 1) == boundary_scale * H * P2(start_n - 1 + shift)`.
     let p1 = pcf_prefix_matrix(pcf1, start_n - 1);
-    let p2 = pcf_prefix_matrix(pcf2, start_n - 1);
+    let p2 = pcf_prefix_matrix(pcf2, (start2_i - 1) as usize);
     let u0 = poly_mat_eval(u, start_i - 1);
     let h: RatMat2 = [
         [alpha.clone(), beta.clone()],
@@ -549,6 +571,76 @@ fn verify_matrix_gauge(
         ));
     }
     Ok(())
+}
+
+fn eval_cmf_cocycle_polys(
+    mx: &[[Expr; 2]; 2],
+    my: &[[Expr; 2]; 2],
+) -> Result<(bool, bool), PcfVerifyError> {
+    let limits = PolyLimits::default();
+    let mut sub_x = BTreeMap::new();
+    sub_x.insert("x".to_string(), Expr::mk_add(Expr::var("x"), Expr::int(1)));
+    let mut sub_y = BTreeMap::new();
+    sub_y.insert("y".to_string(), Expr::mk_add(Expr::var("y"), Expr::int(1)));
+
+    let parse_mat = |m: &[[Expr; 2]; 2],
+                     sub: Option<&BTreeMap<String, Expr>>|
+     -> Result<[[Poly; 2]; 2], PcfVerifyError> {
+        let conv = |e: &Expr| -> Result<Poly, PcfVerifyError> {
+            let e2 = match sub {
+                Some(s) => e.substitute(s),
+                None => e.clone(),
+            };
+            Poly::from_expr(&e2, limits)
+                .map_err(|err| PcfVerifyError::InvalidCmfCocycle(err.to_string()))
+        };
+        Ok([
+            [conv(&m[0][0])?, conv(&m[0][1])?],
+            [conv(&m[1][0])?, conv(&m[1][1])?],
+        ])
+    };
+
+    let pmx = parse_mat(mx, None)?;
+    let pmy = parse_mat(my, None)?;
+    let pmy_x1 = parse_mat(my, Some(&sub_x))?;
+    let pmx_y1 = parse_mat(mx, Some(&sub_y))?;
+
+    let det_x = pmx[0][0]
+        .mul(&pmx[1][1], limits)
+        .and_then(|a| {
+            pmx[0][1]
+                .mul(&pmx[1][0], limits)
+                .and_then(|b| a.sub(&b, limits))
+        })
+        .map_err(|e| PcfVerifyError::InvalidCmfCocycle(e.to_string()))?;
+    let det_y = pmy[0][0]
+        .mul(&pmy[1][1], limits)
+        .and_then(|a| {
+            pmy[0][1]
+                .mul(&pmy[1][0], limits)
+                .and_then(|b| a.sub(&b, limits))
+        })
+        .map_err(|e| PcfVerifyError::InvalidCmfCocycle(e.to_string()))?;
+    let non_degenerate = !det_x.is_zero() && !det_y.is_zero();
+
+    let mat_mul =
+        |a: &[[Poly; 2]; 2], b: &[[Poly; 2]; 2]| -> Result<[[Poly; 2]; 2], PcfVerifyError> {
+            let cell = |i: usize, j: usize| -> Result<Poly, PcfVerifyError> {
+                let p1 = a[i][0]
+                    .mul(&b[0][j], limits)
+                    .map_err(|e| PcfVerifyError::InvalidCmfCocycle(e.to_string()))?;
+                let p2 = a[i][1]
+                    .mul(&b[1][j], limits)
+                    .map_err(|e| PcfVerifyError::InvalidCmfCocycle(e.to_string()))?;
+                p1.add(&p2, limits)
+                    .map_err(|e| PcfVerifyError::InvalidCmfCocycle(e.to_string()))
+            };
+            Ok([[cell(0, 0)?, cell(0, 1)?], [cell(1, 0)?, cell(1, 1)?]])
+        };
+
+    let lhs = mat_mul(&pmx, &pmy_x1)?;
+    let rhs = mat_mul(&pmy, &pmx_y1)?;
+    Ok((lhs == rhs, non_degenerate))
 }
 
 /// Exact evaluation of an algebraic expression in a single quadratic field `Q(sqrt(d))`.
@@ -695,6 +787,7 @@ pub fn verify_pcf_proof(goal: &PcfGoal, cert: &PcfProofCert) -> Result<(), PcfVe
                 lambda1,
                 lambda2,
                 start_n,
+                shift,
                 boundary_scale,
             },
         ) => verify_matrix_gauge(
@@ -708,8 +801,23 @@ pub fn verify_pcf_proof(goal: &PcfGoal, cert: &PcfProofCert) -> Result<(), PcfVe
             lambda1,
             lambda2,
             *start_n,
+            *shift,
             boundary_scale,
         ),
+        (PcfGoal::CmfCocycle { mx, my }, PcfProofCert::CmfExact) => {
+            let (eq, non_deg) = eval_cmf_cocycle_polys(mx, my)?;
+            if !non_deg {
+                return Err(PcfVerifyError::InvalidCmfCocycle(
+                    "degenerate CMF matrix (det == 0)".to_string(),
+                ));
+            }
+            if !eq {
+                return Err(PcfVerifyError::InvalidCmfCocycle(
+                    "Mx(x,y)*My(x+1,y) != My(x,y)*Mx(x,y+1)".to_string(),
+                ));
+            }
+            Ok(())
+        }
         _ => Err(PcfVerifyError::InvalidMatrixGauge(
             "certificate kind does not match PCF goal".to_string(),
         )),
@@ -796,6 +904,16 @@ pub fn verify_pcf_disproof(goal: &PcfGoal, cert: &PcfDisproofCert) -> Result<(),
             } else {
                 Err(PcfVerifyError::InvalidDisproof(
                     "enclosures overlap; disproof failed".to_string(),
+                ))
+            }
+        }
+        PcfGoal::CmfCocycle { mx, my } => {
+            let (eq, _) = eval_cmf_cocycle_polys(mx, my)?;
+            if !eq {
+                Ok(())
+            } else {
+                Err(PcfVerifyError::InvalidDisproof(
+                    "CMF cocycle holds identically; cannot disprove".to_string(),
                 ))
             }
         }

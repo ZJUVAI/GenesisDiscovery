@@ -367,23 +367,60 @@ fn solve_weighted_sos(
     Vec<(Option<usize>, Vec<(BigRational, Poly)>)>,
     Vec<(Poly, usize)>,
 )> {
-    // Exact Facial Reduction at `(1, ..., 1)`:
-    // When `target(1,...,1) == 0`, every equality vanishes at `(1,...,1)`, and every weight is
-    // strictly positive at `(1,...,1)`, every Gram matrix must satisfy `Q * 1 = 0`.
-    // Solving in the reduced basis `w_i = m_i - m_{last}` eliminates the boundary zero eigenvalue.
-    let can_facial = eval_poly_at_ones(target).is_zero()
-        && eq_constraints
+    // Exact Facial Reduction at any rational symmetric point `(c, ..., c)` (`c > 0`):
+    // Handles homogeneous (`c = 1`), `sum x_i = 1` (`c = 1/n`), `sum x_i = K` (`c = K/n`),
+    // AND per-block reduction when some weight blocks vanish at `(c, ..., c)` (e.g. WLOG `a - b >= 0`).
+    let n_i = vars.len().max(1) as i64;
+    let mut trial_cs: Vec<BigRational> = vec![
+        BigRational::one(),
+        BigRational::new(BigInt::from(1), BigInt::from(n_i)),
+        BigRational::new(BigInt::from(2), BigInt::from(n_i)),
+        BigRational::new(BigInt::from(3), BigInt::from(n_i)),
+        BigRational::new(BigInt::from(1), BigInt::from(2)),
+        BigRational::from_integer(BigInt::from(2)),
+    ];
+    trial_cs.dedup();
+    for pt_c in &trial_cs {
+        let target_zero = eval_poly_at_const(target, pt_c).is_zero();
+        if !target_zero {
+            continue;
+        }
+        let eqs_zero = eq_constraints
             .iter()
-            .all(|(p, _)| eval_poly_at_ones(p).is_zero())
-        && weights
-            .iter()
-            .all(|wb| eval_poly_at_ones(&wb.poly).is_positive())
-        && weights.iter().any(|wb| wb.basis.len() >= 2);
-    if can_facial
-        && let Some(res) =
-            solve_weighted_sos_facial(target, sos_deg, weights, eq_constraints, vars, limits)
-    {
-        return Some(res);
+            .all(|(p, _)| eval_poly_at_const(p, pt_c).is_zero());
+        if !eqs_zero {
+            continue;
+        }
+        let mut all_nonneg = true;
+        let mut reduce_block = Vec::with_capacity(weights.len());
+        let mut any_reduced = false;
+        for wb in weights {
+            let val = eval_poly_at_const(&wb.poly, pt_c);
+            if val.is_negative() {
+                all_nonneg = false;
+                break;
+            }
+            let do_reduce = val.is_positive();
+            if do_reduce && wb.basis.len() >= 2 {
+                any_reduced = true;
+            }
+            reduce_block.push(do_reduce);
+        }
+        if all_nonneg
+            && any_reduced
+            && let Some(res) = solve_weighted_sos_facial(
+                target,
+                sos_deg,
+                weights,
+                eq_constraints,
+                vars,
+                pt_c,
+                &reduce_block,
+                limits,
+            )
+        {
+            return Some(res);
+        }
     }
 
     let is_homog = target.is_homogeneous().is_some();
@@ -942,16 +979,37 @@ fn exact_linear_repair_residual(
 }
 
 /// Exact Facial Reduction at `(1, ..., 1)`:
-/// Replaces each block's monomial basis `[m_0, ..., m_{k-1}]` with `w_i = m_i - m_{k-1}`
-/// (`i = 0..k-1`), shrinking every PSD cone by 1 and eliminating the boundary zero eigenvalue
-/// along the all-ones vector.
-#[allow(clippy::type_complexity)]
+fn eval_poly_at_const(p: &Poly, c: &BigRational) -> BigRational {
+    if c.is_one() {
+        return eval_poly_at_ones(p);
+    }
+    let mut sum = BigRational::zero();
+    for (m, coeff) in p.terms() {
+        let deg = m.degree() as i32;
+        sum += coeff * c.pow(deg);
+    }
+    sum
+}
+
+fn rat_pow_signed(c: &BigRational, exp: i32) -> BigRational {
+    if exp == 0 || c.is_one() {
+        BigRational::one()
+    } else {
+        c.pow(exp)
+    }
+}
+
+/// Exact Facial Reduction at `(c, ..., c)` (`c > 0`), applied per-block when `reduce_block[bk]` is true:
+/// replaces `[m_0, ..., m_{k-1}]` with `w_i = m_i - c^(deg(m_i) - deg(m_{k-1})) * m_{k-1}`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn solve_weighted_sos_facial(
     target: &Poly,
     sos_deg: u32,
     weights: &[WeightBlock],
     eq_constraints: &[(Poly, usize)],
     vars: &[String],
+    pt_c: &BigRational,
+    reduce_block: &[bool],
     limits: PolyLimits,
 ) -> Option<(
     Vec<(Option<usize>, Vec<(BigRational, Poly)>)>,
@@ -969,8 +1027,8 @@ fn solve_weighted_sos_facial(
     }
 
     let mut all_monoms: BTreeSet<Monomial> = target.terms().keys().cloned().collect();
-    for wb in weights {
-        if wb.basis.len() < 2 {
+    for (bk, wb) in weights.iter().enumerate() {
+        if reduce_block[bk] && wb.basis.len() < 2 {
             continue;
         }
         for wm in wb.poly.terms().keys() {
@@ -1004,8 +1062,12 @@ fn solve_weighted_sos_facial(
 
     let mut block_offsets = Vec::with_capacity(weights.len());
     let mut total_vars = 0usize;
-    for wb in weights {
-        let rm = wb.basis.len().saturating_sub(1);
+    for (bk, wb) in weights.iter().enumerate() {
+        let rm = if reduce_block[bk] {
+            wb.basis.len().saturating_sub(1)
+        } else {
+            wb.basis.len()
+        };
         block_offsets.push((total_vars, rm));
         total_vars += rm * (rm + 1) / 2;
     }
@@ -1035,35 +1097,62 @@ fn solve_weighted_sos_facial(
         if rm == 0 {
             continue;
         }
-        let m_last = &wb.basis[rm];
         let svec_len = rm * (rm + 1) / 2;
         cones.push(SupportedConeT::PSDTriangleConeT(rm));
         let mut idx_in_block = 0usize;
-        for col in 0..rm {
-            for row in 0..=col {
-                let var_id = offset + idx_in_block;
-                let mult = if row == col { 1.0 } else { 2.0 };
-                let svec_scale = if row == col { 1.0 } else { sqrt2 };
-                col_entries[var_id].push((cur_row + idx_in_block, -svec_scale));
-                // (m_row - m_last) * (m_col - m_last) = m_row*m_col - m_row*m_last - m_col*m_last + m_last^2
-                let pairs = [
-                    (1.0, &wb.basis[row], &wb.basis[col]),
-                    (-1.0, &wb.basis[row], m_last),
-                    (-1.0, &wb.basis[col], m_last),
-                    (1.0, m_last, m_last),
-                ];
-                for (sgn, ma, mb) in pairs {
-                    if let Ok(b_prod) = ma.mul(mb, limits) {
+        if reduce_block[bk] {
+            let m_last = &wb.basis[rm];
+            let deg_last = m_last.degree() as i32;
+            let ratios: Vec<f64> = wb.basis[..rm]
+                .iter()
+                .map(|m| rat_pow_signed(pt_c, m.degree() as i32 - deg_last).to_f64())
+                .collect::<Option<Vec<_>>>()?;
+            for col in 0..rm {
+                for row in 0..=col {
+                    let var_id = offset + idx_in_block;
+                    let mult = if row == col { 1.0 } else { 2.0 };
+                    let svec_scale = if row == col { 1.0 } else { sqrt2 };
+                    col_entries[var_id].push((cur_row + idx_in_block, -svec_scale));
+                    let r_row = ratios[row];
+                    let r_col = ratios[col];
+                    let pairs = [
+                        (1.0, &wb.basis[row], &wb.basis[col]),
+                        (-r_col, &wb.basis[row], m_last),
+                        (-r_row, &wb.basis[col], m_last),
+                        (r_row * r_col, m_last, m_last),
+                    ];
+                    for (sgn, ma, mb) in pairs {
+                        if let Ok(b_prod) = ma.mul(mb, limits) {
+                            for (wm, wc) in wb.poly.terms() {
+                                if let Ok(full_m) = b_prod.mul(wm, limits)
+                                    && let Some(&eq_row) = monom_idx.get(&full_m)
+                                {
+                                    col_entries[var_id].push((eq_row, wc.to_f64()? * mult * sgn));
+                                }
+                            }
+                        }
+                    }
+                    idx_in_block += 1;
+                }
+            }
+        } else {
+            for col in 0..rm {
+                for row in 0..=col {
+                    let var_id = offset + idx_in_block;
+                    let mult = if row == col { 1.0 } else { 2.0 };
+                    let svec_scale = if row == col { 1.0 } else { sqrt2 };
+                    col_entries[var_id].push((cur_row + idx_in_block, -svec_scale));
+                    if let Ok(b_prod) = wb.basis[row].mul(&wb.basis[col], limits) {
                         for (wm, wc) in wb.poly.terms() {
                             if let Ok(full_m) = b_prod.mul(wm, limits)
                                 && let Some(&eq_row) = monom_idx.get(&full_m)
                             {
-                                col_entries[var_id].push((eq_row, wc.to_f64()? * mult * sgn));
+                                col_entries[var_id].push((eq_row, wc.to_f64()? * mult));
                             }
                         }
                     }
+                    idx_in_block += 1;
                 }
-                idx_in_block += 1;
             }
         }
         cur_row += svec_len;
@@ -1139,6 +1228,8 @@ fn solve_weighted_sos_facial(
             &eq_bases,
             &block_offsets,
             &eq_var_offsets,
+            pt_c,
+            reduce_block,
             sol,
             max_denom,
             limits,
@@ -1157,6 +1248,8 @@ fn extract_exact_rational_sos_facial(
     eq_bases: &[Vec<Monomial>],
     block_offsets: &[(usize, usize)],
     eq_var_offsets: &[(usize, usize)],
+    pt_c: &BigRational,
+    reduce_block: &[bool],
     sol: &[f64],
     max_denom: i64,
     limits: PolyLimits,
@@ -1186,12 +1279,21 @@ fn extract_exact_rational_sos_facial(
         r_mats.push(r);
         if rm == 0 {
             poly_bases.push(Vec::new());
-        } else {
-            let p_last = monomial_to_poly(&wb.basis[rm], limits)?;
+        } else if reduce_block[bk] {
+            let m_last = &wb.basis[rm];
+            let deg_last = m_last.degree() as i32;
+            let p_last = monomial_to_poly(m_last, limits)?;
             let mut pb = Vec::with_capacity(rm);
             for m in &wb.basis[..rm] {
                 let pm = monomial_to_poly(m, limits)?;
-                pb.push(pm.sub(&p_last, limits).ok()?);
+                let ratio = rat_pow_signed(pt_c, m.degree() as i32 - deg_last);
+                pb.push(pm.sub(&p_last.scale(&ratio), limits).ok()?);
+            }
+            poly_bases.push(pb);
+        } else {
+            let mut pb = Vec::with_capacity(rm);
+            for m in &wb.basis[..rm] {
+                pb.push(monomial_to_poly(m, limits)?);
             }
             poly_bases.push(pb);
         }

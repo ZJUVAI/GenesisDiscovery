@@ -11,7 +11,7 @@ use expr::{Expr, Poly, PolyLimits, RelOp, Relation};
 use num_rational::BigRational;
 use num_traits::{One, Signed, Zero};
 use std::collections::BTreeMap;
-use verify::{L0Rule, Problem, ProofCert, RadicalLift, verify_proof};
+use verify::{CaseSplitCert, L0Rule, Problem, ProofCert, RadicalLift, verify_proof};
 
 /// Entry point for budgeted multi-step pure-L0 reasoning.
 pub fn prove_multistep(
@@ -930,18 +930,12 @@ fn prove_via_general_recip_subst(
     let SolveOutcome::Proved(sub_cert) = strategy.solve(&sub_prob, sub_config) else {
         return None;
     };
-    if sub_cert.homogenization.is_some()
-        || !sub_cert.radical_lifts.is_empty()
-        || sub_cert.case_split.is_some()
-    {
+    if sub_cert.homogenization.is_some() || !sub_cert.radical_lifts.is_empty() {
         return None;
     }
 
     // Back-substitute `u_i -> 1 / v_i` into a 100% pure-L0 polynomial proof by clearing every
     // step's polynomial with `M_k = prod_i v_i^{d_i}`!
-    // Simple exact degree-clearing replay: each step `s` in `sub_cert` proves a polynomial fact `P_s(u)`.
-    // Under `u_i = 1 / v_i`, `M_s(v) * P_s(1/v)` is a polynomial `Q_s(v)` where `M_s(v) = prod_i v_i^{deg_{u_i}(P_s)}`.
-    // For any step, we track `(Q_s(v), exp_vec_s)` where `P_s(1/v) = Q_s(v) / prod_i v_i^{exp_vec_s[i]}`!
     replay_recip_cert_in_l0(
         problem,
         &sub_prob,
@@ -1004,6 +998,100 @@ fn replay_recip_cert_in_l0(
     limits: PolyLimits,
 ) -> Option<ProofCert> {
     let n = problem.variables.len();
+    if let Some(cs) = &sub_cert.case_split {
+        let split_p = Poly::from_expr(&cs.split_expr, limits).ok()?;
+        let mut max_e = vec![0u32; n];
+        for m in split_p.terms().keys() {
+            for (i, u) in u_vars.iter().enumerate() {
+                let e = m.powers().get(u).copied().unwrap_or(0);
+                if e > max_e[i] {
+                    max_e[i] = e;
+                }
+            }
+        }
+        let mut mapped_split_poly = Poly::zero();
+        for (m, c) in split_p.terms() {
+            let mut t = Poly::constant(c.clone());
+            for (i, u) in u_vars.iter().enumerate() {
+                let deg = max_e[i] - m.powers().get(u).copied().unwrap_or(0);
+                if deg > 0 {
+                    t = t
+                        .mul(
+                            &Poly::var(&problem.variables[i]).pow(deg, limits).ok()?,
+                            limits,
+                        )
+                        .ok()?;
+                }
+            }
+            mapped_split_poly = mapped_split_poly.add(&t, limits).ok()?;
+        }
+        let mapped_split_expr = mapped_split_poly.to_expr();
+        let new_orig_idx = problem.assumptions.len();
+        let mut next_map = orig_assump_map.to_vec();
+        next_map.push(Some(new_orig_idx));
+
+        let mut nonneg_prob = problem.clone();
+        nonneg_prob.assumptions.push(Relation {
+            lhs: mapped_split_expr.clone(),
+            op: RelOp::Ge,
+            rhs: Expr::int(0),
+        });
+        let mut nonneg_sub = sub_prob.clone();
+        nonneg_sub.assumptions.push(Relation {
+            lhs: cs.split_expr.clone(),
+            op: RelOp::Ge,
+            rhs: Expr::int(0),
+        });
+        let nonneg_branch = replay_recip_cert_in_l0(
+            &nonneg_prob,
+            &nonneg_sub,
+            &cs.nonneg_branch,
+            u_vars,
+            &next_map,
+            var_pos,
+            limits,
+        )?;
+
+        let mut nonpos_prob = problem.clone();
+        nonpos_prob.assumptions.push(Relation {
+            lhs: Expr::mk_neg(mapped_split_expr.clone()),
+            op: RelOp::Ge,
+            rhs: Expr::int(0),
+        });
+        let mut nonpos_sub = sub_prob.clone();
+        nonpos_sub.assumptions.push(Relation {
+            lhs: Expr::mk_neg(cs.split_expr.clone()),
+            op: RelOp::Ge,
+            rhs: Expr::int(0),
+        });
+        let nonpos_branch = replay_recip_cert_in_l0(
+            &nonpos_prob,
+            &nonpos_sub,
+            &cs.nonpos_branch,
+            u_vars,
+            &next_map,
+            var_pos,
+            limits,
+        )?;
+
+        let cert = ProofCert {
+            radical_lifts: vec![],
+            homogenization: None,
+            case_split: Some(Box::new(CaseSplitCert {
+                split_expr: mapped_split_expr,
+                nonneg_branch: Box::new(nonneg_branch),
+                nonpos_branch: Box::new(nonpos_branch),
+            })),
+            steps: vec![],
+            denom_guards: vec![],
+            conclusion: 0,
+        };
+        if verify_proof(problem, &cert, limits).is_ok() {
+            return Some(cert);
+        }
+        return None;
+    }
+
     let mut builder = CertBuilder::new(limits);
     builder.seed_assumptions(problem);
     if !builder.guard_all_denominators(&problem.goal.lhs)

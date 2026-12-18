@@ -18,7 +18,59 @@ use expr::{Expr, Poly, PolyLimits, RelOp, Relation};
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{One, Signed, Zero};
-use verify::{Homogenization, L0Rule, Problem, ProofCert, RadicalLift, verify_proof};
+use verify::{
+    CaseSplitCert, Homogenization, L0Rule, Problem, ProofCert, RadicalLift, verify_proof,
+};
+
+/// Recursively lift a `CaseSplitCert` tree from a reduced polynomial proof into the original
+/// radical problem, calling `assemble_leaf` at each non-split leaf.
+fn lift_case_split_cert<F>(
+    problem: &Problem,
+    reduced_cert: &ProofCert,
+    limits: PolyLimits,
+    assemble_leaf: &F,
+) -> Option<ProofCert>
+where
+    F: Fn(&Problem, &ProofCert) -> Option<ProofCert>,
+{
+    if let Some(cs) = &reduced_cert.case_split {
+        let mut nonneg_prob = problem.clone();
+        nonneg_prob.assumptions.push(Relation {
+            lhs: cs.split_expr.clone(),
+            op: RelOp::Ge,
+            rhs: Expr::int(0),
+        });
+        let nonneg_branch =
+            lift_case_split_cert(&nonneg_prob, &cs.nonneg_branch, limits, assemble_leaf)?;
+
+        let mut nonpos_prob = problem.clone();
+        nonpos_prob.assumptions.push(Relation {
+            lhs: Expr::mk_neg(cs.split_expr.clone()),
+            op: RelOp::Ge,
+            rhs: Expr::int(0),
+        });
+        let nonpos_branch =
+            lift_case_split_cert(&nonpos_prob, &cs.nonpos_branch, limits, assemble_leaf)?;
+
+        let cert = ProofCert {
+            radical_lifts: vec![],
+            homogenization: None,
+            case_split: Some(Box::new(CaseSplitCert {
+                split_expr: cs.split_expr.clone(),
+                nonneg_branch: Box::new(nonneg_branch),
+                nonpos_branch: Box::new(nonpos_branch),
+            })),
+            steps: vec![],
+            denom_guards: vec![],
+            conclusion: 0,
+        };
+        if verify_proof(problem, &cert, limits).is_ok() {
+            return Some(cert);
+        }
+        return None;
+    }
+    assemble_leaf(problem, reduced_cert)
+}
 
 fn flatten_add<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
     match e {
@@ -287,21 +339,18 @@ pub fn prove_recip_radical_via_holder(
         let SolveOutcome::Proved(reduced_cert) = strategy.solve(&reduced_prob, config) else {
             continue;
         };
-        if reduced_cert.case_split.is_some() || !reduced_cert.radical_lifts.is_empty() {
+        if !reduced_cert.radical_lifts.is_empty() {
             continue;
         }
 
-        if let Some(cert) = assemble_holder_cert(
-            problem,
-            &terms,
-            &weights,
-            other_side,
-            &s_poly,
-            &m_poly,
-            is_strict,
-            &reduced_cert,
-            limits,
-        ) {
+        if let Some(cert) =
+            lift_case_split_cert(problem, &reduced_cert, limits, &|leaf_prob, leaf_cert| {
+                assemble_holder_cert(
+                    leaf_prob, &terms, &weights, other_side, &s_poly, &m_poly, is_strict,
+                    leaf_cert, limits,
+                )
+            })
+        {
             return Some(cert);
         }
     }
@@ -835,21 +884,25 @@ pub fn prove_recip_radical_upper_via_cauchy(
         let SolveOutcome::Proved(reduced_cert) = strategy.solve(&reduced_prob, config) else {
             continue;
         };
-        if reduced_cert.case_split.is_some() || !reduced_cert.radical_lifts.is_empty() {
+        if !reduced_cert.radical_lifts.is_empty() {
             continue;
         }
 
-        if let Some(cert) = assemble_cauchy_upper_cert(
-            problem,
-            &terms,
-            &weights,
-            other_side,
-            &r_sq_expr,
-            &w_sum_poly,
-            is_strict,
-            &reduced_cert,
-            limits,
-        ) {
+        if let Some(cert) =
+            lift_case_split_cert(problem, &reduced_cert, limits, &|leaf_prob, leaf_cert| {
+                assemble_cauchy_upper_cert(
+                    leaf_prob,
+                    &terms,
+                    &weights,
+                    other_side,
+                    &r_sq_expr,
+                    &w_sum_poly,
+                    is_strict,
+                    leaf_cert,
+                    limits,
+                )
+            })
+        {
             return Some(cert);
         }
     }

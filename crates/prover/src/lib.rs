@@ -2,6 +2,7 @@
 //! Every `Proved` or `Disproved` result is independently verified by `verify`.
 
 pub mod bound_rel;
+pub mod buffalo;
 pub mod casesplit;
 pub mod cauchy;
 pub mod counterexample;
@@ -194,6 +195,11 @@ impl Strategy for BaselineStrategy {
             return SolveOutcome::Proved(cert);
         }
 
+        // Step 3f: ultra-fast (< 1 ms, zero-SDP) pure-L0 Buffalo Way positive-coefficient pass.
+        if let Some(cert) = buffalo::prove_via_buffalo_way(problem, false, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+
         // Step 4: pure-L0 SOS proving (with radical lift, denominator guards, positive-orthant
         // product weights, and `(sum x_i)^k` multipliers).
         if let Some(cert) = sos::prove_inequality_sos(
@@ -203,6 +209,11 @@ impl Strategy for BaselineStrategy {
             config.max_sos_vars,
             limits,
         ) {
+            return SolveOutcome::Proved(cert);
+        }
+
+        // Step 4a: pure-L0 Buffalo Way with SOS on `(z, u, v)` (deduplicated across 6 orderings).
+        if let Some(cert) = buffalo::prove_via_buffalo_way(problem, true, limits) {
             return SolveOutcome::Proved(cert);
         }
 

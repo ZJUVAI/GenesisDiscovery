@@ -2,15 +2,57 @@
 
 use crate::schema::{BenchItem, ItemOutcome, SolutionRecord, TaskKind};
 use expr::{Expr, PolyLimits, Relation};
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
 use prover::{BaselineStrategy, ProverConfig, SolveOutcome, Strategy, solve_bound, solve_relation};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use verify::{EvidenceLevel, Problem, verify_counterexample, verify_proof};
 
 pub const MAX_THREADS: usize = 48;
+
+fn is_gzip_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"))
+}
+
+/// Read UTF-8 text from a plain or `.gz` compressed file.
+pub fn read_text_auto(path: &Path) -> Result<String, String> {
+    if is_gzip_path(path) {
+        let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let mut decoder = GzDecoder::new(file);
+        let mut text = String::new();
+        decoder
+            .read_to_string(&mut text)
+            .map_err(|e| format!("decompress {}: {e}", path.display()))?;
+        Ok(text)
+    } else {
+        fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))
+    }
+}
+
+/// Write UTF-8 text to a plain or `.gz` compressed file based on extension.
+pub fn write_text_auto(path: &Path, content: &str) -> Result<(), String> {
+    if is_gzip_path(path) {
+        let file = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+        let mut encoder = GzEncoder::new(file, Compression::default());
+        encoder
+            .write_all(content.as_bytes())
+            .map_err(|e| format!("compress {}: {e}", path.display()))?;
+        encoder
+            .finish()
+            .map_err(|e| format!("finish gzip {}: {e}", path.display()))?;
+        Ok(())
+    } else {
+        fs::write(path, content).map_err(|e| format!("write {}: {e}", path.display()))
+    }
+}
 
 pub fn collect_jsonl_files(path: &Path) -> Result<Vec<PathBuf>, String> {
     if path.is_file() {
@@ -451,7 +493,7 @@ pub fn baseline_solve(item: &BenchItem) -> ItemOutcome {
     }
 }
 
-/// Write solved items grouped by suite into `<solutions_dir>/<suite>_solution.jsonl`.
+/// Write solved items grouped by suite into `<solutions_dir>/<suite>_solution.jsonl.gz`.
 pub fn write_solutions_by_suite(
     outcomes: &[ItemOutcome],
     solutions_dir: &Path,
@@ -466,7 +508,7 @@ pub fn write_solutions_by_suite(
     }
     let mut written = Vec::new();
     for (suite, sols) in by_suite {
-        let out_path = solutions_dir.join(format!("{suite}_solution.jsonl"));
+        let out_path = solutions_dir.join(format!("{suite}_solution.jsonl.gz"));
         let mut buf = String::new();
         for sol in &sols {
             let line = serde_json::to_string(sol)
@@ -474,16 +516,15 @@ pub fn write_solutions_by_suite(
             buf.push_str(&line);
             buf.push('\n');
         }
-        fs::write(&out_path, buf).map_err(|e| format!("write {}: {e}", out_path.display()))?;
+        write_text_auto(&out_path, &buf)?;
         written.push((out_path, sols.len()));
     }
     Ok(written)
 }
 
-/// Independently replay every saved `SolutionRecord` in a `xxx_solution.jsonl` file through `verify`.
+/// Independently replay every saved `SolutionRecord` in a `xxx_solution.jsonl[.gz]` file through `verify`.
 pub fn replay_solutions(solution_path: &Path) -> Result<(usize, usize), String> {
-    let text = fs::read_to_string(solution_path)
-        .map_err(|e| format!("read {}: {e}", solution_path.display()))?;
+    let text = read_text_auto(solution_path)?;
     let limits = PolyLimits::default();
     let mut total = 0usize;
     let mut passed = 0usize;
@@ -725,4 +766,30 @@ pub fn render_scoreboard(outcomes: &[ItemOutcome]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{read_text_auto, write_text_auto};
+
+    #[test]
+    fn gzip_and_plain_round_trip() -> Result<(), String> {
+        let tmp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let plain_path = tmp_dir.join(format!("genesis_bench_test_{pid}.jsonl"));
+        let gz_path = tmp_dir.join(format!("genesis_bench_test_{pid}.jsonl.gz"));
+        let payload = "{\"id\":\"t1\",\"ok\":true}\n{\"id\":\"t2\",\"ok\":false}\n";
+
+        write_text_auto(&plain_path, payload)?;
+        assert_eq!(read_text_auto(&plain_path)?, payload);
+
+        write_text_auto(&gz_path, payload)?;
+        let raw_bytes = std::fs::read(&gz_path).map_err(|e| e.to_string())?;
+        assert!(raw_bytes.len() >= 2 && raw_bytes[0] == 0x1f && raw_bytes[1] == 0x8b);
+        assert_eq!(read_text_auto(&gz_path)?, payload);
+
+        let _ = std::fs::remove_file(&plain_path);
+        let _ = std::fs::remove_file(&gz_path);
+        Ok(())
+    }
 }

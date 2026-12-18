@@ -155,12 +155,12 @@ pub fn write_pcf_solutions(outcomes: &[PcfItemOutcome], out_path: &Path) -> Resu
             count += 1;
         }
     }
-    fs::write(out_path, buf).map_err(|e| format!("write {}: {e}", out_path.display()))?;
+    crate::runner::write_text_auto(out_path, &buf)?;
     Ok(count)
 }
 
 pub fn replay_pcf_solutions(path: &Path) -> Result<(usize, usize), String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let text = crate::runner::read_text_auto(path)?;
     let mut total = 0usize;
     let mut passed = 0usize;
     for (line_no, line) in text.lines().enumerate() {

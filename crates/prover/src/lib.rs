@@ -6,6 +6,7 @@ pub mod casesplit;
 pub mod cauchy;
 pub mod counterexample;
 pub mod discover;
+pub mod holder;
 pub mod l1_apply;
 pub mod pcf;
 pub mod sos;
@@ -134,6 +135,15 @@ impl Strategy for BaselineStrategy {
             config.max_sos_vars,
             limits,
         ) {
+            return SolveOutcome::Proved(cert);
+        }
+        // Step 3e: pure-L0 Hölder lower bound & Cauchy-Schwarz upper bound for `sum P_i / sqrt(D_i)`.
+        if let Some(cert) = holder::prove_recip_radical_via_holder(problem, self, config, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) =
+            holder::prove_recip_radical_upper_via_cauchy(problem, self, config, limits)
+        {
             return SolveOutcome::Proved(cert);
         }
 

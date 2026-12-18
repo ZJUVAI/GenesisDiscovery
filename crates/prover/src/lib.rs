@@ -133,9 +133,12 @@ impl Strategy for BaselineStrategy {
             return SolveOutcome::Proved(cert);
         }
 
-        // Step 3b2: ultra-fast zero-SDP pure-L0 factorwise weighted AM-GM (`prod (A_j + B_j) >= C * M`)
-        // and univariate factor lower bound + 3-term Hölder (`prod f_i(x_i) >= RHS`).
+        // Step 3b2: ultra-fast zero-SDP pure-L0 factorwise weighted AM-GM (`prod (A_j + B_j) >= C * M`),
+        // univariate factor lower bound + 3-term Hölder (`prod f_i(x_i) >= RHS`), and degree-7 cyclic recip-pair SOS.
         if let Some(cert) = amgm::prove_via_factor_amgm(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = cauchy::prove_via_cyclic_recip_pair(problem, limits) {
             return SolveOutcome::Proved(cert);
         }
         if let Some(cert) = amgm::prove_via_univar_factor_bound(problem, self, config, limits) {

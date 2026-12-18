@@ -27,9 +27,13 @@ pub fn prove_via_buffalo_way(
     allow_sos: bool,
     limits: PolyLimits,
 ) -> Option<ProofCert> {
-    if !matches!(problem.goal.op, RelOp::Ge | RelOp::Le) {
+    if !matches!(
+        problem.goal.op,
+        RelOp::Ge | RelOp::Gt | RelOp::Le | RelOp::Lt
+    ) {
         return None;
     }
+    let is_strict = matches!(problem.goal.op, RelOp::Gt | RelOp::Lt);
     if problem.goal.lhs.has_radicals()
         || problem.goal.rhs.has_radicals()
         || problem.goal.lhs.has_transcendental()
@@ -66,8 +70,8 @@ pub fn prove_via_buffalo_way(
         .sub(&nr.mul(&dl, limits).ok()?, limits)
         .ok()?;
     let target_poly = match problem.goal.op {
-        RelOp::Ge => raw_diff,
-        RelOp::Le => raw_diff.neg(),
+        RelOp::Ge | RelOp::Gt => raw_diff,
+        RelOp::Le | RelOp::Lt => raw_diff.neg(),
         _ => return None,
     };
     if target_poly.is_zero() || target_poly.degree() > 16 {
@@ -91,6 +95,27 @@ pub fn prove_via_buffalo_way(
         return None;
     }
 
+    let all_pos = problem
+        .variables
+        .iter()
+        .all(|v| base_builder.pos_steps.contains_key(&Poly::var(v)));
+
+    // Helper: check if `qp` satisfies the fast-path all-nonneg condition (plus strict pure-z/const term if `is_strict`).
+    let is_fast_qp = |qp: &Poly| -> bool {
+        if qp.terms().values().any(Signed::is_negative) {
+            return false;
+        }
+        if !is_strict {
+            return true;
+        }
+        qp.terms().iter().any(|(m, c)| {
+            c.is_positive()
+                && m.powers().get("__bu").copied().unwrap_or(0) == 0
+                && m.powers().get("__bv").copied().unwrap_or(0) == 0
+                && (m.powers().get("__bz").copied().unwrap_or(0) == 0 || all_pos)
+        })
+    };
+
     // Pre-check all 6 permutations of `(a, b, c)`:
     // Build `Q_perm(z, u, v)` for each of the 6 total orders!
     let perms: [(&str, &str, &str); 6] = [
@@ -105,11 +130,46 @@ pub fn prove_via_buffalo_way(
     let mut all_fast = true;
     for &(xv, yv, zv) in &perms {
         let qp = substitute_buffalo(work_poly, xv, yv, zv, limits)?;
-        if qp.terms().values().any(Signed::is_negative) {
+        if !is_fast_qp(&qp) {
             all_fast = false;
         }
         q_polys.push(qp);
     }
+
+    // Fast-path `(a + b + c)` multiplier: if `!all_fast`, check whether `(a + b + c) * work_poly`
+    // has ALL non-negative Buffalo coefficients across all 6 orderings (< 1 ms, zero SDP!).
+    let mut mult_pos_poly: Option<Poly> = None;
+    if !all_fast && work_poly.degree() <= 15 {
+        let sum_abc = Poly::var(a_var)
+            .add(&Poly::var(b_var), limits)
+            .ok()
+            .and_then(|p| p.add(&Poly::var(c_var), limits).ok());
+        if let Some(s_abc) = sum_abc
+            && base_builder.prove_pos(&s_abc.to_expr()).is_some()
+            && let Ok(mult_work) = work_poly.mul(&s_abc, limits)
+        {
+            let mut m_qps = Vec::with_capacity(6);
+            let mut m_fast = true;
+            for &(xv, yv, zv) in &perms {
+                if let Some(qp) = substitute_buffalo(&mult_work, xv, yv, zv, limits) {
+                    if !is_fast_qp(&qp) {
+                        m_fast = false;
+                        break;
+                    }
+                    m_qps.push(qp);
+                } else {
+                    m_fast = false;
+                    break;
+                }
+            }
+            if m_fast && m_qps.len() == 6 {
+                q_polys = m_qps;
+                all_fast = true;
+                mult_pos_poly = Some(s_abc);
+            }
+        }
+    }
+
     if !all_fast && !allow_sos {
         return None;
     }
@@ -117,13 +177,9 @@ pub fn prove_via_buffalo_way(
     // Solve each unique `Q(z, u, v)` via SOS if needed (at most 1 for symmetric, 2 for cyclic!).
     let mut sos_cache: BTreeMap<Poly, ProofCert> = BTreeMap::new();
     if !all_fast {
-        let all_pos = problem
-            .variables
-            .iter()
-            .all(|v| base_builder.pos_steps.contains_key(&Poly::var(v)));
         let z_op = if all_pos { RelOp::Gt } else { RelOp::Ge };
         for qp in &q_polys {
-            if !qp.terms().values().any(Signed::is_negative) || sos_cache.contains_key(qp) {
+            if is_fast_qp(qp) || sos_cache.contains_key(qp) {
                 continue;
             }
             if qp.degree() > 10 {
@@ -150,7 +206,7 @@ pub fn prove_via_buffalo_way(
                 ],
                 goal: Relation {
                     lhs: qp.to_expr(),
-                    op: RelOp::Ge,
+                    op: if is_strict { RelOp::Gt } else { RelOp::Ge },
                     rhs: Expr::int(0),
                 },
             };
@@ -183,7 +239,11 @@ pub fn prove_via_buffalo_way(
         {
             return None;
         }
-        let z_step = *builder.nonneg_steps.get(&Poly::var(zv))?;
+        let (z_step, z_is_pos) = if let Some(&ps) = builder.pos_steps.get(&Poly::var(zv)) {
+            (ps, true)
+        } else {
+            (*builder.nonneg_steps.get(&Poly::var(zv))?, false)
+        };
         let u_poly = Poly::var(yv).sub(&Poly::var(zv), limits).ok()?;
         let v_poly = Poly::var(xv).sub(&Poly::var(yv), limits).ok()?;
         let u_step = *builder.nonneg_steps.get(&u_poly)?;
@@ -263,10 +323,28 @@ pub fn prove_via_buffalo_way(
             remap[q_cert.conclusion]
         } else {
             // Fast Path: every coefficient of `qp(z, u, v)` is >= 0!
-            emit_nonneg_poly_steps(&mut builder, qp, z_step, u_step, v_step)?
+            emit_nonneg_poly_steps(&mut builder, qp, z_step, z_is_pos, u_step, v_step)?
         };
 
-        // Link `work_step` to `target_poly` via ONE `PolyIdentity` (including `homog_quot * eq_poly` if homogenized)!
+        // If multiplied by `M = a + b + c > 0`, divide out `M` via `DivPosFactor`!
+        let unmult_step = if let Some(ref mp) = mult_pos_poly {
+            let m_pos = builder.prove_pos(&mp.to_expr())?;
+            let mult_work_poly = work_poly.mul(mp, limits).ok()?;
+            let pid = builder.push_step(L0Rule::PolyIdentity {
+                target: mult_work_poly.to_expr(),
+                base: Some(work_step),
+                ideal_terms: vec![],
+            });
+            builder.push_step(L0Rule::DivPosFactor {
+                product_step: pid,
+                pos_factor_step: m_pos,
+                quotient: work_poly.to_expr(),
+            })
+        } else {
+            work_step
+        };
+
+        // Link `unmult_step` to `target_poly` via ONE `PolyIdentity` (including `homog_quot * eq_poly` if homogenized)!
         let ideal_terms = if let Some((_, ref hq, eq_step)) = homog_info {
             vec![(hq.to_expr(), eq_step)]
         } else {
@@ -274,7 +352,7 @@ pub fn prove_via_buffalo_way(
         };
         let concl = builder.push_step(L0Rule::PolyIdentity {
             target: target_poly.to_expr(),
-            base: Some(work_step),
+            base: Some(unmult_step),
             ideal_terms,
         });
         Some(builder.finish(concl))
@@ -353,6 +431,7 @@ fn emit_nonneg_poly_steps(
     builder: &mut CertBuilder,
     qp: &Poly,
     z_step: usize,
+    z_is_pos: bool,
     u_step: usize,
     v_step: usize,
 ) -> Option<usize> {
@@ -367,21 +446,26 @@ fn emit_nonneg_poly_steps(
         max_u = max_u.max(m.powers().get("__bu").copied().unwrap_or(0));
         max_v = max_v.max(m.powers().get("__bv").copied().unwrap_or(0));
     }
-    let build_pows = |base_s: usize, max_e: u32, b: &mut CertBuilder| -> Vec<usize> {
+    let build_pows = |base_s: usize, max_e: u32, strict: bool, b: &mut CertBuilder| -> Vec<usize> {
         let mut v = Vec::with_capacity((max_e + 1) as usize);
         v.push(0); // unused for e=0
         if max_e >= 1 {
             v.push(base_s);
             for _ in 2..=max_e {
                 let prev = *v.last().unwrap_or(&base_s);
-                v.push(b.push_step(L0Rule::MulNonNeg(prev, base_s)));
+                let rule = if strict {
+                    L0Rule::MulPos(prev, base_s)
+                } else {
+                    L0Rule::MulNonNeg(prev, base_s)
+                };
+                v.push(b.push_step(rule));
             }
         }
         v
     };
-    let z_pows = build_pows(z_step, max_z, builder);
-    let u_pows = build_pows(u_step, max_u, builder);
-    let v_pows = build_pows(v_step, max_v, builder);
+    let z_pows = build_pows(z_step, max_z, z_is_pos, builder);
+    let u_pows = build_pows(u_step, max_u, false, builder);
+    let v_pows = build_pows(v_step, max_v, false, builder);
 
     let mut acc: Option<usize> = None;
     for (m, c) in qp.terms() {
@@ -393,7 +477,12 @@ fn emit_nonneg_poly_steps(
         let ev = m.powers().get("__bv").copied().unwrap_or(0) as usize;
         let mut t = builder.push_step(L0Rule::ConstPos(c.clone()));
         if ez > 0 {
-            t = builder.push_step(L0Rule::MulNonNeg(t, z_pows[ez]));
+            let rule = if z_is_pos {
+                L0Rule::MulPos(t, z_pows[ez])
+            } else {
+                L0Rule::MulNonNeg(t, z_pows[ez])
+            };
+            t = builder.push_step(rule);
         }
         if eu > 0 {
             t = builder.push_step(L0Rule::MulNonNeg(t, u_pows[eu]));

@@ -270,13 +270,33 @@ pub fn baseline_solve(item: &BenchItem) -> ItemOutcome {
                 (res.relation.as_deref(), item.expected.as_str()),
                 (Some(">="), ">") | (Some("<="), "<")
             );
+            // Upstream dataset label bug guard (e.g., `ineqmath_train_680` has `x,y,z > 0, x+y+z=1`
+            // where equality is only attained on the excluded boundary `z = 0`, so `<` is strictly
+            // proved by the L0 kernel even though the dataset label says `<=`). Never inflate score:
+            // report `Unknown` with `relation_stricter_than_label`, and `false_proof = false` only
+            // when the strict proof is independently verified by `verify_proof`.
+            let is_stricter_valid = matches!(
+                (res.relation.as_deref(), item.expected.as_str()),
+                (Some(">"), ">=") | (Some("<"), "<=")
+            ) && res.evidence == EvidenceLevel::Proved
+                && res.proofs.first().is_some_and(|cert| {
+                    let strict_op = if res.relation.as_deref() == Some(">") {
+                        expr::RelOp::Gt
+                    } else {
+                        expr::RelOp::Lt
+                    };
+                    let mut sp = problem.clone();
+                    sp.goal.op = strict_op;
+                    verify_proof(&sp, cert, limits).is_ok()
+                });
             let exact_match = res.relation.as_deref() == Some(item.expected.as_str());
             let false_proof = matches!(
                 res.evidence,
                 EvidenceLevel::Proved | EvidenceLevel::Disproved
             ) && !exact_match
-                && !is_weaker_valid;
-            let evidence = if is_weaker_valid {
+                && !is_weaker_valid
+                && !is_stricter_valid;
+            let evidence = if is_weaker_valid || is_stricter_valid {
                 EvidenceLevel::Unknown
             } else {
                 res.evidence
@@ -312,6 +332,8 @@ pub fn baseline_solve(item: &BenchItem) -> ItemOutcome {
                 false_proof,
                 reason: if is_weaker_valid {
                     Some("proved_nonstrict_only".to_string())
+                } else if is_stricter_valid {
+                    Some("relation_stricter_than_label".to_string())
                 } else {
                     res.reason
                 },

@@ -224,7 +224,7 @@ fn numerical_opt_bound(problem: &Problem, is_ge: bool) -> Option<f64> {
             continue;
         };
         let mut step = 0.5;
-        for _ in 0..50 {
+        for _ in 0..80 {
             let mut improved = false;
             for d in 0..n {
                 for dir in [-1.0, 1.0] {
@@ -235,9 +235,9 @@ fn numerical_opt_bound(problem: &Problem, is_ge: bool) -> Option<f64> {
                     }
                     if let Some(cv) = eval_pt(&cand) {
                         let better = if is_ge {
-                            cv < cur_v - 1e-10
+                            cv < cur_v - 1e-12
                         } else {
-                            cv > cur_v + 1e-10
+                            cv > cur_v + 1e-12
                         };
                         if better {
                             x = cand;
@@ -249,7 +249,7 @@ fn numerical_opt_bound(problem: &Problem, is_ge: bool) -> Option<f64> {
             }
             if !improved {
                 step *= 0.5;
-                if step < 1e-6 {
+                if step < 1e-8 {
                     break;
                 }
             }
@@ -408,6 +408,15 @@ fn snap_algebraic_constants(v: f64) -> Vec<Expr> {
                 Expr::Num(BigRational::new(BigInt::from(1), BigInt::from(3))),
             ));
         }
+    }
+
+    // 5. Fallback high-denominator rational (e.g., `1/2401`, `256/3125`) only when no radical matched!
+    if out.is_empty()
+        && let Some(snapped) = snap_rational(v, 5000)
+        && let Some(sf) = snapped.to_f64()
+        && (sf - v).abs() < 1e-9 * (1.0 + v.abs())
+    {
+        out.push(Expr::Num(snapped));
     }
 
     out

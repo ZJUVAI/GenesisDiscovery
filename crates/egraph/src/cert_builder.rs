@@ -3,7 +3,7 @@
 
 use expr::{Expr, Poly, PolyLimits, RelOp};
 use num_rational::BigRational;
-use num_traits::{Signed, Zero};
+use num_traits::{One, Signed, Zero};
 use std::collections::BTreeMap;
 use verify::{L0Rule, Problem, ProofCert, RadicalLift};
 
@@ -176,6 +176,9 @@ impl CertBuilder {
         if let Some(id) = self.prove_expr_pos_structural(expr, &poly) {
             return Some(id);
         }
+        if let Some(id) = self.prove_quadratic_form_pos(&poly) {
+            return Some(id);
+        }
         if !allow_eq_shift {
             return None;
         }
@@ -186,12 +189,12 @@ impl CertBuilder {
             .iter()
             .map(|(p, &id)| (p.clone(), id))
             .collect();
-        for (eq_p, eq_id) in eq_snapshot {
+        for (eq_p, eq_id) in &eq_snapshot {
             for sign in [1i64, -1i64] {
                 let shifted = if sign == 1 {
-                    poly.sub(&eq_p, self.limits).ok()
+                    poly.sub(eq_p, self.limits).ok()
                 } else {
-                    poly.add(&eq_p, self.limits).ok()
+                    poly.add(eq_p, self.limits).ok()
                 };
                 if let Some(cand) = shifted
                     && cand != poly
@@ -200,7 +203,7 @@ impl CertBuilder {
                     let id = self.push_step(L0Rule::PolyIdentity {
                         target: poly.to_expr(),
                         base: Some(base_step),
-                        ideal_terms: vec![(Expr::int(sign), eq_id)],
+                        ideal_terms: vec![(Expr::int(sign), *eq_id)],
                     });
                     self.pos_steps.insert(poly.clone(), id);
                     self.nonneg_steps.entry(poly.clone()).or_insert(id);
@@ -209,7 +212,198 @@ impl CertBuilder {
                 }
             }
         }
+        // Check if homogenizing `poly` via `S - K = 0` (`S` homogeneous of degree `d_eq in {1, 2}`, `K > 0`)
+        // yields an obviously positive polynomial (e.g., `1 - x*y = (x+y+z)^2 - x*y > 0` under `x+y+z = 1`).
+        for (eq_p, eq_id) in &eq_snapshot {
+            if let Some(id) = self.prove_pos_via_homog_eq(&poly, eq_p, *eq_id) {
+                return Some(id);
+            }
+        }
         None
+    }
+
+    /// Prove strict positivity of a 2-variable positive-definite homogeneous quadratic form
+    /// `A*x^2 + B*x*y + C*y^2` (`A > 0, C > 0, 4*A*C > B^2`) when at least one of `x, y` is `> 0`
+    /// (e.g., `b^2 - b*c + c^2 = (1/4)*(2*b - c)^2 + (3/4)*c^2 > 0`).
+    fn prove_quadratic_form_pos(&mut self, poly: &Poly) -> Option<usize> {
+        if poly.degree() != 2 || poly.terms().len() < 2 || poly.terms().len() > 3 {
+            return None;
+        }
+        let mut vars: Vec<String> = Vec::new();
+        for m in poly.terms().keys() {
+            if m.degree() != 2 {
+                return None;
+            }
+            for v in m.powers().keys() {
+                if !vars.contains(v) {
+                    vars.push(v.clone());
+                }
+            }
+        }
+        if vars.len() != 2 {
+            return None;
+        }
+        let (x, y) = (&vars[0], &vars[1]);
+        let m_xx = Poly::var(x).pow(2, self.limits).ok()?;
+        let m_yy = Poly::var(y).pow(2, self.limits).ok()?;
+        let m_xy = Poly::var(x).mul(&Poly::var(y), self.limits).ok()?;
+        let zero = BigRational::zero();
+        let coeff_of = |p: &Poly, basis: &Poly| -> BigRational {
+            basis
+                .terms()
+                .keys()
+                .next()
+                .and_then(|m| p.terms().get(m).cloned())
+                .unwrap_or_else(|| zero.clone())
+        };
+        let a = coeff_of(poly, &m_xx);
+        let b = coeff_of(poly, &m_xy);
+        let c = coeff_of(poly, &m_yy);
+        if !a.is_positive() || !c.is_positive() {
+            return None;
+        }
+        let four = BigRational::from_integer(4.into());
+        let disc = &four * &a * &c - &b * &b;
+        if !disc.is_positive() {
+            return None;
+        }
+        // Choose the variable with a known `pos_steps` entry as the strictly positive `y^2` term.
+        let (vx, vy, ca, cb, cc) = if self.pos_steps.contains_key(&Poly::var(y)) {
+            (x, y, a, b, c)
+        } else if self.pos_steps.contains_key(&Poly::var(x)) {
+            (y, x, c, b, a)
+        } else {
+            return None;
+        };
+        let vy_pos = *self.pos_steps.get(&Poly::var(vy))?;
+        let vy_sq_pos = self.push_step(L0Rule::MulPos(vy_pos, vy_pos));
+        let two = BigRational::from_integer(2.into());
+        let lin_poly = Poly::var(vx)
+            .scale(&(&two * &ca))
+            .add(&Poly::var(vy).scale(&cb), self.limits)
+            .ok()?;
+        let sq_step = self.push_step(L0Rule::SquareNonNeg(lin_poly.to_expr()));
+        let inv_4a = BigRational::one() / (&four * &ca);
+        let c1_step = self.push_step(L0Rule::ConstPos(inv_4a));
+        let term1 = self.push_step(L0Rule::MulNonNeg(c1_step, sq_step));
+        let c2 = (&four * &ca * &cc - &cb * &cb) / (&four * &ca);
+        let c2_step = self.push_step(L0Rule::ConstPos(c2));
+        let term2 = self.push_step(L0Rule::MulPos(c2_step, vy_sq_pos));
+        let sum_step = self.push_step(L0Rule::AddNonNeg(term1, term2));
+        let id = self.push_step(L0Rule::PolyIdentity {
+            target: poly.to_expr(),
+            base: Some(sum_step),
+            ideal_terms: vec![],
+        });
+        self.pos_steps.insert(poly.clone(), id);
+        self.nonneg_steps.entry(poly.clone()).or_insert(id);
+        self.nz_steps.entry(poly.clone()).or_insert(id);
+        Some(id)
+    }
+
+    /// Homogenize `poly` (degree `d <= 4`) using `eq_p = ±(S - K) = 0` (`S` homogeneous of degree
+    /// `d_eq in {1, 2}`, `K > 0`) and check if the homogenized polynomial is structurally positive.
+    fn prove_pos_via_homog_eq(&mut self, poly: &Poly, eq_p: &Poly, eq_id: usize) -> Option<usize> {
+        let d = poly.degree();
+        if d == 0 || d > 4 {
+            return None;
+        }
+        // Extract `S` (all non-constant terms) and `c0` (constant term) from `eq_p`.
+        let mut s_poly = Poly::zero();
+        let mut c0 = BigRational::zero();
+        let mut d_eq: Option<u32> = None;
+        let term_poly = |m: &expr::Monomial, c: &BigRational| -> Option<Poly> {
+            let mut p = Poly::constant(c.clone());
+            for (v, &e) in m.powers() {
+                p = p
+                    .mul(&Poly::var(v).pow(e, self.limits).ok()?, self.limits)
+                    .ok()?;
+            }
+            Some(p)
+        };
+        for (m, c) in eq_p.terms() {
+            if m.degree() == 0 {
+                c0 = c.clone();
+            } else {
+                match d_eq {
+                    None => d_eq = Some(m.degree()),
+                    Some(prev) if prev != m.degree() => return None,
+                    _ => {}
+                }
+                s_poly = s_poly.add(&term_poly(m, c)?, self.limits).ok()?;
+            }
+        }
+        let d_eq = d_eq?;
+        if (d_eq != 1 && d_eq != 2) || c0.is_zero() {
+            return None;
+        }
+        // Normalize so `eq_norm = S_pos - K = ±eq_p` with `K > 0`.
+        let (s_pos, k_val, eq_sign) = if c0.is_negative() {
+            (s_poly, -c0, BigRational::one())
+        } else {
+            (s_poly.neg(), c0, -BigRational::one())
+        };
+        if !k_val.is_positive() {
+            return None;
+        }
+        // Build `homog_poly` and exact ideal quotient `q` such that `homog_poly - poly = q * (s_pos - k_val)`.
+        let mut homog = Poly::zero();
+        let mut q_acc = Poly::zero();
+        for (m, c) in poly.terms() {
+            let md = m.degree();
+            let term = term_poly(m, c)?;
+            if md == d {
+                homog = homog.add(&term, self.limits).ok()?;
+                continue;
+            }
+            if !(d - md).is_multiple_of(d_eq) {
+                return None;
+            }
+            let r = (d - md) / d_eq;
+            // `(S/K)^r - 1 = (S - K) * (1/K^r) * sum_{j=0}^{r-1} S^j * K^{r-1-j}`.
+            let mut k_pow = BigRational::one();
+            for _ in 0..r {
+                k_pow *= &k_val;
+            }
+            let inv_k_pow = BigRational::one() / k_pow;
+            let s_r = s_pos.pow(r, self.limits).ok()?;
+            homog = homog
+                .add(
+                    &term.mul(&s_r, self.limits).ok()?.scale(&inv_k_pow),
+                    self.limits,
+                )
+                .ok()?;
+            let mut geom = Poly::zero();
+            for j in 0..r {
+                let sj = s_pos.pow(j, self.limits).ok()?;
+                let mut kj = BigRational::one();
+                for _ in 0..(r - 1 - j) {
+                    kj *= &k_val;
+                }
+                geom = geom.add(&sj.scale(&kj), self.limits).ok()?;
+            }
+            q_acc = q_acc
+                .add(
+                    &term.mul(&geom, self.limits).ok()?.scale(&inv_k_pow),
+                    self.limits,
+                )
+                .ok()?;
+        }
+        if homog == *poly || q_acc.is_zero() {
+            return None;
+        }
+        let base_step = self.prove_pos_inner(&homog.to_expr(), false)?;
+        // `poly = homog - q_acc * (s_pos - k_val) = homog + (-eq_sign * q_acc) * eq_p`.
+        let ideal_q = q_acc.scale(&(-eq_sign));
+        let id = self.push_step(L0Rule::PolyIdentity {
+            target: poly.to_expr(),
+            base: Some(base_step),
+            ideal_terms: vec![(ideal_q.to_expr(), eq_id)],
+        });
+        self.pos_steps.insert(poly.clone(), id);
+        self.nonneg_steps.entry(poly.clone()).or_insert(id);
+        self.nz_steps.entry(poly.clone()).or_insert(id);
+        Some(id)
     }
 
     fn prove_expr_pos_structural(&mut self, expr: &Expr, target_poly: &Poly) -> Option<usize> {

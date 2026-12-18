@@ -79,24 +79,91 @@ pub fn prove_via_even_power_subst(
         },
     };
 
-    let sub_cert = prove_inequality_sos(
-        &reduced_prob,
-        max_mult_deg,
-        max_sos_deg,
-        max_sos_vars,
-        limits,
-    )?;
+    let sub_cert = prove_via_buffalo_way(&reduced_prob, false, limits)
+        .or_else(|| {
+            prove_inequality_sos(
+                &reduced_prob,
+                max_mult_deg,
+                max_sos_deg,
+                max_sos_vars,
+                limits,
+            )
+        })
+        .or_else(|| prove_via_buffalo_way(&reduced_prob, true, limits))?;
     if !sub_cert.radical_lifts.is_empty() {
         return None;
     }
 
-    // Back-substitute `__ev{i} -> v_i^2` into every step of `sub_cert`.
+    // Back-substitute `__ev{i} -> v_i^2` into every step of `sub_cert` (including `CaseSplitCert` trees!).
     let mut sub_map: BTreeMap<String, Expr> = BTreeMap::new();
     for (i, v) in problem.variables.iter().enumerate() {
         sub_map.insert(
             format!("__ev{i}"),
             Expr::mk_pow(Expr::Var(v.clone()), Expr::int(2)),
         );
+    }
+
+    replay_even_power_cert(problem, &sub_cert, &sub_map, &[], limits)
+}
+
+fn replay_even_power_cert(
+    problem: &Problem,
+    sub_cert: &ProofCert,
+    sub_map: &BTreeMap<String, Expr>,
+    extra_assump_orig_indices: &[usize],
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    let n = problem.variables.len();
+    if let Some(cs) = &sub_cert.case_split {
+        let mapped_split = cs.split_expr.substitute(sub_map);
+        let new_orig_idx = problem.assumptions.len();
+        let mut next_extra = extra_assump_orig_indices.to_vec();
+        next_extra.push(new_orig_idx);
+
+        let mut nonneg_prob = problem.clone();
+        nonneg_prob.assumptions.push(Relation {
+            lhs: mapped_split.clone(),
+            op: RelOp::Ge,
+            rhs: Expr::int(0),
+        });
+        let nonneg_branch = replay_even_power_cert(
+            &nonneg_prob,
+            &cs.nonneg_branch,
+            sub_map,
+            &next_extra,
+            limits,
+        )?;
+
+        let mut nonpos_prob = problem.clone();
+        nonpos_prob.assumptions.push(Relation {
+            lhs: Expr::mk_neg(mapped_split.clone()),
+            op: RelOp::Ge,
+            rhs: Expr::int(0),
+        });
+        let nonpos_branch = replay_even_power_cert(
+            &nonpos_prob,
+            &cs.nonpos_branch,
+            sub_map,
+            &next_extra,
+            limits,
+        )?;
+
+        let cert = ProofCert {
+            radical_lifts: vec![],
+            homogenization: None,
+            case_split: Some(Box::new(CaseSplitCert {
+                split_expr: mapped_split,
+                nonneg_branch: Box::new(nonneg_branch),
+                nonpos_branch: Box::new(nonpos_branch),
+            })),
+            steps: vec![],
+            denom_guards: vec![],
+            conclusion: 0,
+        };
+        if verify_proof(problem, &cert, limits).is_ok() {
+            return Some(cert);
+        }
+        return None;
     }
 
     let mut builder = CertBuilder::new(limits);
@@ -108,9 +175,16 @@ pub fn prove_via_even_power_subst(
     let mut step_remap: Vec<usize> = Vec::with_capacity(sub_cert.steps.len());
     for rule in &sub_cert.steps {
         let mapped = match rule {
-            L0Rule::Assume(idx) => *sq_steps.get(*idx)?,
+            L0Rule::Assume(idx) => {
+                if *idx < n {
+                    sq_steps[*idx]
+                } else {
+                    let orig_idx = *extra_assump_orig_indices.get(*idx - n)?;
+                    builder.push_step(L0Rule::Assume(orig_idx))
+                }
+            }
             other => {
-                let r = map_rule_exprs(other, &sub_map, &step_remap)?;
+                let r = map_rule_exprs(other, sub_map, &step_remap)?;
                 builder.push_step(r)
             }
         };
@@ -118,13 +192,16 @@ pub fn prove_via_even_power_subst(
     }
     let mut denom_guards = Vec::new();
     for (g_expr, g_step) in &sub_cert.denom_guards {
-        denom_guards.push((g_expr.substitute(&sub_map), step_remap[*g_step]));
+        denom_guards.push((g_expr.substitute(sub_map), step_remap[*g_step]));
     }
-    let homogenization = sub_cert.homogenization.map(|h| verify::Homogenization {
-        scale_sum: h.scale_sum.substitute(&sub_map),
-        pos_sum_step: h.pos_sum_step.map(|s| step_remap[s]),
-        check_origin: h.check_origin,
-    });
+    let homogenization = sub_cert
+        .homogenization
+        .as_ref()
+        .map(|h| verify::Homogenization {
+            scale_sum: h.scale_sum.substitute(sub_map),
+            pos_sum_step: h.pos_sum_step.map(|s| step_remap[s]),
+            check_origin: h.check_origin,
+        });
     let concl = step_remap[sub_cert.conclusion];
     let cert = ProofCert {
         radical_lifts: vec![],

@@ -86,6 +86,9 @@ impl Strategy for BaselineStrategy {
         if let Some(cert) = tangent::prove_via_cyclic_telescoping(problem, limits) {
             return SolveOutcome::Proved(cert);
         }
+        if let Some(cert) = tangent::prove_via_constrained_pairwise_tangent(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
 
         // Step 3b: L1 radical upper/lower-bound application with 100% pure-L0 inline expansion.
         if let Some(cert) = l1_apply::prove_radical_sum_via_l1(

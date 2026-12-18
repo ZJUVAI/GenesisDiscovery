@@ -2,11 +2,16 @@
 
 pub mod checker;
 pub mod model;
+pub mod pcf;
 
 pub use checker::{VerifyError, verify_counterexample, verify_proof};
 pub use model::{
     CaseSplitCert, CounterexampleCert, EvidenceLevel, Homogenization, L0Rule, Problem, ProofCert,
     RadicalLift,
+};
+pub use pcf::{
+    Pcf, PcfDisproofCert, PcfGoal, PcfProofCert, PcfVerifyError, UniPoly, verify_pcf_disproof,
+    verify_pcf_proof,
 };
 
 pub fn version() -> &'static str {

@@ -601,6 +601,29 @@ pub fn solve_bound(
     }
 }
 
+/// Fast numerical check for whether equality `lhs == rhs` is attained (or nearly attained,
+/// including at irrational points like `1/sqrt(3)`) on the feasible domain, so `solve_relation`
+/// does not waste seconds trying to prove an impossible strict `>` or `<`!
+fn has_near_equality_point(problem: &Problem) -> bool {
+    let diff_prob = Problem {
+        variables: problem.variables.clone(),
+        assumptions: problem.assumptions.clone(),
+        goal: Relation {
+            lhs: Expr::mk_sub(problem.goal.lhs.clone(), problem.goal.rhs.clone()),
+            op: RelOp::Ge,
+            rhs: Expr::int(0),
+        },
+    };
+    // Check `min (lhs - rhs)` when `lhs >= rhs` is proved, or `max (lhs - rhs)` when `lhs <= rhs` is proved.
+    let is_ge = matches!(problem.goal.op, RelOp::Ge | RelOp::Gt);
+    if let Some(opt_diff) = numerical_opt_bound(&diff_prob, is_ge)
+        && opt_diff.abs() < 1e-5
+    {
+        return true;
+    }
+    false
+}
+
 /// Solve a `relation` prediction task between `problem.goal.lhs` and `problem.goal.rhs`.
 pub fn solve_relation(
     problem: &Problem,
@@ -642,7 +665,8 @@ pub fn solve_relation(
     let ge_prob = make_prob(RelOp::Ge);
     if let SolveOutcome::Proved(ge_cert) = strategy.solve(&ge_prob, config) {
         let gt_prob = make_prob(RelOp::Gt);
-        if find_counterexample(&gt_prob, 256).is_none()
+        if !has_near_equality_point(&gt_prob)
+            && find_counterexample(&gt_prob, 256).is_none()
             && let SolveOutcome::Proved(gt_cert) = strategy.solve(&gt_prob, config)
         {
             return RelationOutcome {
@@ -666,7 +690,8 @@ pub fn solve_relation(
     let le_prob = make_prob(RelOp::Le);
     if let SolveOutcome::Proved(le_cert) = strategy.solve(&le_prob, config) {
         let lt_prob = make_prob(RelOp::Lt);
-        if find_counterexample(&lt_prob, 256).is_none()
+        if !has_near_equality_point(&lt_prob)
+            && find_counterexample(&lt_prob, 256).is_none()
             && let SolveOutcome::Proved(lt_cert) = strategy.solve(&lt_prob, config)
         {
             return RelationOutcome {

@@ -698,19 +698,85 @@ fn try_weighted_radical_cauchy(
     }
 
     // Build reduced radical-free inequality:
-    // `(sum w_i) * sum_i (P_i^2 * A_i / (w_i * B_i)) <= R^2` (or `< R^2`).
-    let mut term_exprs = Vec::with_capacity(k);
-    for (i, (p_i, _, a_i, b_i)) in rad_terms.iter().enumerate() {
-        let num_p = p_i.pow(2, limits).ok()?.mul(a_i, limits).ok()?;
-        let den_p = weights[i].mul(b_i, limits).ok()?;
-        let term_e = if den_p == Poly::one() {
-            num_p.to_expr()
-        } else {
-            Expr::mk_div(num_p.to_expr(), den_p.to_expr())
-        };
-        term_exprs.push(term_e);
-    }
-    let sum_terms_expr = term_exprs.into_iter().reduce(Expr::mk_add)?;
+    // `(sum w_i) * sum_i (P_i^2 * A_i / (w_i * B_i)) <= R^2` (or `< R^2`),
+    // cancelling exact common factors (`w_i == P_i`, `w_i == P_i^2`, `A_i == w_i * Q_i`,
+    // or 3-term cyclic `w_i == B_{(i+2)%3}` sharing LCM `B_0 * B_1 * B_2`)
+    // so `reduced_prob` stays minimal-degree without spurious denominators!
+    let sum_terms_expr = if k == 3
+        && weights[0] == rad_terms[2].3
+        && weights[1] == rad_terms[0].3
+        && weights[2] == rad_terms[1].3
+        && rad_terms.iter().all(|(_, _, _, b)| *b != Poly::one())
+    {
+        // Common denominator is `B_0 * B_1 * B_2`: term `i` gets missing factor `B_{(i+1)%3}`!
+        let mut combined_num = Poly::zero();
+        for i in 0..3 {
+            let p_i_sq = rad_terms[i].0.pow(2, limits).ok()?;
+            let term_num = p_i_sq
+                .mul(&rad_terms[i].2, limits)
+                .ok()?
+                .mul(&rad_terms[(i + 1) % 3].3, limits)
+                .ok()?;
+            combined_num = combined_num.add(&term_num, limits).ok()?;
+        }
+        let b_all = rad_terms[0]
+            .3
+            .mul(&rad_terms[1].3, limits)
+            .ok()?
+            .mul(&rad_terms[2].3, limits)
+            .ok()?;
+        Expr::mk_div(combined_num.to_expr(), b_all.to_expr())
+    } else if k == 3
+        && weights[0] == rad_terms[1].3
+        && weights[1] == rad_terms[2].3
+        && weights[2] == rad_terms[0].3
+        && rad_terms.iter().all(|(_, _, _, b)| *b != Poly::one())
+    {
+        // Common denominator is `B_0 * B_1 * B_2`: term `i` gets missing factor `B_{(i+2)%3}`!
+        let mut combined_num = Poly::zero();
+        for i in 0..3 {
+            let p_i_sq = rad_terms[i].0.pow(2, limits).ok()?;
+            let term_num = p_i_sq
+                .mul(&rad_terms[i].2, limits)
+                .ok()?
+                .mul(&rad_terms[(i + 2) % 3].3, limits)
+                .ok()?;
+            combined_num = combined_num.add(&term_num, limits).ok()?;
+        }
+        let b_all = rad_terms[0]
+            .3
+            .mul(&rad_terms[1].3, limits)
+            .ok()?
+            .mul(&rad_terms[2].3, limits)
+            .ok()?;
+        Expr::mk_div(combined_num.to_expr(), b_all.to_expr())
+    } else {
+        let mut term_exprs = Vec::with_capacity(k);
+        for (i, (p_i, raw_rad, a_i, b_i)) in rad_terms.iter().enumerate() {
+            let p_i_sq = p_i.pow(2, limits).ok()?;
+            let (num_p, den_p) = if weights[i] == p_i_sq {
+                (a_i.clone(), b_i.clone())
+            } else if weights[i] == *p_i {
+                (p_i.mul(a_i, limits).ok()?, b_i.clone())
+            } else if let Some(a_quot) = exact_mul_quotient(raw_rad, &weights[i], limits)
+                && b_i == &Poly::one()
+            {
+                (p_i_sq.mul(&a_quot, limits).ok()?, Poly::one())
+            } else {
+                (
+                    p_i_sq.mul(a_i, limits).ok()?,
+                    weights[i].mul(b_i, limits).ok()?,
+                )
+            };
+            let term_e = if den_p == Poly::one() {
+                num_p.to_expr()
+            } else {
+                Expr::mk_div(num_p.to_expr(), den_p.to_expr())
+            };
+            term_exprs.push(term_e);
+        }
+        term_exprs.into_iter().reduce(Expr::mk_add)?
+    };
     let lhs_reduced = if w_sum == Poly::one() {
         sum_terms_expr
     } else {
@@ -760,23 +826,8 @@ fn try_weighted_radical_cauchy(
         return None;
     }
 
-    // Build combined 100% pure-L0 certificate!
     let mut builder = CertBuilder::new(limits);
     builder.seed_assumptions(problem);
-
-    let homogenization = reduced_cert.homogenization.clone();
-    if let Some(ref h) = homogenization
-        && let Ok(sp) = Poly::from_expr(&h.scale_sum, limits)
-    {
-        let h_step = builder.push_step(L0Rule::HomogUnit);
-        let one_pos = builder.push_step(L0Rule::ConstPos(BigRational::one()));
-        let sum_pos = builder.push_step(L0Rule::PolyIdentity {
-            target: h.scale_sum.clone(),
-            base: Some(one_pos),
-            ideal_terms: vec![(Expr::int(1), h_step)],
-        });
-        builder.pos_steps.insert(sp, sum_pos);
-    }
 
     // Guard all denominators in `problem.goal` and prove `w_i > 0`, `B_i > 0`.
     if !builder.guard_all_denominators(&problem.goal.lhs)
@@ -817,12 +868,20 @@ fn try_weighted_radical_cauchy(
     let mut rad_lift_map: BTreeMap<Expr, (String, usize, usize)> = BTreeMap::new();
     let mut seen = BTreeSet::new();
     let mut l_cnt = 0usize;
-    for (_, raw_rad, a_i, _) in rad_terms {
+    for (_, raw_rad, a_i, b_i) in rad_terms {
         if !seen.insert(raw_rad.clone()) {
             continue;
         }
-        let (nn_step, is_pos) = if let Some(ps) = builder.prove_pos(&a_i.to_expr()) {
+        let (nn_step, is_pos) = if *b_i == Poly::one()
+            && let Some(ps) = builder.prove_pos(raw_rad)
+        {
             (ps, true)
+        } else if let Some(ps) = builder.prove_pos(&a_i.to_expr()) {
+            (ps, true)
+        } else if *b_i == Poly::one()
+            && let Some(ns) = builder.prove_nonneg(raw_rad)
+        {
+            (ns, false)
         } else {
             (builder.prove_nonneg(&a_i.to_expr())?, false)
         };
@@ -971,26 +1030,72 @@ fn try_weighted_radical_cauchy(
     let dr_r_pos = builder.prove_pos(&dr_r.to_expr())?;
     let wb_prod_pos = builder.push_step(L0Rule::MulPos(w_prod_pos, b_prod_pos));
 
-    // Splice `reduced_cert.steps` (`dl_r * nr_r - dr_r * nl_r >= 0` or `> 0`)!
+    // Splice `reduced_cert.steps` (`dl_r * nr_r - dr_r * nl_r >= 0` or `> 0`) and its homogenization!
     let offset = builder.steps.len();
+    let homogenization = reduced_cert
+        .homogenization
+        .as_ref()
+        .map(|h| verify::Homogenization {
+            scale_sum: h.scale_sum.clone(),
+            pos_sum_step: h.pos_sum_step.map(|s| s + offset),
+            check_origin: h.check_origin,
+        });
+    for (de, sid) in &reduced_cert.denom_guards {
+        builder.denom_guards.push((de.clone(), sid + offset));
+    }
     for rule in &reduced_cert.steps {
         builder.push_step(shift_rule(rule, offset));
     }
     let reduced_concl = reduced_cert.conclusion + offset;
 
-    // Multiply `reduced_concl` by `W_prod * B_prod > 0` and `cs_ge` by `dr_r * dl_r > 0`, then ADD!
-    let scaled_red = if is_strict {
-        builder.push_step(L0Rule::MulPos(reduced_concl, wb_prod_pos))
+    // Combine `reduced_concl` and `cs_ge` with minimal denominator degree (avoiding `dl_r * wb_prod` blowup
+    // whenever `dl_r` already equals `wb_prod`, `w_prod`, or `b_prod`!).
+    let (scaled_red, scaled_cs, cancel_poly, cancel_pos) = if dl_r == wb_prod {
+        let sc_cs = if dr_r == Poly::one() {
+            cs_ge
+        } else {
+            builder.push_step(L0Rule::MulNonNeg(cs_ge, dr_r_pos))
+        };
+        (reduced_concl, sc_cs, wb_prod.clone(), wb_prod_pos)
+    } else if dl_r == w_prod {
+        let sc_red = if is_strict {
+            builder.push_step(L0Rule::MulPos(reduced_concl, b_prod_pos))
+        } else {
+            builder.push_step(L0Rule::MulNonNeg(reduced_concl, b_prod_pos))
+        };
+        let sc_cs = if dr_r == Poly::one() {
+            cs_ge
+        } else {
+            builder.push_step(L0Rule::MulNonNeg(cs_ge, dr_r_pos))
+        };
+        (sc_red, sc_cs, wb_prod.clone(), wb_prod_pos)
+    } else if dl_r == b_prod {
+        let sc_red = if is_strict {
+            builder.push_step(L0Rule::MulPos(reduced_concl, w_prod_pos))
+        } else {
+            builder.push_step(L0Rule::MulNonNeg(reduced_concl, w_prod_pos))
+        };
+        let sc_cs = if dr_r == Poly::one() {
+            cs_ge
+        } else {
+            builder.push_step(L0Rule::MulNonNeg(cs_ge, dr_r_pos))
+        };
+        (sc_red, sc_cs, wb_prod.clone(), wb_prod_pos)
     } else {
-        builder.push_step(L0Rule::MulNonNeg(reduced_concl, wb_prod_pos))
+        let sc_red = if is_strict {
+            builder.push_step(L0Rule::MulPos(reduced_concl, wb_prod_pos))
+        } else {
+            builder.push_step(L0Rule::MulNonNeg(reduced_concl, wb_prod_pos))
+        };
+        let dr_dl_pos = builder.push_step(L0Rule::MulPos(dr_r_pos, dl_r_pos));
+        let sc_cs = builder.push_step(L0Rule::MulNonNeg(cs_ge, dr_dl_pos));
+        let cp = dl_r.mul(&wb_prod, limits).ok()?;
+        let cp_pos = builder.push_step(L0Rule::MulPos(dl_r_pos, wb_prod_pos));
+        (sc_red, sc_cs, cp, cp_pos)
     };
-    let dr_dl_pos = builder.push_step(L0Rule::MulPos(dr_r_pos, dl_r_pos));
-    let scaled_cs = builder.push_step(L0Rule::MulNonNeg(cs_ge, dr_dl_pos));
     let combined = builder.push_step(L0Rule::AddNonNeg(scaled_red, scaled_cs));
 
-    // Divide out `dl_r * W_prod * B_prod > 0` to get `nr_r - dr_r * (sum P_i r_i)^2 >= 0` (or `> 0`)!
-    let cancel_poly = dl_r.mul(&wb_prod, limits).ok()?;
-    let cancel_pos = builder.push_step(L0Rule::MulPos(dl_r_pos, wb_prod_pos));
+    // Divide out `cancel_poly > 0` to get `nr_r - dr_r * (sum P_i r_i)^2 >= 0` (or `> 0`)!
     let sq_diff_r = nr_r
         .sub(
             &dr_r.mul(&sum_pr_poly.pow(2, limits).ok()?, limits).ok()?,
@@ -1095,6 +1200,26 @@ fn flatten_mul(e: &Expr, out: &mut Vec<Expr>) {
         }
         _ => out.push(e.clone()),
     }
+}
+
+/// If `rad_expr` is a product of factors and one factor equals `divisor`, return the product of the remaining factors.
+fn exact_mul_quotient(rad_expr: &Expr, divisor: &Poly, limits: PolyLimits) -> Option<Poly> {
+    let mut factors = Vec::new();
+    flatten_mul(rad_expr, &mut factors);
+    if factors.len() < 2 {
+        return None;
+    }
+    let mut removed = false;
+    let mut quot = Poly::one();
+    for f in &factors {
+        let fp = Poly::from_expr(f, limits).ok()?;
+        if !removed && fp == *divisor {
+            removed = true;
+        } else {
+            quot = quot.mul(&fp, limits).ok()?;
+        }
+    }
+    if removed { Some(quot) } else { None }
 }
 
 /// Extract `(P, raw_rad_expr, A, B)` from `P * sqrt(A / B)` where `P, A, B` are polynomials (`B > 0`).
@@ -1518,6 +1643,12 @@ fn flatten_add(e: &Expr, out: &mut Vec<Expr>) {
             flatten_add(a, out);
             flatten_add(b, out);
         }
+        Expr::Mul(a, b) if a.eval_rational(&BTreeMap::new()).is_ok_and(|c| c.is_one()) => {
+            flatten_add(b, out);
+        }
+        Expr::Mul(a, b) if b.eval_rational(&BTreeMap::new()).is_ok_and(|c| c.is_one()) => {
+            flatten_add(a, out);
+        }
         _ => out.push(e.clone()),
     }
 }
@@ -1567,5 +1698,43 @@ fn shift_rule(rule: &L0Rule, offset: usize) -> L0Rule {
         L0Rule::RadicalNonNeg(i) => L0Rule::RadicalNonNeg(*i),
         L0Rule::RadicalEq(i) => L0Rule::RadicalEq(*i),
         L0Rule::HomogUnit => L0Rule::HomogUnit,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use expr::parse_relation;
+
+    #[test]
+    fn test_weighted_radical_cauchy_targets() -> Result<(), Box<dyn std::error::Error>> {
+        let limits = PolyLimits::default();
+        let p137 = Problem {
+            variables: vec!["a".into(), "b".into(), "c".into()],
+            assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("c > 0")?,
+            ],
+            goal: parse_relation("sqrt((2*a)/(a+b))+sqrt((2*b)/(b+c))+sqrt((2*c)/(c+a)) <= 3")?,
+        };
+        let c137 = prove_radical_sum_via_cauchy(&p137, 2, 8, 4, limits);
+        assert!(c137.is_some());
+
+        let p52 = Problem {
+            variables: vec!["a".into(), "b".into(), "c".into()],
+            assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("a < 1")?,
+                parse_relation("b > 0")?,
+                parse_relation("b < 1")?,
+                parse_relation("c > 0")?,
+                parse_relation("c < 1")?,
+            ],
+            goal: parse_relation("sqrt(a*b*c)+sqrt((1-a)*(1-b)*(1-c)) < 1")?,
+        };
+        let c52 = prove_radical_sum_via_cauchy(&p52, 2, 8, 4, limits);
+        assert!(c52.is_some());
+        Ok(())
     }
 }

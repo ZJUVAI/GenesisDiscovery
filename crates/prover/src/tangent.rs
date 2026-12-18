@@ -17,12 +17,18 @@ use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::collections::BTreeMap;
 use verify::{L0Rule, Problem, ProofCert, RadicalLift, verify_proof};
 
-/// Split an `Add`/`Sub` expression into additive terms.
+/// Split an `Add` expression into additive terms (unwrapping `(1) * (...)` wrappers).
 fn flatten_add(e: &Expr, out: &mut Vec<Expr>) {
     match e {
         Expr::Add(a, b) => {
             flatten_add(a, out);
             flatten_add(b, out);
+        }
+        Expr::Mul(a, b) if a.eval_rational(&BTreeMap::new()).is_ok_and(|c| c.is_one()) => {
+            flatten_add(b, out);
+        }
+        Expr::Mul(a, b) if b.eval_rational(&BTreeMap::new()).is_ok_and(|c| c.is_one()) => {
+            flatten_add(a, out);
         }
         _ => out.push(e.clone()),
     }
@@ -66,27 +72,37 @@ pub fn prove_via_tangent_line(problem: &Problem, limits: PolyLimits) -> Option<P
         }
     };
 
-    // Split `sum_side` into exactly `n` univariate terms `f_i(v_i)`.
+    // Split `sum_side` into univariate terms and group them by their unique variable `v`
+    // (handles both `sum_i f(v_i)` and multi-term separable sums like `sum_i (sqrt(v_i) + c*v_i^2)`).
     let mut raw_terms = Vec::new();
     flatten_add(sum_side, &mut raw_terms);
-    if raw_terms.len() != n {
+    if raw_terms.len() < n {
         return None;
     }
 
-    // Match each term to its unique variable in `problem.variables`.
-    let mut var_terms: Vec<(String, Expr)> = Vec::with_capacity(n);
-    let mut used_vars = std::collections::BTreeSet::new();
+    let mut grouped: BTreeMap<String, Vec<Expr>> = BTreeMap::new();
     for term in &raw_terms {
         let fvs = term.free_vars();
         if fvs.len() != 1 {
             return None;
         }
         let v = fvs.into_iter().next()?;
-        if !problem.variables.contains(&v) || !used_vars.insert(v.clone()) {
+        if !problem.variables.contains(&v) {
             return None;
         }
-        var_terms.push((v, term.clone()));
+        grouped.entry(v).or_default().push(term.clone());
     }
+    if grouped.len() != n {
+        return None;
+    }
+    let var_terms: Vec<(String, Expr)> = problem
+        .variables
+        .iter()
+        .map(|v| {
+            let e = grouped.remove(v)?.into_iter().reduce(Expr::mk_add)?;
+            Some((v.clone(), e))
+        })
+        .collect::<Option<Vec<_>>>()?;
 
     // Check if all terms have the SAME univariate template `f(t)` (symmetric separable sum!).
     let template_f = {

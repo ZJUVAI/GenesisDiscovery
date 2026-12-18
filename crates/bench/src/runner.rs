@@ -26,10 +26,9 @@ pub fn collect_jsonl_files(path: &Path) -> Result<Vec<PathBuf>, String> {
         let p = entry.path();
         if p.is_file()
             && p.extension().and_then(|s| s.to_str()) == Some("jsonl")
-            && !p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|name| name.ends_with("_solution.jsonl"))
+            && !p.file_name().and_then(|s| s.to_str()).is_some_and(|name| {
+                name.ends_with("_solution.jsonl") || name.starts_with("suite3_")
+            })
         {
             files.push(p);
         }

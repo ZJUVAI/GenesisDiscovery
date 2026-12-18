@@ -1,5 +1,6 @@
 //! CLI and parallel competition-level benchmark runner.
 
+mod pcf_runner;
 mod runner;
 mod schema;
 
@@ -39,6 +40,23 @@ enum Commands {
     /// Run leak-free L1 lemma discovery (zero benchmark access) and save L0-verified lemmas.
     Discover {
         #[arg(long, default_value = "library/l1_lemmas.jsonl")]
+        out: PathBuf,
+    },
+    /// Run Suite 3 (Constants & PCF) symbolic benchmark in parallel.
+    PcfRun {
+        path: PathBuf,
+        #[arg(long, default_value_t = 16)]
+        threads: usize,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        solutions: Option<PathBuf>,
+    },
+    /// Independently replay every saved Suite 3 PCF solution through `verify::pcf`.
+    PcfReplay { solution_file: PathBuf },
+    /// Run leak-free PCF constant discovery (zero benchmark access).
+    PcfDiscover {
+        #[arg(long, default_value = "library/discovered_pcfs.jsonl")]
         out: PathBuf,
     },
 }
@@ -179,5 +197,87 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        Commands::PcfRun {
+            path,
+            threads,
+            out,
+            solutions,
+        } => {
+            let items = match pcf_runner::load_pcf_items(&path) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("PCF load error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let outcomes = match pcf_runner::run_pcf_benchmark(&items, threads) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("PCF run error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let report = pcf_runner::render_pcf_scoreboard(&outcomes);
+            print!("{report}");
+            if let Some(out_path) = out {
+                if let Some(parent) = out_path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if let Err(e) = fs::write(&out_path, &report) {
+                    eprintln!("Failed to write scoreboard {}: {e}", out_path.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+            if let Some(sol_path) = solutions {
+                match pcf_runner::write_pcf_solutions(&outcomes, &sol_path) {
+                    Ok(count) => {
+                        println!(
+                            "Wrote {count} verified PCF solutions to {}",
+                            sol_path.display()
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to write PCF solutions: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            let false_proofs = outcomes.iter().filter(|o| o.false_proof).count();
+            if false_proofs > 0 {
+                eprintln!("PCF SOUNDNESS FAILURE: {false_proofs} false proofs detected!");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        Commands::PcfReplay { solution_file } => {
+            match pcf_runner::replay_pcf_solutions(&solution_file) {
+                Ok((passed, total)) => {
+                    println!(
+                        "Replayed {passed}/{total} PCF solutions in {} (100% verified by L0 PCF kernel)",
+                        solution_file.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("PCF replay error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::PcfDiscover { out } => match pcf_runner::run_pcf_discover(&out) {
+            Ok((proved, numeric)) => {
+                println!(
+                    "Discovered {} proved + {} numeric PCFs -> {}",
+                    proved,
+                    numeric,
+                    out.display()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("PCF discovery error: {e}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }

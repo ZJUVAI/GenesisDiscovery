@@ -7,6 +7,7 @@ pub mod cauchy;
 pub mod counterexample;
 pub mod discover;
 pub mod l1_apply;
+pub mod pcf;
 pub mod sos;
 pub mod strategy;
 pub mod subst;
@@ -18,6 +19,7 @@ pub use discover::{
     DiscoveryBudget, DiscoveryStats, L1Lemma, discover_l1_lemmas, discover_l1_lemmas_with_stats,
     save_l1_lemmas,
 };
+pub use pcf::{DiscoveredPcf, PcfDiscoveryBudget, PcfSolveOutcome, discover_pcfs, solve_pcf};
 pub use strategy::{BoundOutcome, ProverConfig, RelationOutcome, SolveOutcome, Strategy};
 
 use egraph::prove_equality_cert;

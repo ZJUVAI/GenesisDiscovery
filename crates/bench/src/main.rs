@@ -59,6 +59,13 @@ enum Commands {
         #[arg(long, default_value = "library/discovered_pcfs.jsonl")]
         out: PathBuf,
     },
+    /// Run leak-free parametric sharp-constant inequality discovery (3-5 vars, literature-check-ready).
+    NovelDiscover {
+        #[arg(long, default_value = "library/parametric_candidates.jsonl")]
+        out: PathBuf,
+        #[arg(long, default_value_t = 40)]
+        max_candidates: usize,
+    },
 }
 
 fn main() -> ExitCode {
@@ -279,5 +286,41 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Commands::NovelDiscover {
+            out,
+            max_candidates,
+        } => {
+            let budget = prover::ParametricDiscoveryBudget { max_candidates };
+            let cands = prover::discover_parametric_bounds(&budget);
+            if let Some(parent) = out.parent()
+                && let Err(e) = std::fs::create_dir_all(parent)
+            {
+                eprintln!("Failed to create dir: {e}");
+                return ExitCode::FAILURE;
+            }
+            let mut buf = String::new();
+            for c in &cands {
+                match serde_json::to_string(c) {
+                    Ok(line) => {
+                        buf.push_str(&line);
+                        buf.push('\n');
+                    }
+                    Err(e) => {
+                        eprintln!("Serialize error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            if let Err(e) = std::fs::write(&out, buf) {
+                eprintln!("Failed to write {}: {e}", out.display());
+                return ExitCode::FAILURE;
+            }
+            println!(
+                "Discovered and L0-verified {} parametric sharp-constant candidates (literature_checked=false) -> {}",
+                cands.len(),
+                out.display()
+            );
+            ExitCode::SUCCESS
+        }
     }
 }

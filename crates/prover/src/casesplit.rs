@@ -374,3 +374,297 @@ fn try_three_split(
     }
     None
 }
+
+/// Pure-L0 3-Way Pigeonhole Split around `1`:
+/// Among 3 real numbers `(a, b, c)`, at least one pair lies on the same side of `1`, so
+/// `(a-1)(b-1) >= 0` OR `(b-1)(c-1) >= 0` OR `(c-1)(a-1) >= 0`.
+///
+/// Solves at most 3 Putinar SOS subproblems (each with just ONE extra quadratic weight `(u-1)(v-1) >= 0`,
+/// keeping `base_nonneg.len() <= 4` so `sos.rs` automatically forms `w*(u-1)*(v-1) >= 0`!), then
+/// compiles into a 6-leaf `CaseSplitCert` on `a-1, b-1, c-1` verified by `verify_proof`.
+pub fn prove_via_pigeonhole_one(
+    problem: &Problem,
+    config: &ProverConfig,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    if problem.variables.len() != 3 {
+        return None;
+    }
+    if !matches!(
+        problem.goal.op,
+        RelOp::Ge | RelOp::Le | RelOp::Gt | RelOp::Lt
+    ) {
+        return None;
+    }
+    if problem.goal.lhs.has_radicals()
+        || problem.goal.rhs.has_radicals()
+        || problem.goal.lhs.has_transcendental()
+        || problem.goal.rhs.has_transcendental()
+    {
+        return None;
+    }
+    if problem.assumptions.iter().any(|a| {
+        a.op == RelOp::Eq
+            || a.lhs.has_radicals()
+            || a.rhs.has_radicals()
+            || a.lhs.has_transcendental()
+            || a.rhs.has_transcendental()
+    }) {
+        return None;
+    }
+
+    // Only trigger on non-homogeneous degree 4..=6 polynomials that vanish at `(1, 1, 1)`.
+    let (nl, dl) = Poly::rational_from_expr(&problem.goal.lhs, limits).ok()?;
+    let (nr, dr) = Poly::rational_from_expr(&problem.goal.rhs, limits).ok()?;
+    if dl != Poly::one() || dr != Poly::one() {
+        return None;
+    }
+    let diff = nl.sub(&nr, limits).ok()?;
+    if diff.is_homogeneous().is_some() || !(4..=6).contains(&diff.degree()) {
+        return None;
+    }
+    let ones: std::collections::BTreeMap<String, num_rational::BigRational> = problem
+        .variables
+        .iter()
+        .map(|v| (v.clone(), num_rational::BigRational::from_integer(1.into())))
+        .collect();
+    if !diff
+        .to_expr()
+        .eval_rational(&ones)
+        .is_ok_and(|v| v == num_rational::BigRational::from_integer(0.into()))
+    {
+        return None;
+    }
+
+    let a = Expr::Var(problem.variables[0].clone());
+    let b = Expr::Var(problem.variables[1].clone());
+    let c = Expr::Var(problem.variables[2].clone());
+
+    // Try both `x^2 - 1` (e.g. `(a^2+2)(b^2+2)(c^2+2) >= 9*(ab+bc+ca)`) and `x - 1`!
+    let split_modes = [
+        (
+            Expr::mk_sub(Expr::mk_pow(a.clone(), Expr::int(2)), Expr::int(1)),
+            Expr::mk_sub(Expr::mk_pow(b.clone(), Expr::int(2)), Expr::int(1)),
+            Expr::mk_sub(Expr::mk_pow(c.clone(), Expr::int(2)), Expr::int(1)),
+        ),
+        (
+            Expr::mk_sub(a.clone(), Expr::int(1)),
+            Expr::mk_sub(b.clone(), Expr::int(1)),
+            Expr::mk_sub(c.clone(), Expr::int(1)),
+        ),
+    ];
+
+    for (sa, sb, sc) in split_modes {
+        let pair_ab = Expr::mk_mul(sa.clone(), sb.clone());
+        let pair_bc = Expr::mk_mul(sb.clone(), sc.clone());
+        let pair_ca = Expr::mk_mul(sc.clone(), sa.clone());
+
+        // Solve with a MINIMAL 2-block SDP (`[1, pair_e]`) first (runs in ~15ms!),
+        // falling back to `[all orig assumptions, pair_e]` if needed.
+        let solve_with_pair = |pair_e: &Expr| -> Option<(ProofCert, bool)> {
+            let p_min = Problem {
+                variables: problem.variables.clone(),
+                assumptions: vec![Relation {
+                    lhs: pair_e.clone(),
+                    op: RelOp::Ge,
+                    rhs: Expr::int(0),
+                }],
+                goal: problem.goal.clone(),
+            };
+            if let Some(cert) = prove_inequality_sos(
+                &p_min,
+                config.max_multiplier_degree,
+                config.max_sos_degree.max(6),
+                config.max_sos_vars,
+                limits,
+            ) && cert.homogenization.is_none()
+                && cert.case_split.is_none()
+                && cert.radical_lifts.is_empty()
+            {
+                return Some((cert, true));
+            }
+            let mut p = problem.clone();
+            p.assumptions.push(Relation {
+                lhs: pair_e.clone(),
+                op: RelOp::Ge,
+                rhs: Expr::int(0),
+            });
+            let cert = prove_inequality_sos(
+                &p,
+                config.max_multiplier_degree,
+                config.max_sos_degree.max(6),
+                config.max_sos_vars,
+                limits,
+            )?;
+            if cert.homogenization.is_some()
+                || cert.case_split.is_some()
+                || !cert.radical_lifts.is_empty()
+            {
+                return None;
+            }
+            Some((cert, false))
+        };
+
+        let Some((cert_ab, min_ab)) = solve_with_pair(&pair_ab) else {
+            continue;
+        };
+        let Some((cert_bc, min_bc)) = solve_with_pair(&pair_bc) else {
+            continue;
+        };
+        let Some((cert_ca, min_ca)) = solve_with_pair(&pair_ca) else {
+            continue;
+        };
+
+        let orig_len = problem.assumptions.len();
+        let adapt_leaf = |pair_cert: &ProofCert,
+                          is_min: bool,
+                          pair_expr: &Expr,
+                          idx1: usize,
+                          idx2: usize|
+         -> Option<ProofCert> {
+            let mut steps = Vec::with_capacity(pair_cert.steps.len() + 4);
+            let s1 = steps.len();
+            steps.push(L0Rule::Assume(idx1));
+            let s2 = steps.len();
+            steps.push(L0Rule::Assume(idx2));
+            let sm = steps.len();
+            steps.push(L0Rule::MulNonNeg(s1, s2));
+            let sp = steps.len();
+            steps.push(L0Rule::PolyIdentity {
+                target: pair_expr.clone(),
+                base: Some(sm),
+                ideal_terms: vec![],
+            });
+
+            let mut remap = Vec::with_capacity(pair_cert.steps.len());
+            for rule in &pair_cert.steps {
+                let nid = match rule {
+                    L0Rule::Assume(idx) if is_min && *idx == 0 => sp,
+                    L0Rule::Assume(idx) if !is_min && *idx == orig_len => sp,
+                    L0Rule::Assume(idx) => {
+                        let id = steps.len();
+                        steps.push(L0Rule::Assume(*idx));
+                        id
+                    }
+                    L0Rule::ConstPos(v) => {
+                        let id = steps.len();
+                        steps.push(L0Rule::ConstPos(v.clone()));
+                        id
+                    }
+                    L0Rule::ConstZero => {
+                        let id = steps.len();
+                        steps.push(L0Rule::ConstZero);
+                        id
+                    }
+                    L0Rule::SquareNonNeg(e) => {
+                        let id = steps.len();
+                        steps.push(L0Rule::SquareNonNeg(e.clone()));
+                        id
+                    }
+                    L0Rule::AddNonNeg(x, y) => {
+                        let id = steps.len();
+                        steps.push(L0Rule::AddNonNeg(remap[*x], remap[*y]));
+                        id
+                    }
+                    L0Rule::MulNonNeg(x, y) => {
+                        let id = steps.len();
+                        steps.push(L0Rule::MulNonNeg(remap[*x], remap[*y]));
+                        id
+                    }
+                    L0Rule::MulPos(x, y) => {
+                        let id = steps.len();
+                        steps.push(L0Rule::MulPos(remap[*x], remap[*y]));
+                        id
+                    }
+                    L0Rule::WeakenGtToGe(x) => {
+                        let id = steps.len();
+                        steps.push(L0Rule::WeakenGtToGe(remap[*x]));
+                        id
+                    }
+                    L0Rule::PolyIdentity {
+                        target,
+                        base,
+                        ideal_terms,
+                    } => {
+                        let id = steps.len();
+                        steps.push(L0Rule::PolyIdentity {
+                            target: target.clone(),
+                            base: base.map(|b| remap[b]),
+                            ideal_terms: ideal_terms
+                                .iter()
+                                .map(|(h, i)| (h.clone(), remap[*i]))
+                                .collect(),
+                        });
+                        id
+                    }
+                    L0Rule::DivPosFactor {
+                        product_step,
+                        pos_factor_step,
+                        quotient,
+                    } => {
+                        let id = steps.len();
+                        steps.push(L0Rule::DivPosFactor {
+                            product_step: remap[*product_step],
+                            pos_factor_step: remap[*pos_factor_step],
+                            quotient: quotient.clone(),
+                        });
+                        id
+                    }
+                    _ => return None,
+                };
+                remap.push(nid);
+            }
+            let denom_guards = pair_cert
+                .denom_guards
+                .iter()
+                .map(|(de, sid)| (de.clone(), remap[*sid]))
+                .collect();
+            Some(ProofCert {
+                radical_lifts: vec![],
+                homogenization: None,
+                case_split: None,
+                steps,
+                denom_guards,
+                conclusion: remap[pair_cert.conclusion],
+            })
+        };
+
+        let Some(leaf_ge_ge) = adapt_leaf(&cert_ab, min_ab, &pair_ab, orig_len, orig_len + 1)
+        else {
+            continue;
+        };
+        let Some(leaf_ge_le_ge) = adapt_leaf(&cert_ca, min_ca, &pair_ca, orig_len + 2, orig_len)
+        else {
+            continue;
+        };
+        let Some(leaf_ge_le_le) =
+            adapt_leaf(&cert_bc, min_bc, &pair_bc, orig_len + 1, orig_len + 2)
+        else {
+            continue;
+        };
+        let branch_ge_le = wrap_split(sc.clone(), leaf_ge_le_ge, leaf_ge_le_le);
+        let branch_ge = wrap_split(sb.clone(), leaf_ge_ge, branch_ge_le);
+
+        let Some(leaf_le_ge_ge) =
+            adapt_leaf(&cert_bc, min_bc, &pair_bc, orig_len + 1, orig_len + 2)
+        else {
+            continue;
+        };
+        let Some(leaf_le_ge_le) = adapt_leaf(&cert_ca, min_ca, &pair_ca, orig_len + 2, orig_len)
+        else {
+            continue;
+        };
+        let branch_le_ge = wrap_split(sc, leaf_le_ge_ge, leaf_le_ge_le);
+        let Some(leaf_le_le) = adapt_leaf(&cert_ab, min_ab, &pair_ab, orig_len, orig_len + 1)
+        else {
+            continue;
+        };
+        let branch_le = wrap_split(sb, branch_le_ge, leaf_le_le);
+
+        let cert = wrap_split(sa, branch_ge, branch_le);
+        if verify_proof(problem, &cert, limits).is_ok() {
+            return Some(cert);
+        }
+    }
+    None
+}

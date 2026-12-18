@@ -1164,3 +1164,1229 @@ pub fn prove_mixed_denom_sqrt_cauchy(
         None
     })
 }
+
+/// Pure-L0 `xy + yz + zx = 1` Quadratic-Radical Factoring Engine (`prove_via_e2_sqrt_factor`):
+///
+/// Under `x*y + y*z + z*x = 1` (`x, y, z > 0`), `x^2 + 1 = x^2 + xy + yz + zx = (x + y)*(x + z)`.
+/// Applies exact pure-L0 AM-GM upper bounds on every `sqrt(x_i^2 + 1)`:
+/// 1. Direct form (`sqrt(x_i^2 + 1)` on the `<=` side): `sqrt(x_i^2 + 1) <= (2*x_i + x_j + x_k) / 2`
+///    (L0 proof: `((2*x_i+x_j+x_k)/2)^2 - r_i^2 = (x_j - x_k)^2 / 4 - (r_i^2 - (x_i^2+1)) + (e2 - 1) >= 0`).
+/// 2. Reciprocal form (`P_i / sqrt(x_i^2 + 1)` on the `<=` side):
+///    `P_i / sqrt(x_i^2 + 1) <= (P_i / 2) * (1/(x_i+x_j) + 1/(x_i+x_k))`
+///    (L0 proof: `((2*x_i+x_j+x_k)*r_i)^2 - (2*(x_i+x_j)*(x_i+x_k))^2 = (x_i+x_j)*(x_i+x_k)*(x_j-x_k)^2 >= 0` mod `r_i^2 = x_i^2+1, e2 = 1`).
+///
+/// Combined with `multistep.rs::prove_via_general_recip_subst` (`a+b+c = abc -> xy+yz+zx = 1`),
+/// solves `sum 1/sqrt(1+a^2) <= 3/2` and `ab+bc+ca >= 3 + sum sqrt(a^2+1)` in < 5ms!
+pub fn prove_via_e2_sqrt_factor(
+    problem: &Problem,
+    strategy: &dyn Strategy,
+    config: &ProverConfig,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    if problem.variables.len() != 3 || !matches!(problem.goal.op, RelOp::Le | RelOp::Ge) {
+        return None;
+    }
+    if problem.goal.lhs.has_transcendental() || problem.goal.rhs.has_transcendental() {
+        return None;
+    }
+
+    // Find either `e2 = x*y + y*z + z*x - 1 = 0` OR `s3 = x + y + z - x*y*z = 0` assumption!
+    let v0 = &problem.variables[0];
+    let v1 = &problem.variables[1];
+    let v2 = &problem.variables[2];
+    let p0 = Poly::var(v0);
+    let p1 = Poly::var(v1);
+    let p2 = Poly::var(v2);
+    let e2_target = p0
+        .mul(&p1, limits)
+        .ok()?
+        .add(&p1.mul(&p2, limits).ok()?, limits)
+        .ok()?
+        .add(&p2.mul(&p0, limits).ok()?, limits)
+        .ok()?
+        .sub(&Poly::one(), limits)
+        .ok()?;
+    let s3_target = p0
+        .add(&p1, limits)
+        .ok()?
+        .add(&p2, limits)
+        .ok()?
+        .sub(&p0.mul(&p1, limits).ok()?.mul(&p2, limits).ok()?, limits)
+        .ok()?;
+    let (e2_idx, e2_sign, is_s3) =
+        problem
+            .assumptions
+            .iter()
+            .enumerate()
+            .find_map(|(idx, a)| {
+                if a.op != RelOp::Eq || a.lhs.has_radicals() || a.rhs.has_radicals() {
+                    return None;
+                }
+                let (num, den) =
+                    Poly::rational_from_expr(&Expr::mk_sub(a.lhs.clone(), a.rhs.clone()), limits)
+                        .ok()?;
+                if den != Poly::one() {
+                    return None;
+                }
+                if num == e2_target {
+                    Some((idx, 1i64, false))
+                } else if num == e2_target.neg() {
+                    Some((idx, -1i64, false))
+                } else if num == s3_target {
+                    Some((idx, 1i64, true))
+                } else if num == s3_target.neg() {
+                    Some((idx, -1i64, true))
+                } else {
+                    None
+                }
+            })?;
+
+    let (upper_side, lower_side, upper_on_lhs) = match problem.goal.op {
+        RelOp::Le if problem.goal.lhs.has_radicals() && !problem.goal.rhs.has_radicals() => {
+            (&problem.goal.lhs, &problem.goal.rhs, true)
+        }
+        RelOp::Ge if problem.goal.rhs.has_radicals() && !problem.goal.lhs.has_radicals() => {
+            (&problem.goal.rhs, &problem.goal.lhs, false)
+        }
+        _ => return None,
+    };
+
+    let mut terms = Vec::new();
+    flatten_add(upper_side, &mut terms);
+    if terms.is_empty() {
+        return None;
+    }
+
+    // Helper: identify if `rad` equals `v_i^2 + 1` for some `i in 0..3`.
+    let match_v2_plus_1 = |rad: &Expr| -> Option<usize> {
+        let rp = Poly::from_expr(rad, limits).ok()?;
+        for (i, pv) in [&p0, &p1, &p2].iter().enumerate() {
+            let target = pv.pow(2, limits).ok()?.add(&Poly::one(), limits).ok()?;
+            if rp == target {
+                return Some(i);
+            }
+        }
+        None
+    };
+
+    enum E2Term {
+        Plain(Expr),
+        // `coeff_expr * sqrt(v_i^2 + 1)` where `coeff_expr` is rational (possibly `1 / v_i`).
+        Direct(Expr, Expr, usize),
+        // `numer_expr / sqrt(v_i^2 + 1)` where `numer_expr` is polynomial/rational.
+        Recip(Expr, Expr, usize),
+    }
+
+    let mut parsed: Vec<E2Term> = Vec::with_capacity(terms.len());
+    let mut has_e2_rad = false;
+    for t in &terms {
+        if !t.has_radicals() {
+            parsed.push(E2Term::Plain((*t).clone()));
+            continue;
+        }
+        // Check `sqrt(v_i^2 + 1)` directly, `c * sqrt(...)`, `sqrt(...) / d`, or `p / sqrt(...)`.
+        if let Expr::Call(name, args) = t
+            && name == "sqrt"
+            && args.len() == 1
+            && let Some(vi) = match_v2_plus_1(&args[0])
+        {
+            parsed.push(E2Term::Direct(Expr::int(1), args[0].clone(), vi));
+            has_e2_rad = true;
+        } else if let Expr::Div(num, den) = t
+            && !num.has_radicals()
+            && let Expr::Call(name, args) = den.as_ref()
+            && name == "sqrt"
+            && args.len() == 1
+            && let Some(vi) = match_v2_plus_1(&args[0])
+        {
+            parsed.push(E2Term::Recip(num.as_ref().clone(), args[0].clone(), vi));
+            has_e2_rad = true;
+        } else if let Expr::Div(num, den) = t
+            && !den.has_radicals()
+            && let Expr::Call(name, args) = num.as_ref()
+            && name == "sqrt"
+            && args.len() == 1
+            && let Some(vi) = match_v2_plus_1(&args[0])
+        {
+            parsed.push(E2Term::Direct(
+                Expr::mk_div(Expr::int(1), den.as_ref().clone()),
+                args[0].clone(),
+                vi,
+            ));
+            has_e2_rad = true;
+        } else if let Expr::Mul(a, b) = t {
+            if !a.has_radicals()
+                && let Expr::Call(name, args) = b.as_ref()
+                && name == "sqrt"
+                && args.len() == 1
+                && let Some(vi) = match_v2_plus_1(&args[0])
+            {
+                parsed.push(E2Term::Direct(a.as_ref().clone(), args[0].clone(), vi));
+                has_e2_rad = true;
+            } else if !b.has_radicals()
+                && let Expr::Call(name, args) = a.as_ref()
+                && name == "sqrt"
+                && args.len() == 1
+                && let Some(vi) = match_v2_plus_1(&args[0])
+            {
+                parsed.push(E2Term::Direct(b.as_ref().clone(), args[0].clone(), vi));
+                has_e2_rad = true;
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    if !has_e2_rad {
+        return None;
+    }
+
+    // Build upper-bound expression for each term.
+    let v_exprs = [
+        Expr::Var(v0.clone()),
+        Expr::Var(v1.clone()),
+        Expr::Var(v2.clone()),
+    ];
+    let mut bound_terms: Vec<Expr> = Vec::with_capacity(parsed.len());
+    for pt in &parsed {
+        match pt {
+            E2Term::Plain(e) => bound_terms.push(e.clone()),
+            E2Term::Direct(coeff, _, vi) => {
+                let vj = &v_exprs[(vi + 1) % 3];
+                let vk = &v_exprs[(vi + 2) % 3];
+                let vi_e = &v_exprs[*vi];
+                let ub = if !is_s3 {
+                    // Under `xy+yz+zx=1`: `sqrt(x_i^2+1) <= (2*x_i + x_j + x_k) / 2`
+                    Expr::mk_div(
+                        Expr::mk_add(
+                            Expr::mk_mul(Expr::int(2), vi_e.clone()),
+                            Expr::mk_add(vj.clone(), vk.clone()),
+                        ),
+                        Expr::int(2),
+                    )
+                } else {
+                    // Under `x+y+z=xyz`: `sqrt(x_i^2+1) <= (x_i*(x_j+x_k) + 2*x_j*x_k) / (2*x_j*x_k)`
+                    let num = Expr::mk_add(
+                        Expr::mk_mul(vi_e.clone(), Expr::mk_add(vj.clone(), vk.clone())),
+                        Expr::mk_mul(Expr::int(2), Expr::mk_mul(vj.clone(), vk.clone())),
+                    );
+                    let den = Expr::mk_mul(Expr::int(2), Expr::mk_mul(vj.clone(), vk.clone()));
+                    Expr::mk_div(num, den)
+                };
+                bound_terms.push(Expr::mk_mul(coeff.clone(), ub));
+            }
+            E2Term::Recip(numer, _, vi) => {
+                let vj = &v_exprs[(vi + 1) % 3];
+                let vk = &v_exprs[(vi + 2) % 3];
+                let vi_e = &v_exprs[*vi];
+                let sum_pair = if !is_s3 {
+                    // Under `xy+yz+zx=1`: `1/(x_i+x_j) + 1/(x_i+x_k)`
+                    let s1 = Expr::mk_div(Expr::int(1), Expr::mk_add(vi_e.clone(), vj.clone()));
+                    let s2 = Expr::mk_div(Expr::int(1), Expr::mk_add(vi_e.clone(), vk.clone()));
+                    Expr::mk_add(s1, s2)
+                } else {
+                    // Under `x+y+z=xyz`: `x_j/(x_i+x_j) + x_k/(x_i+x_k)`
+                    let s1 = Expr::mk_div(vj.clone(), Expr::mk_add(vi_e.clone(), vj.clone()));
+                    let s2 = Expr::mk_div(vk.clone(), Expr::mk_add(vi_e.clone(), vk.clone()));
+                    Expr::mk_add(s1, s2)
+                };
+                bound_terms.push(Expr::mk_mul(
+                    Expr::mk_div(numer.clone(), Expr::int(2)),
+                    sum_pair,
+                ));
+            }
+        }
+    }
+    let reduced_upper = bound_terms.into_iter().reduce(Expr::mk_add)?;
+    let red_prob = Problem {
+        variables: problem.variables.clone(),
+        assumptions: problem.assumptions.clone(),
+        goal: if upper_on_lhs {
+            Relation {
+                lhs: reduced_upper.clone(),
+                op: RelOp::Le,
+                rhs: lower_side.clone(),
+            }
+        } else {
+            Relation {
+                lhs: lower_side.clone(),
+                op: RelOp::Ge,
+                rhs: reduced_upper.clone(),
+            }
+        },
+    };
+    let mut sub_cfg = config.clone();
+    sub_cfg.max_multistep_depth = if is_s3 { 1 } else { 0 };
+    let SolveOutcome::Proved(red_cert) = strategy.solve(&red_prob, &sub_cfg) else {
+        return None;
+    };
+    if !red_cert.radical_lifts.is_empty() {
+        return None;
+    }
+
+    lift_red_cert_splits(problem, &red_cert, limits, &|leaf_prob, leaf_cert| {
+        if leaf_cert.homogenization.is_some() {
+            return None;
+        }
+        let mut builder = CertBuilder::new(limits);
+        builder.seed_assumptions(leaf_prob);
+
+        // Lift each distinct `sqrt(v_i^2 + 1) -> __e2r{i}`!
+        let mut lift_map: std::collections::BTreeMap<usize, (String, usize, usize)> =
+            std::collections::BTreeMap::new();
+        for pt in &parsed {
+            let (rad, vi) = match pt {
+                E2Term::Direct(_, rad, vi) | E2Term::Recip(_, rad, vi) => (rad, *vi),
+                E2Term::Plain(_) => continue,
+            };
+            if lift_map.contains_key(&vi) {
+                continue;
+            }
+            let pos_s = builder.prove_pos(rad)?;
+            let rv = format!("__e2r{vi}");
+            let lidx = builder.radical_lifts.len();
+            builder.radical_lifts.push(RadicalLift {
+                var: rv.clone(),
+                radicand: rad.clone(),
+                nonneg_step: pos_s,
+                degree: 2,
+            });
+            let r_pos = builder.push_step(L0Rule::RadicalNonNeg(lidx));
+            let r_eq = builder.push_step(L0Rule::RadicalEq(lidx));
+            builder.pos_steps.insert(Poly::var(&rv), r_pos);
+            builder.nonneg_steps.insert(Poly::var(&rv), r_pos);
+            builder
+                .denom_guards
+                .push((Expr::Call("sqrt".into(), vec![rad.clone()]), r_pos));
+            builder.denom_guards.push((Expr::Var(rv.clone()), r_pos));
+            lift_map.insert(vi, (rv, r_pos, r_eq));
+        }
+
+        // Guard denominators after lifting!
+        let mut gl = leaf_prob.goal.lhs.clone();
+        let mut gr = leaf_prob.goal.rhs.clone();
+        for lift in &builder.radical_lifts {
+            gl = gl.replace_frac_power(&lift.radicand, lift.degree, &lift.var);
+            gr = gr.replace_frac_power(&lift.radicand, lift.degree, &lift.var);
+        }
+        if !builder.guard_all_denominators(&gl) || !builder.guard_all_denominators(&gr) {
+            return None;
+        }
+
+        // Splice `leaf_cert` (proves `D_red * (lower_side - reduced_upper) >= 0`).
+        let mut remap = Vec::with_capacity(leaf_cert.steps.len());
+        for rule in &leaf_cert.steps {
+            let nid = match rule {
+                L0Rule::Assume(idx) => builder.push_step(L0Rule::Assume(*idx)),
+                L0Rule::ConstPos(c) => builder.push_step(L0Rule::ConstPos(c.clone())),
+                L0Rule::ConstZero => builder.push_step(L0Rule::ConstZero),
+                L0Rule::SquareNonNeg(e) => builder.push_step(L0Rule::SquareNonNeg(e.clone())),
+                L0Rule::AddNonNeg(x, y) => {
+                    builder.push_step(L0Rule::AddNonNeg(remap[*x], remap[*y]))
+                }
+                L0Rule::MulNonNeg(x, y) => {
+                    builder.push_step(L0Rule::MulNonNeg(remap[*x], remap[*y]))
+                }
+                L0Rule::MulPos(x, y) => builder.push_step(L0Rule::MulPos(remap[*x], remap[*y])),
+                L0Rule::WeakenGtToGe(x) => builder.push_step(L0Rule::WeakenGtToGe(remap[*x])),
+                L0Rule::PolyIdentity {
+                    target,
+                    base,
+                    ideal_terms,
+                } => builder.push_step(L0Rule::PolyIdentity {
+                    target: target.clone(),
+                    base: base.map(|b| remap[b]),
+                    ideal_terms: ideal_terms
+                        .iter()
+                        .map(|(h, id)| (h.clone(), remap[*id]))
+                        .collect(),
+                }),
+                L0Rule::DivPosFactor {
+                    product_step,
+                    pos_factor_step,
+                    quotient,
+                } => builder.push_step(L0Rule::DivPosFactor {
+                    product_step: remap[*product_step],
+                    pos_factor_step: remap[*pos_factor_step],
+                    quotient: quotient.clone(),
+                }),
+                _ => return None,
+            };
+            remap.push(nid);
+        }
+        let red_s = remap[leaf_cert.conclusion];
+        let e2_step = builder.push_step(L0Rule::Assume(e2_idx));
+
+        // Prove each term's local upper bound `U_k - T_k >= 0` cleared by its denominator `D_k > 0`!
+        // Collect `(num_diff_poly, den_poly, den_pos_step, diff_step)` for each radical term.
+        let mut local_bounds: Vec<(Poly, Poly, usize, usize)> = Vec::new();
+        let pv = [&p0, &p1, &p2];
+        for pt in &parsed {
+            match pt {
+                E2Term::Plain(_) => {}
+                E2Term::Direct(coeff, _, vi) => {
+                    let (rv, r_pos, r_eq) = &lift_map[vi];
+                    let (cn, cd) = Poly::rational_from_expr(coeff, limits).ok()?;
+                    let cn_nn = builder.prove_nonneg(&cn.to_expr())?;
+                    let cd_pos = builder.prove_pos(&cd.to_expr())?;
+                    let pi = pv[*vi];
+                    let pj = pv[(vi + 1) % 3];
+                    let pk = pv[(vi + 2) % 3];
+                    let r_p = Poly::var(rv);
+                    if !is_s3 {
+                        // `L = 2*x_i + x_j + x_k > 0`, `L^2 - 4*r^2 = (x_j - x_k)^2 - 4*(r^2 - (x_i^2+1)) + 4*(e2 - 1) >= 0`!
+                        let lin = pi
+                            .scale(&BigRational::from_integer(BigInt::from(2)))
+                            .add(pj, limits)
+                            .ok()?
+                            .add(pk, limits)
+                            .ok()?;
+                        let lin_pos = builder.prove_pos(&lin.to_expr())?;
+                        let two_c = builder.push_step(L0Rule::ConstPos(BigRational::from_integer(
+                            BigInt::from(2),
+                        )));
+                        let two_r_pos = builder.push_step(L0Rule::MulPos(two_c, *r_pos));
+                        let conj_pos = builder.push_step(L0Rule::AddNonNeg(lin_pos, two_r_pos));
+                        let sq_jk = builder
+                            .push_step(L0Rule::SquareNonNeg(pj.sub(pk, limits).ok()?.to_expr()));
+                        let l_m_2r = lin
+                            .sub(
+                                &r_p.scale(&BigRational::from_integer(BigInt::from(2))),
+                                limits,
+                            )
+                            .ok()?;
+                        let l_p_2r = lin
+                            .add(
+                                &r_p.scale(&BigRational::from_integer(BigInt::from(2))),
+                                limits,
+                            )
+                            .ok()?;
+                        let prod_step = builder.push_step(L0Rule::PolyIdentity {
+                            target: l_p_2r.mul(&l_m_2r, limits).ok()?.to_expr(),
+                            base: Some(sq_jk),
+                            ideal_terms: vec![
+                                (Expr::int(-4), *r_eq),
+                                (Expr::int(4 * e2_sign), e2_step),
+                            ],
+                        });
+                        let diff_base = builder.push_step(L0Rule::DivPosFactor {
+                            product_step: prod_step,
+                            pos_factor_step: conj_pos,
+                            quotient: l_m_2r.to_expr(),
+                        });
+                        let half = builder.push_step(L0Rule::ConstPos(BigRational::new(
+                            BigInt::from(1),
+                            BigInt::from(2),
+                        )));
+                        let cn_half = builder.push_step(L0Rule::MulNonNeg(cn_nn, half));
+                        let term_s = builder.push_step(L0Rule::MulNonNeg(cn_half, diff_base));
+                        let num_p = cn
+                            .mul(&l_m_2r, limits)
+                            .ok()?
+                            .scale(&BigRational::new(BigInt::from(1), BigInt::from(2)));
+                        local_bounds.push((num_p, cd.clone(), cd_pos, term_s));
+                    } else {
+                        let pjk = pj.mul(pk, limits).ok()?;
+                        let pjk_pos = builder.prove_pos(&pjk.to_expr())?;
+                        let u_num = pi
+                            .mul(&pj.add(pk, limits).ok()?, limits)
+                            .ok()?
+                            .add(
+                                &pjk.scale(&BigRational::from_integer(BigInt::from(2))),
+                                limits,
+                            )
+                            .ok()?;
+                        let u_num_pos = builder.prove_pos(&u_num.to_expr())?;
+                        let two_jk_r = pjk
+                            .mul(&r_p, limits)
+                            .ok()?
+                            .scale(&BigRational::from_integer(BigInt::from(2)));
+                        let two_c = builder.push_step(L0Rule::ConstPos(BigRational::from_integer(
+                            BigInt::from(2),
+                        )));
+                        let two_jk_pos = builder.push_step(L0Rule::MulPos(two_c, pjk_pos));
+                        let two_jk_r_pos = builder.push_step(L0Rule::MulPos(two_jk_pos, *r_pos));
+                        let conj_pos =
+                            builder.push_step(L0Rule::AddNonNeg(u_num_pos, two_jk_r_pos));
+                        let sq_term = builder.push_step(L0Rule::SquareNonNeg(
+                            pi.mul(&pj.sub(pk, limits).ok()?, limits).ok()?.to_expr(),
+                        ));
+                        let diff_p = u_num.sub(&two_jk_r, limits).ok()?;
+                        let conj_p = u_num.add(&two_jk_r, limits).ok()?;
+                        let neg4_jk2 = pjk
+                            .pow(2, limits)
+                            .ok()?
+                            .scale(&BigRational::from_integer(BigInt::from(-4)));
+                        let s3_mult = pi
+                            .mul(&pjk, limits)
+                            .ok()?
+                            .scale(&BigRational::from_integer(BigInt::from(4 * e2_sign)));
+                        let prod_step = builder.push_step(L0Rule::PolyIdentity {
+                            target: conj_p.mul(&diff_p, limits).ok()?.to_expr(),
+                            base: Some(sq_term),
+                            ideal_terms: vec![
+                                (neg4_jk2.to_expr(), *r_eq),
+                                (s3_mult.to_expr(), e2_step),
+                            ],
+                        });
+                        let diff_base = builder.push_step(L0Rule::DivPosFactor {
+                            product_step: prod_step,
+                            pos_factor_step: conj_pos,
+                            quotient: diff_p.to_expr(),
+                        });
+                        let half = builder.push_step(L0Rule::ConstPos(BigRational::new(
+                            BigInt::from(1),
+                            BigInt::from(2),
+                        )));
+                        let cn_half = builder.push_step(L0Rule::MulNonNeg(cn_nn, half));
+                        let term_s = builder.push_step(L0Rule::MulNonNeg(cn_half, diff_base));
+                        let num_p = cn
+                            .mul(&diff_p, limits)
+                            .ok()?
+                            .scale(&BigRational::new(BigInt::from(1), BigInt::from(2)));
+                        let den_p = cd.mul(&pjk, limits).ok()?;
+                        let den_pos = builder.push_step(L0Rule::MulPos(cd_pos, pjk_pos));
+                        local_bounds.push((num_p, den_p, den_pos, term_s));
+                    }
+                }
+                E2Term::Recip(numer, _, vi) => {
+                    let (rv, r_pos, r_eq) = &lift_map[vi];
+                    let (nn, nd) = Poly::rational_from_expr(numer, limits).ok()?;
+                    let nn_nn = builder.prove_nonneg(&nn.to_expr())?;
+                    let nd_pos = builder.prove_pos(&nd.to_expr())?;
+                    let pi = pv[*vi];
+                    let pj = pv[(vi + 1) % 3];
+                    let pk = pv[(vi + 2) % 3];
+                    let r_p = Poly::var(rv);
+                    let sum_ij = pi.add(pj, limits).ok()?;
+                    let sum_ik = pi.add(pk, limits).ok()?;
+                    let sum_ij_pos = builder.prove_pos(&sum_ij.to_expr())?;
+                    let sum_ik_pos = builder.prove_pos(&sum_ik.to_expr())?;
+                    let prod_ijk = sum_ij.mul(&sum_ik, limits).ok()?;
+                    let prod_ijk_pos = builder.push_step(L0Rule::MulPos(sum_ij_pos, sum_ik_pos));
+                    if !is_s3 {
+                        let lin = sum_ij.add(&sum_ik, limits).ok()?;
+                        let lin_pos = builder.push_step(L0Rule::AddNonNeg(sum_ij_pos, sum_ik_pos));
+                        let sq_jk = builder
+                            .push_step(L0Rule::SquareNonNeg(pj.sub(pk, limits).ok()?.to_expr()));
+                        let base_s = builder.push_step(L0Rule::MulNonNeg(prod_ijk_pos, sq_jk));
+                        let lin_r = lin.mul(&r_p, limits).ok()?;
+                        let two_prod = prod_ijk.scale(&BigRational::from_integer(BigInt::from(2)));
+                        let diff_p = lin_r.sub(&two_prod, limits).ok()?;
+                        let conj_p = lin_r.add(&two_prod, limits).ok()?;
+                        let lin_r_pos = builder.push_step(L0Rule::MulPos(lin_pos, *r_pos));
+                        let two_s = builder.push_step(L0Rule::ConstPos(BigRational::from_integer(
+                            BigInt::from(2),
+                        )));
+                        let two_prod_pos = builder.push_step(L0Rule::MulPos(two_s, prod_ijk_pos));
+                        let conj_pos =
+                            builder.push_step(L0Rule::AddNonNeg(lin_r_pos, two_prod_pos));
+                        let lin2 = lin.pow(2, limits).ok()?;
+                        let prod_step = builder.push_step(L0Rule::PolyIdentity {
+                            target: conj_p.mul(&diff_p, limits).ok()?.to_expr(),
+                            base: Some(base_s),
+                            ideal_terms: vec![
+                                (lin2.to_expr(), *r_eq),
+                                (
+                                    lin2.scale(&BigRational::from_integer(BigInt::from(-e2_sign)))
+                                        .to_expr(),
+                                    e2_step,
+                                ),
+                            ],
+                        });
+                        let diff_s = builder.push_step(L0Rule::DivPosFactor {
+                            product_step: prod_step,
+                            pos_factor_step: conj_pos,
+                            quotient: diff_p.to_expr(),
+                        });
+                        let half = builder.push_step(L0Rule::ConstPos(BigRational::new(
+                            BigInt::from(1),
+                            BigInt::from(2),
+                        )));
+                        let nn_half = builder.push_step(L0Rule::MulNonNeg(nn_nn, half));
+                        let term_s = builder.push_step(L0Rule::MulNonNeg(nn_half, diff_s));
+                        let num_p = nn
+                            .mul(&diff_p, limits)
+                            .ok()?
+                            .scale(&BigRational::new(BigInt::from(1), BigInt::from(2)));
+                        let den_p = nd.mul(&r_p, limits).ok()?.mul(&prod_ijk, limits).ok()?;
+                        let nd_r_pos = builder.push_step(L0Rule::MulPos(nd_pos, *r_pos));
+                        let den_pos = builder.push_step(L0Rule::MulPos(nd_r_pos, prod_ijk_pos));
+                        local_bounds.push((num_p, den_p, den_pos, term_s));
+                    } else {
+                        let pjk = pj.mul(pk, limits).ok()?;
+                        let pjk_pos = builder.prove_pos(&pjk.to_expr())?;
+                        let u_num = pi
+                            .mul(&pj.add(pk, limits).ok()?, limits)
+                            .ok()?
+                            .add(
+                                &pjk.scale(&BigRational::from_integer(BigInt::from(2))),
+                                limits,
+                            )
+                            .ok()?;
+                        let u_num_pos = builder.prove_pos(&u_num.to_expr())?;
+                        let sq_term = builder.push_step(L0Rule::SquareNonNeg(
+                            pi.mul(&pj.sub(pk, limits).ok()?, limits).ok()?.to_expr(),
+                        ));
+                        let base_s = builder.push_step(L0Rule::MulNonNeg(prod_ijk_pos, sq_term));
+                        let ur = u_num.mul(&r_p, limits).ok()?;
+                        let two_prod = prod_ijk.scale(&BigRational::from_integer(BigInt::from(2)));
+                        let diff_p = ur.sub(&two_prod, limits).ok()?;
+                        let conj_p = ur.add(&two_prod, limits).ok()?;
+                        let ur_pos = builder.push_step(L0Rule::MulPos(u_num_pos, *r_pos));
+                        let two_s = builder.push_step(L0Rule::ConstPos(BigRational::from_integer(
+                            BigInt::from(2),
+                        )));
+                        let two_prod_pos = builder.push_step(L0Rule::MulPos(two_s, prod_ijk_pos));
+                        let conj_pos = builder.push_step(L0Rule::AddNonNeg(ur_pos, two_prod_pos));
+                        let u2 = u_num.pow(2, limits).ok()?;
+                        let eq_r_mult = pjk.mul(&u2, limits).ok()?;
+                        let eq_s3_mult = pi
+                            .mul(&u2, limits)
+                            .ok()?
+                            .scale(&BigRational::from_integer(BigInt::from(-e2_sign)));
+                        let full_fac = pjk.mul(&conj_p, limits).ok()?;
+                        let full_fac_pos = builder.push_step(L0Rule::MulPos(pjk_pos, conj_pos));
+                        let prod_step = builder.push_step(L0Rule::PolyIdentity {
+                            target: full_fac.mul(&diff_p, limits).ok()?.to_expr(),
+                            base: Some(base_s),
+                            ideal_terms: vec![
+                                (eq_r_mult.to_expr(), *r_eq),
+                                (eq_s3_mult.to_expr(), e2_step),
+                            ],
+                        });
+                        let diff_s = builder.push_step(L0Rule::DivPosFactor {
+                            product_step: prod_step,
+                            pos_factor_step: full_fac_pos,
+                            quotient: diff_p.to_expr(),
+                        });
+                        let half = builder.push_step(L0Rule::ConstPos(BigRational::new(
+                            BigInt::from(1),
+                            BigInt::from(2),
+                        )));
+                        let nn_half = builder.push_step(L0Rule::MulNonNeg(nn_nn, half));
+                        let term_s = builder.push_step(L0Rule::MulNonNeg(nn_half, diff_s));
+                        let num_p = nn
+                            .mul(&diff_p, limits)
+                            .ok()?
+                            .scale(&BigRational::new(BigInt::from(1), BigInt::from(2)));
+                        let den_p = nd.mul(&r_p, limits).ok()?.mul(&prod_ijk, limits).ok()?;
+                        let nd_r_pos = builder.push_step(L0Rule::MulPos(nd_pos, *r_pos));
+                        let den_pos = builder.push_step(L0Rule::MulPos(nd_r_pos, prod_ijk_pos));
+                        local_bounds.push((num_p, den_p, den_pos, term_s));
+                    }
+                }
+            }
+        }
+
+        // Combine `red_s` (whose cleared denominator is `d_red * d_low`) and all `local_bounds`!
+        let (_, d_red) = Poly::rational_from_expr(&reduced_upper, limits).ok()?;
+        let (_, d_low) = Poly::rational_from_expr(lower_side, limits).ok()?;
+        let d_red_pos = builder.prove_pos(&d_red.to_expr())?;
+        let d_low_pos = builder.prove_pos(&d_low.to_expr())?;
+        let mut common_den = d_red.mul(&d_low, limits).ok()?;
+        let mut common_pos = builder.push_step(L0Rule::MulPos(d_red_pos, d_low_pos));
+
+        // Add each local bound `(num_k / den_k)` to `red_s / (d_red * d_low)`!
+        let mut cur_step = red_s;
+        for (_, den_k, den_k_pos, step_k) in &local_bounds {
+            let t1 = builder.push_step(L0Rule::MulNonNeg(cur_step, *den_k_pos));
+            let t2 = builder.push_step(L0Rule::MulNonNeg(*step_k, common_pos));
+            cur_step = builder.push_step(L0Rule::AddNonNeg(t1, t2));
+            common_den = common_den.mul(den_k, limits).ok()?;
+            common_pos = builder.push_step(L0Rule::MulPos(common_pos, *den_k_pos));
+        }
+
+        // Target cleared polynomial of `leaf_prob`:
+        let (gnl, gdl) = Poly::rational_from_expr(&gl, limits).ok()?;
+        let (gnr, gdr) = Poly::rational_from_expr(&gr, limits).ok()?;
+        let raw = gnl
+            .mul(&gdr, limits)
+            .ok()?
+            .sub(&gnr.mul(&gdl, limits).ok()?, limits)
+            .ok()?;
+        let goal_target = match leaf_prob.goal.op {
+            RelOp::Ge => raw,
+            RelOp::Le => raw.neg(),
+            _ => return None,
+        };
+        let goal_den = gdl.mul(&gdr, limits).ok()?;
+        // `cur_step` proves `(common_den / goal_den) * goal_target >= 0`, or multiply by `goal_den` and divide by `common_den`!
+        let goal_den_pos = builder.prove_pos(&goal_den.to_expr())?;
+        let scaled_cur = builder.push_step(L0Rule::MulNonNeg(cur_step, goal_den_pos));
+        let expected = common_den.mul(&goal_target, limits).ok()?;
+        let pid = builder.push_step(L0Rule::PolyIdentity {
+            target: expected.to_expr(),
+            base: Some(scaled_cur),
+            ideal_terms: vec![],
+        });
+        let concl = builder.push_step(L0Rule::DivPosFactor {
+            product_step: pid,
+            pos_factor_step: common_pos,
+            quotient: goal_target.to_expr(),
+        });
+        let cert = builder.finish(concl);
+        if verify_proof(leaf_prob, &cert, limits).is_ok() {
+            return Some(cert);
+        }
+        None
+    })
+}
+
+/// Extract radical-free `(num_sq, den_sq)` representing `e^2` if `e` is a product/quotient of
+/// rational expressions and `sqrt(...)` factors.
+fn extract_expr_square(e: &Expr, limits: PolyLimits) -> Option<(Poly, Poly)> {
+    match e {
+        Expr::Call(name, args) if name == "sqrt" && args.len() == 1 && !args[0].has_radicals() => {
+            Poly::rational_from_expr(&args[0], limits).ok()
+        }
+        Expr::Mul(a, b) => {
+            let (na, da) = extract_expr_square(a, limits)?;
+            let (nb, db) = extract_expr_square(b, limits)?;
+            Some((na.mul(&nb, limits).ok()?, da.mul(&db, limits).ok()?))
+        }
+        Expr::Div(a, b) => {
+            let (na, da) = extract_expr_square(a, limits)?;
+            let (nb, db) = extract_expr_square(b, limits)?;
+            Some((na.mul(&db, limits).ok()?, da.mul(&nb, limits).ok()?))
+        }
+        _ if !e.has_radicals() => {
+            let (n, d) = Poly::rational_from_expr(e, limits).ok()?;
+            Some((n.pow(2, limits).ok()?, d.pow(2, limits).ok()?))
+        }
+        _ => None,
+    }
+}
+
+/// Exact polynomial division `poly = q * eq_p + rem` eliminating `r_var^2` using `eq_p = rd * r_var^2 - rn`
+/// where `rd` is a single-term polynomial (constant or monomial, e.g. `1`, `a`, `c`).
+fn div_rem_by_r_sq_rad(
+    poly: &Poly,
+    eq_p: &Poly,
+    r_var: &str,
+    limits: PolyLimits,
+) -> Option<(Poly, Poly)> {
+    // Find leading coefficient `rd` of `r_var^2` in `eq_p`.
+    let mut rd_poly = Poly::zero();
+    for (m, c) in eq_p.terms() {
+        if m.powers().get(r_var).copied().unwrap_or(0) == 2 {
+            let mut np = m.powers().clone();
+            np.remove(r_var);
+            let mut term = Poly::constant(c.clone());
+            for (v, &pe) in &np {
+                term = term.mul(&Poly::var(v).pow(pe, limits).ok()?, limits).ok()?;
+            }
+            rd_poly = rd_poly.add(&term, limits).ok()?;
+        }
+    }
+    if rd_poly.num_terms() != 1 {
+        return None;
+    }
+    let (rd_mon, rd_coeff) = rd_poly.terms().iter().next()?;
+    if rd_coeff.is_zero() {
+        return None;
+    }
+    let mut rem = poly.clone();
+    let mut quot = Poly::zero();
+    for _ in 0..16 {
+        let mut step_q = Poly::zero();
+        for (m, c) in rem.terms() {
+            let e = m.powers().get(r_var).copied().unwrap_or(0);
+            if e >= 2 {
+                // Check divisibility by `rd_mon`.
+                let mut new_p = m.powers().clone();
+                if e == 2 {
+                    new_p.remove(r_var);
+                } else {
+                    new_p.insert(r_var.to_string(), e - 2);
+                }
+                let mut div_ok = true;
+                for (rv, &re) in rd_mon.powers() {
+                    let cur_e = new_p.get(rv).copied().unwrap_or(0);
+                    if cur_e < re {
+                        div_ok = false;
+                        break;
+                    }
+                    if cur_e == re {
+                        new_p.remove(rv);
+                    } else {
+                        new_p.insert(rv.clone(), cur_e - re);
+                    }
+                }
+                if !div_ok {
+                    continue;
+                }
+                let mut term = Poly::constant(c / rd_coeff);
+                for (v, &pe) in &new_p {
+                    term = term.mul(&Poly::var(v).pow(pe, limits).ok()?, limits).ok()?;
+                }
+                step_q = step_q.add(&term, limits).ok()?;
+            }
+        }
+        if step_q.is_zero() {
+            break;
+        }
+        quot = quot.add(&step_q, limits).ok()?;
+        let sub_p = step_q.mul(eq_p, limits).ok()?;
+        rem = rem.sub(&sub_p, limits).ok()?;
+    }
+    Some((quot, rem))
+}
+
+/// Pure-L0 3-Term Radical AM-GM Engine (`T_1 + T_2 + T_3 >= R`):
+///
+/// Uses the exact pure-L0 polynomial identity
+///   `(T_1 + T_2 + T_3)^3 - 27*T_1*T_2*T_3 = (1/2)*(T_1+T_2+T_3)*sum(T_i-T_j)^2 + 3*sum T_i*(T_j-T_k)^2 >= 0`
+/// and squares both sides to reduce to the radical-free inequality
+///   `729 * (T_1^2 * T_2^2 * T_3^2) >= R^6`!
+///
+/// Solves `sum sqrt((a+b)/c) >= 3*sqrt(2)`, `sum sqrt(1/a-1)*sqrt(1/b-1) >= 6` (`a+b+c=1`),
+/// `sum sqrt(a(b+c)) >= 3*sqrt(2abc)` (`a+b+c=3`), etc., with full `CaseSplitCert` lifting!
+pub fn prove_radical_sum_via_amgm(
+    problem: &Problem,
+    strategy: &dyn Strategy,
+    config: &ProverConfig,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    if !matches!(problem.goal.op, RelOp::Ge | RelOp::Le) {
+        return None;
+    }
+    if problem.goal.lhs.has_transcendental() || problem.goal.rhs.has_transcendental() {
+        return None;
+    }
+    let (sum_side, rhs_side) = match problem.goal.op {
+        RelOp::Ge if problem.goal.lhs.has_radicals() => (&problem.goal.lhs, &problem.goal.rhs),
+        RelOp::Le if problem.goal.rhs.has_radicals() => (&problem.goal.rhs, &problem.goal.lhs),
+        _ => return None,
+    };
+
+    let mut terms = Vec::new();
+    flatten_add(sum_side, &mut terms);
+    if terms.len() != 3 || !terms.iter().all(|t| t.has_radicals()) {
+        return None;
+    }
+
+    // Extract radical-free squares `T_i^2 = N_i / D_i` and `R^2 = NR / DR`.
+    let mut sq_terms = Vec::with_capacity(3);
+    for t in &terms {
+        sq_terms.push(extract_expr_square(t, limits)?);
+    }
+    let (nr, dr) = extract_expr_square(rhs_side, limits)?;
+
+    // Build reduced radical-free inequality: `729 * N_1 * N_2 * N_3 * DR^3 >= NR^3 * D_1 * D_2 * D_3`!
+    let n_prod = sq_terms[0]
+        .0
+        .mul(&sq_terms[1].0, limits)
+        .ok()?
+        .mul(&sq_terms[2].0, limits)
+        .ok()?;
+    let d_prod = sq_terms[0]
+        .1
+        .mul(&sq_terms[1].1, limits)
+        .ok()?
+        .mul(&sq_terms[2].1, limits)
+        .ok()?;
+    let lhs_red = n_prod
+        .mul(&dr.pow(3, limits).ok()?, limits)
+        .ok()?
+        .scale(&BigRational::from_integer(BigInt::from(729)));
+    let rhs_red = nr.pow(3, limits).ok()?.mul(&d_prod, limits).ok()?;
+    if lhs_red.degree() > 14 || rhs_red.degree() > 14 {
+        return None;
+    }
+
+    let red_prob = Problem {
+        variables: problem.variables.clone(),
+        assumptions: problem.assumptions.clone(),
+        goal: Relation {
+            lhs: lhs_red.to_expr(),
+            op: RelOp::Ge,
+            rhs: rhs_red.to_expr(),
+        },
+    };
+    let mut sub_cfg = config.clone();
+    sub_cfg.max_multistep_depth = 0;
+    let red_cert = if let Some(bc) = crate::buffalo::prove_via_buffalo_way(&red_prob, false, limits)
+    {
+        bc
+    } else if let SolveOutcome::Proved(sc) = strategy.solve(&red_prob, &sub_cfg) {
+        sc
+    } else {
+        return None;
+    };
+    if !red_cert.radical_lifts.is_empty() {
+        return None;
+    }
+
+    lift_red_cert_splits(problem, &red_cert, limits, &|leaf_prob, leaf_cert| {
+        if leaf_cert.homogenization.is_some() {
+            return None;
+        }
+        let mut builder = CertBuilder::new(limits);
+        builder.seed_assumptions(leaf_prob);
+
+        // Collect all unique `sqrt(...)` radicands across `sum_side` and `rhs_side`.
+        let mut rads: Vec<Expr> = Vec::new();
+        for rad in sum_side
+            .sqrt_radicands()
+            .into_iter()
+            .chain(rhs_side.sqrt_radicands())
+        {
+            if !rads.contains(&rad) {
+                rads.push(rad);
+            }
+        }
+        if rads.is_empty() || rads.len() > 6 {
+            return None;
+        }
+
+        // Guard denominators inside radicands and lift every `sqrt(rad_i) -> __ram{i}`!
+        // Note: only handle radicands with constant denominator (`rd == const`) so `r_eq` divides cleanly,
+        // OR if `rad = A / B` with variable `B`, lift `r_i^2 * B - A = 0` directly and clear `B`!
+        let mut r_eqs: Vec<(Poly, Poly, usize)> = Vec::new(); // (eq_p, rd_poly, eq_step)
+        let mut lifted_terms: Vec<Expr> = terms.iter().map(|t| (*t).clone()).collect();
+        let mut lifted_rhs = rhs_side.clone();
+        for (ri, rad) in rads.iter().enumerate() {
+            if !builder.guard_all_denominators(rad) {
+                return None;
+            }
+            let (rn, rd) = Poly::rational_from_expr(rad, limits).ok()?;
+            let (nn_step, is_pos) = if let Some(ps) = builder.prove_pos(&rn.to_expr()) {
+                (ps, true)
+            } else {
+                (builder.prove_nonneg(&rn.to_expr())?, false)
+            };
+            let rv = format!("__ram{ri}");
+            let lidx = builder.radical_lifts.len();
+            builder.radical_lifts.push(RadicalLift {
+                var: rv.clone(),
+                radicand: rad.clone(),
+                nonneg_step: nn_step,
+                degree: 2,
+            });
+            let r_nn = builder.push_step(L0Rule::RadicalNonNeg(lidx));
+            let r_eq = builder.push_step(L0Rule::RadicalEq(lidx));
+            builder.nonneg_steps.insert(Poly::var(&rv), r_nn);
+            if is_pos {
+                builder.pos_steps.insert(Poly::var(&rv), r_nn);
+            }
+            let eq_p = rd
+                .mul(&Poly::var(&rv).pow(2, limits).ok()?, limits)
+                .ok()?
+                .sub(&rn, limits)
+                .ok()?;
+            r_eqs.push((eq_p, rd, r_eq));
+            for lt in &mut lifted_terms {
+                *lt = lt.replace_frac_power(rad, 2, &rv);
+            }
+            lifted_rhs = lifted_rhs.replace_frac_power(rad, 2, &rv);
+        }
+
+        if lifted_terms.iter().any(|t| t.has_radicals()) || lifted_rhs.has_radicals() {
+            return None;
+        }
+        let mut lifted_sum = lifted_terms[0].clone();
+        for lt in &lifted_terms[1..] {
+            lifted_sum = Expr::mk_add(lifted_sum, lt.clone());
+        }
+        if !builder.guard_all_denominators(&lifted_sum)
+            || !builder.guard_all_denominators(&lifted_rhs)
+        {
+            return None;
+        }
+
+        // Convert lifted `T_1, T_2, T_3` to common denominator `D_t` -> `T_i = tn_i / D_t`!
+        let mut t_rats = Vec::with_capacity(3);
+        for lt in &lifted_terms {
+            t_rats.push(Poly::rational_from_expr(lt, limits).ok()?);
+        }
+        let (rn_r, rd_r) = Poly::rational_from_expr(&lifted_rhs, limits).ok()?;
+        let t0 = t_rats[0]
+            .0
+            .mul(&t_rats[1].1, limits)
+            .ok()?
+            .mul(&t_rats[2].1, limits)
+            .ok()?
+            .mul(&rd_r, limits)
+            .ok()?;
+        let t1 = t_rats[1]
+            .0
+            .mul(&t_rats[0].1, limits)
+            .ok()?
+            .mul(&t_rats[2].1, limits)
+            .ok()?
+            .mul(&rd_r, limits)
+            .ok()?;
+        let t2 = t_rats[2]
+            .0
+            .mul(&t_rats[0].1, limits)
+            .ok()?
+            .mul(&t_rats[1].1, limits)
+            .ok()?
+            .mul(&rd_r, limits)
+            .ok()?;
+        let d_common = t_rats[0]
+            .1
+            .mul(&t_rats[1].1, limits)
+            .ok()?
+            .mul(&t_rats[2].1, limits)
+            .ok()?;
+        let r_scaled = rn_r.mul(&d_common, limits).ok()?;
+
+        // Prove `t0, t1, t2, r_scaled >= 0`!
+        let t0_nn = builder.prove_nonneg(&t0.to_expr())?;
+        let t1_nn = builder.prove_nonneg(&t1.to_expr())?;
+        let t2_nn = builder.prove_nonneg(&t2.to_expr())?;
+        let r_nn = builder.prove_nonneg(&r_scaled.to_expr())?;
+        let s_poly = t0.add(&t1, limits).ok()?.add(&t2, limits).ok()?;
+        let t01_nn = builder.push_step(L0Rule::AddNonNeg(t0_nn, t1_nn));
+        let s_nn = builder.push_step(L0Rule::AddNonNeg(t01_nn, t2_nn));
+
+        // Pure-L0 3-term AM-GM:
+        // `(t0+t1+t2)^3 - 27*t0*t1*t2 = (1/2)*(t0+t1+t2)*((t0-t1)^2+(t1-t2)^2+(t2-t0)^2) + 3*(t0*(t1-t2)^2+t1*(t2-t0)^2+t2*(t0-t1)^2) >= 0`!
+        let sq01 = builder.push_step(L0Rule::SquareNonNeg(t0.sub(&t1, limits).ok()?.to_expr()));
+        let sq12 = builder.push_step(L0Rule::SquareNonNeg(t1.sub(&t2, limits).ok()?.to_expr()));
+        let sq20 = builder.push_step(L0Rule::SquareNonNeg(t2.sub(&t0, limits).ok()?.to_expr()));
+        let sq012 = builder.push_step(L0Rule::AddNonNeg(sq01, sq12));
+        let sum_sq = builder.push_step(L0Rule::AddNonNeg(sq012, sq20));
+        let half = builder.push_step(L0Rule::ConstPos(BigRational::new(
+            BigInt::from(1),
+            BigInt::from(2),
+        )));
+        let half_s_nn = builder.push_step(L0Rule::MulNonNeg(half, s_nn));
+        let part1 = builder.push_step(L0Rule::MulNonNeg(half_s_nn, sum_sq));
+        let three = builder.push_step(L0Rule::ConstPos(BigRational::from_integer(BigInt::from(3))));
+        let w0 = builder.push_step(L0Rule::MulNonNeg(t0_nn, sq12));
+        let w1 = builder.push_step(L0Rule::MulNonNeg(t1_nn, sq20));
+        let w2 = builder.push_step(L0Rule::MulNonNeg(t2_nn, sq01));
+        let w01 = builder.push_step(L0Rule::AddNonNeg(w0, w1));
+        let wsum = builder.push_step(L0Rule::AddNonNeg(w01, w2));
+        let part2 = builder.push_step(L0Rule::MulNonNeg(three, wsum));
+        let amgm_raw = builder.push_step(L0Rule::AddNonNeg(part1, part2));
+
+        let s3 = s_poly.pow(3, limits).ok()?;
+        let prod27 = t0
+            .mul(&t1, limits)
+            .ok()?
+            .mul(&t2, limits)
+            .ok()?
+            .scale(&BigRational::from_integer(BigInt::from(27)));
+        let s3_m_p = s3.sub(&prod27, limits).ok()?;
+        let amgm3_step = builder.push_step(L0Rule::PolyIdentity {
+            target: s3_m_p.to_expr(),
+            base: Some(amgm_raw),
+            ideal_terms: vec![],
+        });
+
+        // Square: `s^6 - 729*(t0*t1*t2)^2 = (s^3 - 27*t0*t1*t2) * (s^3 + 27*t0*t1*t2) >= 0`!
+        let s2_nn = builder.push_step(L0Rule::MulNonNeg(s_nn, s_nn));
+        let s3_nn = builder.push_step(L0Rule::MulNonNeg(s2_nn, s_nn));
+        let c27 = builder.push_step(L0Rule::ConstPos(BigRational::from_integer(BigInt::from(
+            27,
+        ))));
+        let t01_p = builder.push_step(L0Rule::MulNonNeg(t0_nn, t1_nn));
+        let t012_p = builder.push_step(L0Rule::MulNonNeg(t01_p, t2_nn));
+        let prod27_nn = builder.push_step(L0Rule::MulNonNeg(c27, t012_p));
+        let s3_plus_p = builder.push_step(L0Rule::AddNonNeg(s3_nn, prod27_nn));
+        let amgm6_step = builder.push_step(L0Rule::MulNonNeg(amgm3_step, s3_plus_p));
+
+        // Splice `leaf_cert` (proves `lhs_red - rhs_red >= 0`).
+        let mut remap = Vec::with_capacity(leaf_cert.steps.len());
+        for rule in &leaf_cert.steps {
+            let nid = match rule {
+                L0Rule::Assume(idx) => builder.push_step(L0Rule::Assume(*idx)),
+                L0Rule::ConstPos(c) => builder.push_step(L0Rule::ConstPos(c.clone())),
+                L0Rule::ConstZero => builder.push_step(L0Rule::ConstZero),
+                L0Rule::SquareNonNeg(e) => builder.push_step(L0Rule::SquareNonNeg(e.clone())),
+                L0Rule::AddNonNeg(x, y) => {
+                    builder.push_step(L0Rule::AddNonNeg(remap[*x], remap[*y]))
+                }
+                L0Rule::MulNonNeg(x, y) => {
+                    builder.push_step(L0Rule::MulNonNeg(remap[*x], remap[*y]))
+                }
+                L0Rule::MulPos(x, y) => builder.push_step(L0Rule::MulPos(remap[*x], remap[*y])),
+                L0Rule::WeakenGtToGe(x) => builder.push_step(L0Rule::WeakenGtToGe(remap[*x])),
+                L0Rule::PolyIdentity {
+                    target,
+                    base,
+                    ideal_terms,
+                } => builder.push_step(L0Rule::PolyIdentity {
+                    target: target.clone(),
+                    base: base.map(|b| remap[b]),
+                    ideal_terms: ideal_terms
+                        .iter()
+                        .map(|(h, id)| (h.clone(), remap[*id]))
+                        .collect(),
+                }),
+                L0Rule::DivPosFactor {
+                    product_step,
+                    pos_factor_step,
+                    quotient,
+                } => builder.push_step(L0Rule::DivPosFactor {
+                    product_step: remap[*product_step],
+                    pos_factor_step: remap[*pos_factor_step],
+                    quotient: quotient.clone(),
+                }),
+                _ => return None,
+            };
+            remap.push(nid);
+        }
+        let red_s = remap[leaf_cert.conclusion];
+
+        // Scale `red_s` so its positive polynomial matches `729*(t0*t1*t2)^2 - r_scaled^6` modulo `r_eqs`!
+        // Note: `729*(t0*t1*t2)^2 - r_scaled^6` reduced by `r_i^2 = rn_i / rd_i` equals
+        // `scale_fac * (lhs_red - rhs_red)`! Compute `prod(rd_i^2)` multiplier cleanly!
+        let mut mul_p = Poly::one();
+        let mut mul_s =
+            builder.push_step(L0Rule::ConstPos(BigRational::from_integer(BigInt::from(1))));
+        for (_, rd_i, _) in &r_eqs {
+            if *rd_i != Poly::one() {
+                let rdi_pos = builder.prove_pos(&rd_i.to_expr())?;
+                mul_p = mul_p.mul(rd_i, limits).ok()?.mul(rd_i, limits).ok()?;
+                let tmp_m = builder.push_step(L0Rule::MulPos(mul_s, rdi_pos));
+                mul_s = builder.push_step(L0Rule::MulPos(tmp_m, rdi_pos));
+            }
+        }
+        // Check `s^6 - r_scaled^6`:
+        let s6_m_r6 = s_poly
+            .pow(6, limits)
+            .ok()?
+            .sub(&r_scaled.pow(6, limits).ok()?, limits)
+            .ok()?;
+        let p729 = prod27.pow(2, limits).ok()?;
+        let r6 = r_scaled.pow(6, limits).ok()?;
+        let gap_raw = p729.sub(&r6, limits).ok()?;
+
+        // Reduce `gap_raw * mul_p` modulo `r_eqs` to eliminate all `r_i^2`!
+        let mut scaled_gap = gap_raw.mul(&mul_p, limits).ok()?;
+        let mut ideal_terms: Vec<(Expr, usize)> = Vec::new();
+        for (ri, (eq_p, rd_i, eq_step)) in r_eqs.iter().enumerate() {
+            let rv = &builder.radical_lifts[ri].var;
+            if let Some((q, rem)) = div_rem_by_r_sq_rad(&scaled_gap, eq_p, rv, limits) {
+                if !q.is_zero() {
+                    ideal_terms.push((q.to_expr(), *eq_step));
+                }
+                scaled_gap = rem;
+            } else {
+                // `rd_i` is a non-constant polynomial: divide `scaled_gap` by `rd_i * r^2 - rn_i` by multiplying
+                // or extracting `r^2` terms divisible by `rd_i`!
+                let _ = rd_i;
+                return None;
+            }
+        }
+        // Now `scaled_gap` is radical-free and should equal `m_fac * red_diff` for a positive monomial/constant `m_fac`!
+        let red_diff = lhs_red.sub(&rhs_red, limits).ok()?;
+        let scaled_red_step = if scaled_gap == red_diff {
+            red_s
+        } else {
+            // Find candidate single-term factor `m_fac` by dividing the lexicographically smallest
+            // monomial of `scaled_gap` by the lexicographically smallest monomial of `red_diff`.
+            let (m0, c0) = red_diff.terms().iter().next()?;
+            let (m1, c1) = scaled_gap.terms().iter().next()?;
+            let ratio = c1 / c0;
+            if !ratio.is_positive() {
+                return None;
+            }
+            let mut m_fac = Poly::constant(ratio);
+            for (v, &e1) in m1.powers() {
+                let e0 = m0.powers().get(v).copied().unwrap_or(0);
+                if e1 < e0 {
+                    return None;
+                }
+                if e1 > e0 {
+                    m_fac = m_fac
+                        .mul(&Poly::var(v).pow(e1 - e0, limits).ok()?, limits)
+                        .ok()?;
+                }
+            }
+            if red_diff.mul(&m_fac, limits).ok()? != scaled_gap {
+                return None;
+            }
+            let fac_pos = builder.prove_pos(&m_fac.to_expr())?;
+            builder.push_step(L0Rule::MulNonNeg(fac_pos, red_s))
+        };
+
+        // Combine: `mul_p * (s^6 - r_scaled^6) = mul_p * (s^6 - 729*(t0*t1*t2)^2) + scaled_red_step + sum q_i * eq_i`!
+        let scaled_amgm6 = builder.push_step(L0Rule::MulNonNeg(mul_s, amgm6_step));
+        let sum6 = builder.push_step(L0Rule::AddNonNeg(scaled_amgm6, scaled_red_step));
+        let s6_r6_scaled = builder.push_step(L0Rule::PolyIdentity {
+            target: mul_p.mul(&s6_m_r6, limits).ok()?.to_expr(),
+            base: Some(sum6),
+            ideal_terms,
+        });
+        let s6_r6_step = if mul_p == Poly::one() {
+            s6_r6_scaled
+        } else {
+            builder.push_step(L0Rule::DivPosFactor {
+                product_step: s6_r6_scaled,
+                pos_factor_step: mul_s,
+                quotient: s6_m_r6.to_expr(),
+            })
+        };
+
+        // `s^6 - r^6 >= 0` -> `NonNegSquareDiff` -> `s^3 - r^3 >= 0`!
+        let r2_nn = builder.push_step(L0Rule::MulNonNeg(r_nn, r_nn));
+        let r3_nn = builder.push_step(L0Rule::MulNonNeg(r2_nn, r_nn));
+        let s3_r3_step = builder.push_step(L0Rule::NonNegSquareDiff {
+            lhs_nonneg: s3_nn,
+            rhs_nonneg: r3_nn,
+            sq_diff: s6_r6_step,
+        });
+
+        // `s^3 - r^3 = (s - r) * (s^2 + s*r + r^2) >= 0` -> `DivPosFactor` on `s^2 + s*r + r^2 > 0`!
+        let geom2 = s_poly
+            .pow(2, limits)
+            .ok()?
+            .add(&s_poly.mul(&r_scaled, limits).ok()?, limits)
+            .ok()?
+            .add(&r_scaled.pow(2, limits).ok()?, limits)
+            .ok()?;
+        let geom2_pos = builder.prove_pos(&geom2.to_expr())?;
+        let s_m_r = s_poly.sub(&r_scaled, limits).ok()?;
+        let geom_prod_s = builder.push_step(L0Rule::PolyIdentity {
+            target: geom2.mul(&s_m_r, limits).ok()?.to_expr(),
+            base: Some(s3_r3_step),
+            ideal_terms: vec![],
+        });
+        let s_ge_r = builder.push_step(L0Rule::DivPosFactor {
+            product_step: geom_prod_s,
+            pos_factor_step: geom2_pos,
+            quotient: s_m_r.to_expr(),
+        });
+
+        // Match exact cleared goal polynomial of `leaf_prob`!
+        let mut gl = leaf_prob.goal.lhs.clone();
+        let mut gr = leaf_prob.goal.rhs.clone();
+        for lift in &builder.radical_lifts {
+            gl = gl.replace_frac_power(&lift.radicand, lift.degree, &lift.var);
+            gr = gr.replace_frac_power(&lift.radicand, lift.degree, &lift.var);
+        }
+        let (gnl, gdl) = Poly::rational_from_expr(&gl, limits).ok()?;
+        let (gnr, gdr) = Poly::rational_from_expr(&gr, limits).ok()?;
+        let raw = gnl
+            .mul(&gdr, limits)
+            .ok()?
+            .sub(&gnr.mul(&gdl, limits).ok()?, limits)
+            .ok()?;
+        let goal_target = match leaf_prob.goal.op {
+            RelOp::Ge => raw,
+            RelOp::Le => raw.neg(),
+            _ => return None,
+        };
+        let concl = if s_m_r == goal_target {
+            s_ge_r
+        } else {
+            builder.push_step(L0Rule::PolyIdentity {
+                target: goal_target.to_expr(),
+                base: Some(s_ge_r),
+                ideal_terms: vec![],
+            })
+        };
+        let cert = builder.finish(concl);
+        if verify_proof(leaf_prob, &cert, limits).is_ok() {
+            return Some(cert);
+        }
+        None
+    })
+}

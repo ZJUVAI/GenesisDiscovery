@@ -244,6 +244,30 @@ impl Strategy for BaselineStrategy {
         if let Some(cert) = rad_lower::prove_carleman_mixed_root(problem, limits) {
             return SolveOutcome::Proved(cert);
         }
+        if let Some(cert) = rad_lower::prove_cbrt_avg_upper_bound(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = rad_lower::prove_strict_2var_sqrt_amgm(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = rad_lower::prove_holder_e2_ge_3_sqrt(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = casesplit::prove_sphere_cubic_bound(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = casesplit::prove_s3_cubic_sqrt3_bound(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = casesplit::prove_real_s3_quad_sqrt3(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = casesplit::prove_quad_shift_casesplit(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = cauchy::prove_denom_quad_lower_cauchy(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
 
         // Step 3f: ultra-fast (< 1 ms, zero-SDP) pure-L0 Buffalo Way positive-coefficient pass.
         if let Some(cert) = buffalo::prove_via_buffalo_way(problem, false, limits) {

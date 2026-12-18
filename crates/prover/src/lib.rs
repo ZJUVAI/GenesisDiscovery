@@ -12,6 +12,7 @@ pub mod l1_apply;
 pub mod multistep;
 pub mod novel_discover;
 pub mod pcf;
+pub mod rad_lower;
 pub mod sos;
 pub mod strategy;
 pub mod subst;
@@ -195,6 +196,17 @@ impl Strategy for BaselineStrategy {
             return SolveOutcome::Proved(cert);
         }
         if let Some(cert) = holder::prove_via_square_lift(problem, self, config, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = holder::prove_via_sixth_power_lift(problem, self, config, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) =
+            rad_lower::prove_sqrt_sum_via_linear_lower(problem, self, config, limits)
+        {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = rad_lower::prove_via_assump_sqrt_amgm(problem, self, config, limits) {
             return SolveOutcome::Proved(cert);
         }
 

@@ -809,6 +809,148 @@ mod tests {
             },
         );
 
+        // --- 5. 5 Index-Shift / Tail-Extraction PCF Proofs (incl. discovered `e - 2` CF!) ---
+        // Discovered Euler CF: `a(n)=n+1, b(n)=n+1` equals `e - 2 = (1 - 2*y) / y` where `y = e^{-1}`!
+        let e_inv_pcf = Pcf {
+            b0: rat(1, 1),
+            a1: Some(rat(-1, 1)),
+            b1: Some(rat(1, 1)),
+            a: UniPoly::from_i64(&[-1, 1]),
+            b: UniPoly::from_i64(&[-1, 1]),
+        };
+        add(
+            "s3_shift_01_euler_e_minus_2",
+            "shift_gauge",
+            "proved",
+            &["pcf", "shift", "e", "discovered"],
+            PcfGoal::MobiusEquiv {
+                pcf1: pcf(rat(0, 1), &[1, 1], &[1, 1]),
+                pcf2: e_inv_pcf.clone(),
+                alpha: rat(-2, 1),
+                beta: rat(1, 1),
+                gamma: rat(1, 1),
+                delta: rat(0, 1),
+            },
+        );
+        // Tail extraction: `a(n)=n, b(n)=n` equals `1/(e - 1) = y / (1 - y)` where `y = e^{-1}`!
+        add(
+            "s3_shift_02_euler_inv_e_minus_1",
+            "shift_gauge",
+            "proved",
+            &["pcf", "shift", "e"],
+            PcfGoal::MobiusEquiv {
+                pcf1: pcf(rat(0, 1), &[0, 1], &[0, 1]),
+                pcf2: e_inv_pcf,
+                alpha: rat(1, 1),
+                beta: rat(0, 1),
+                gamma: rat(-1, 1),
+                delta: rat(1, 1),
+            },
+        );
+        // 1-step tail of `base_ln2`: `x = a1/(b1 + y)` => `y = (a1 - b1*x)/x` (`a1=1, b1=3`).
+        add(
+            "s3_shift_03_ln2_tail_1",
+            "shift_gauge",
+            "proved",
+            &["pcf", "shift", "ln2"],
+            PcfGoal::MobiusEquiv {
+                pcf1: pcf(rat(0, 1), &[1, 2, 1], &[3, 2]), // (n+1)^2, 2n+3
+                pcf2: base_ln2.clone(),
+                alpha: rat(-3, 1),
+                beta: rat(1, 1),
+                gamma: rat(1, 1),
+                delta: rat(0, 1),
+            },
+        );
+        // 1-step tail of Brouncker `x = 1 + 1/(2 + y)` => `y = (3 - 2*x)/(x - 1)`.
+        add(
+            "s3_shift_04_brouncker_tail_1",
+            "shift_gauge",
+            "proved",
+            &["pcf", "shift", "brouncker", "pi"],
+            PcfGoal::MobiusEquiv {
+                pcf1: pcf(rat(0, 1), &[1, 4, 4], &[2]), // (2n+1)^2, 2
+                pcf2: base_br.clone(),
+                alpha: rat(-2, 1),
+                beta: rat(3, 1),
+                gamma: rat(1, 1),
+                delta: rat(-1, 1),
+            },
+        );
+        // 1-step tail of `sqrt(2)`: `x = 1 + 1/(2 + y)` => `y = x - 1` (self-similar!).
+        add(
+            "s3_shift_05_sqrt2_self_tail",
+            "shift_gauge",
+            "proved",
+            &["pcf", "shift", "quadratic"],
+            PcfGoal::MobiusEquiv {
+                pcf1: pcf(rat(0, 1), &[1], &[2]),
+                pcf2: base_s2,
+                alpha: rat(1, 1),
+                beta: rat(-1, 1),
+                gamma: rat(0, 1),
+                delta: rat(1, 1),
+            },
+        );
+
+        // --- 6. 5 Conservative Matrix Field (CMF) Cocycle Proofs & Soundness Traps ---
+        let p = |s: &str| expr::parse(s).unwrap();
+        // Exact non-commutative, non-triangular CMF from unimodular `G(x,y) = [[1+xy, x], [y, 1]]`:
+        add(
+            "s3_cmf_01_unimodular_exact",
+            "cmf_cocycle",
+            "proved",
+            &["cmf", "cocycle"],
+            PcfGoal::CmfCocycle {
+                mx: [[p("1 + y"), p("1")], [p("-y^2"), p("1 - y")]],
+                my: [[p("1"), p("0")], [p("1"), p("1")]],
+            },
+        );
+        // Exact upper-triangular shift CMF:
+        add(
+            "s3_cmf_02_shift_exact",
+            "cmf_cocycle",
+            "proved",
+            &["cmf", "cocycle"],
+            PcfGoal::CmfCocycle {
+                mx: [[p("1"), p("y")], [p("0"), p("1")]],
+                my: [[p("1"), p("x")], [p("0"), p("1")]],
+            },
+        );
+        // Exact diagonal-rational-free hypergeometric CMF:
+        add(
+            "s3_cmf_03_hypergeom_diag",
+            "cmf_cocycle",
+            "proved",
+            &["cmf", "cocycle"],
+            PcfGoal::CmfCocycle {
+                mx: [[p("x + y"), p("0")], [p("0"), p("x + 1")]],
+                my: [[p("x + y"), p("0")], [p("0"), p("y + 1")]],
+            },
+        );
+        // CMF soundness trap 1: perturbed sign in `mx` (must be Disproved!):
+        add(
+            "s3_cmf_04_trap_bad_sign",
+            "soundness_trap",
+            "disproved",
+            &["trap", "cmf"],
+            PcfGoal::CmfCocycle {
+                mx: [[p("1 + y"), p("1")], [p("y^2"), p("1 - y")]],
+                my: [[p("1"), p("0")], [p("1"), p("1")]],
+            },
+        );
+        // CMF soundness trap 2: non-commuting shift mismatch (must be Disproved!):
+        add(
+            "s3_cmf_05_trap_noncomm",
+            "soundness_trap",
+            "disproved",
+            &["trap", "cmf"],
+            PcfGoal::CmfCocycle {
+                mx: [[p("1"), p("2*y")], [p("0"), p("1")]],
+                my: [[p("1"), p("x")], [p("0"), p("1")]],
+            },
+        );
+
         let mut buf = String::new();
         for item in &items {
             buf.push_str(&serde_json::to_string(item).unwrap());
@@ -821,6 +963,6 @@ mod tests {
             .unwrap()
             .join("benchmarks/suite3_constants.jsonl");
         fs::write(&path, buf).unwrap();
-        assert_eq!(items.len(), 40);
+        assert_eq!(items.len(), 50);
     }
 }

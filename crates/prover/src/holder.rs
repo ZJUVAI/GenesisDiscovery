@@ -189,7 +189,7 @@ fn extract_rhs_sq(other: &Expr) -> Option<(Expr, Option<(Expr, Expr)>)> {
     Some((sq, None))
 }
 
-fn shift_rule(rule: &L0Rule, offset: usize) -> L0Rule {
+pub(crate) fn shift_rule(rule: &L0Rule, offset: usize) -> L0Rule {
     match rule {
         L0Rule::Assume(i) => L0Rule::Assume(*i),
         L0Rule::ConstPos(c) => L0Rule::ConstPos(c.clone()),
@@ -1379,7 +1379,7 @@ pub fn prove_via_square_lift(
     }
 
     lift_case_split_cert(problem, &sq_cert, limits, &|leaf_prob, leaf_cert| {
-        assemble_square_lift_cert(leaf_prob, &sq_prob, leaf_cert, limits)
+        assemble_square_lift_cert(leaf_prob, &sq_prob, leaf_cert, strategy, config, limits)
     })
 }
 
@@ -1387,6 +1387,8 @@ fn assemble_square_lift_cert(
     problem: &Problem,
     sq_prob: &Problem,
     sq_cert: &ProofCert,
+    strategy: &dyn Strategy,
+    config: &ProverConfig,
     limits: PolyLimits,
 ) -> Option<ProofCert> {
     let mut builder = CertBuilder::new(limits);
@@ -1486,10 +1488,48 @@ fn assemble_square_lift_cert(
             RelOp::Le | RelOp::Lt => (&b_poly, &a_poly),
             _ => return None,
         };
-        Some((
-            builder.prove_nonneg(&big_p.to_expr())?,
-            builder.prove_nonneg(&small_p.to_expr())?,
-        ))
+        let big_nn = if let Some(s) = builder.prove_nonneg(&big_p.to_expr()) {
+            s
+        } else if !big_p.to_expr().has_radicals()
+            && !big_p
+                .to_expr()
+                .free_vars()
+                .iter()
+                .any(|v| v.starts_with("__sqr"))
+        {
+            let nn_prob = Problem {
+                variables: problem.variables.clone(),
+                assumptions: problem.assumptions.clone(),
+                goal: Relation {
+                    lhs: big_p.to_expr(),
+                    op: RelOp::Ge,
+                    rhs: Expr::int(0),
+                },
+            };
+            let mut sub_cfg = config.clone();
+            sub_cfg.max_multistep_depth = 0;
+            let SolveOutcome::Proved(nn_cert) = strategy.solve(&nn_prob, &sub_cfg) else {
+                return None;
+            };
+            if nn_cert.case_split.is_some()
+                || nn_cert.homogenization.is_some()
+                || !nn_cert.radical_lifts.is_empty()
+            {
+                return None;
+            }
+            let off2 = builder.steps.len();
+            for (de, sid) in &nn_cert.denom_guards {
+                builder.denom_guards.push((de.clone(), sid + off2));
+            }
+            for rule in &nn_cert.steps {
+                builder.push_step(shift_rule(rule, off2));
+            }
+            nn_cert.conclusion + off2
+        } else {
+            return None;
+        };
+        let small_nn = builder.prove_nonneg(&small_p.to_expr())?;
+        Some((big_nn, small_nn))
     } else {
         None
     };
@@ -1623,8 +1663,8 @@ fn extract_pure_root(e: &Expr) -> Option<(Expr, u32)> {
     match e {
         Expr::Call(name, args) if name == "sqrt" && args.len() == 1 => Some((args[0].clone(), 2)),
         Expr::Pow(base, exp) => {
-            if let Expr::Num(r) = exp.as_ref()
-                && *r == BigRational::new(BigInt::from(1), BigInt::from(3))
+            if let Ok(r) = exp.eval_rational(&std::collections::BTreeMap::new())
+                && r == BigRational::new(BigInt::from(1), BigInt::from(3))
             {
                 return Some((base.as_ref().clone(), 3));
             }
@@ -1668,9 +1708,14 @@ pub fn prove_via_sixth_power_lift(
             rhs: rhs6,
         },
     };
-    let SolveOutcome::Proved(sixth_cert) = strategy.solve(&sixth_prob, config) else {
-        return None;
-    };
+    let sixth_cert =
+        if let Some(bc) = crate::buffalo::prove_via_buffalo_way(&sixth_prob, false, limits) {
+            bc
+        } else if let SolveOutcome::Proved(sc) = strategy.solve(&sixth_prob, config) {
+            sc
+        } else {
+            return None;
+        };
     if !sixth_cert.radical_lifts.is_empty() {
         return None;
     }

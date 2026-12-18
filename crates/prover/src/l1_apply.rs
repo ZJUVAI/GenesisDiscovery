@@ -284,9 +284,8 @@ pub fn prove_radical_sum_via_l1(
     let mut lifted_l = problem.goal.lhs.clone();
     let mut lifted_r = problem.goal.rhs.clone();
     for lift in &builder.radical_lifts {
-        let target = Expr::Call("sqrt".to_string(), vec![lift.radicand.clone()]);
-        lifted_l = lifted_l.replace_subtree(&target, &Expr::Var(lift.var.clone()));
-        lifted_r = lifted_r.replace_subtree(&target, &Expr::Var(lift.var.clone()));
+        lifted_l = lifted_l.replace_frac_power(&lift.radicand, lift.degree, &lift.var);
+        lifted_r = lifted_r.replace_frac_power(&lift.radicand, lift.degree, &lift.var);
     }
     let (nl, dl) = Poly::rational_from_expr(&lifted_l, limits).ok()?;
     let (nr, dr) = Poly::rational_from_expr(&lifted_r, limits).ok()?;
@@ -361,12 +360,13 @@ pub fn prove_recip_radical_sum_via_l1(
     struct RecipTerm {
         numer: Expr,
         radicand: Expr,
+        degree: u32,
         scale_expr: Expr,
         fresh_var: String,
     }
     let mut recip_terms: Vec<RecipTerm> = Vec::new();
     let mut replaced_terms: Vec<Expr> = Vec::new();
-    let mut seen_rads: BTreeMap<Expr, String> = BTreeMap::new();
+    let mut seen_rads: BTreeMap<(Expr, u32), String> = BTreeMap::new();
     let mut lift_counter = 0usize;
 
     for t in &terms {
@@ -374,19 +374,19 @@ pub fn prove_recip_radical_sum_via_l1(
             replaced_terms.push(t.clone());
             continue;
         }
-        let (numer, rad) = extract_div_sqrt(t)?;
+        let (numer, rad, deg) = extract_div_kth_root(t)?;
         let rad_at_sym = rad.eval_rational(&sym_pt).ok()?;
-        let c0 = exact_rational_sqrt(&rad_at_sym)?;
-        // Choose homogeneous scale `C(x)` when `rad` is homogeneous of even degree `2k` and no eq constraint.
+        let c0 = exact_rational_kth_root(&rad_at_sym, deg)?;
+        // Choose homogeneous scale `C(x)` when `rad` is homogeneous of degree `k * deg` and no eq constraint.
         let scale_expr = if !has_eq_assump
             && !sym_sum.is_zero()
             && let Ok(rp) = Poly::from_expr(&rad, limits)
             && let Some(d) = rp.is_homogeneous()
-            && d >= 2
-            && d.is_multiple_of(2)
+            && d >= deg
+            && d.is_multiple_of(deg)
             && let Some(ref vsum) = var_sum_expr
         {
-            let k = d / 2;
+            let k = d / deg;
             let mut sym_pow = BigRational::one();
             for _ in 0..k {
                 sym_pow *= &sym_sum;
@@ -406,26 +406,35 @@ pub fn prove_recip_radical_sum_via_l1(
             Expr::Num(c0)
         };
 
-        let fresh_var = if let Some(existing) = seen_rads.get(&rad) {
+        let fresh_var = if let Some(existing) = seen_rads.get(&(rad.clone(), deg)) {
             existing.clone()
         } else {
             let v = format!("__l1d{lift_counter}");
             lift_counter += 1;
-            seen_rads.insert(rad.clone(), v.clone());
+            seen_rads.insert((rad.clone(), deg), v.clone());
             v
         };
 
-        // Lower bound: `2 * C * P / (A + C^2)`.
-        let c_sq = Expr::mk_mul(scale_expr.clone(), scale_expr.clone());
-        let den_expr = Expr::mk_add(rad.clone(), c_sq);
+        // Lower bound: `deg * C^(deg-1) * P / (A + (deg-1) * C^deg)`.
+        let c_pow_d = Expr::mk_pow(scale_expr.clone(), Expr::int(deg as i64));
+        let c_pow_dm1 = if deg == 2 {
+            scale_expr.clone()
+        } else {
+            Expr::mk_pow(scale_expr.clone(), Expr::int((deg - 1) as i64))
+        };
+        let den_expr = Expr::mk_add(
+            rad.clone(),
+            Expr::mk_mul(Expr::int((deg - 1) as i64), c_pow_d),
+        );
         let num_expr = Expr::mk_mul(
-            Expr::int(2),
-            Expr::mk_mul(scale_expr.clone(), numer.clone()),
+            Expr::int(deg as i64),
+            Expr::mk_mul(c_pow_dm1, numer.clone()),
         );
         replaced_terms.push(Expr::mk_div(num_expr, den_expr));
         recip_terms.push(RecipTerm {
             numer,
             radicand: rad,
+            degree: deg,
             scale_expr,
             fresh_var,
         });
@@ -455,14 +464,23 @@ pub fn prove_recip_radical_sum_via_l1(
         goal: reduced_goal,
     };
 
-    let reduced_cert = prove_inequality_sos(
+    let reduced_cert = crate::cauchy::prove_via_titu_cauchy(
         &reduced_prob,
         max_mult_deg,
         max_sos_deg,
         max_sos_vars,
         limits,
-    )?;
-    if reduced_cert.homogenization.is_some() {
+    )
+    .or_else(|| {
+        prove_inequality_sos(
+            &reduced_prob,
+            max_mult_deg,
+            max_sos_deg,
+            max_sos_vars,
+            limits,
+        )
+    })?;
+    if reduced_cert.homogenization.is_some() || reduced_cert.case_split.is_some() {
         return None;
     }
 
@@ -470,10 +488,10 @@ pub fn prove_recip_radical_sum_via_l1(
     builder.seed_assumptions(problem);
 
     // Lift every radicand with STRICT positivity `A_i > 0` so `r_i > 0`!
-    let mut rad_lift_map: BTreeMap<Expr, (usize, usize, usize)> = BTreeMap::new(); // rad -> (lift_idx, r_pos_step, r_eq_step)
+    let mut rad_lift_map: BTreeMap<(Expr, u32), (usize, usize, usize)> = BTreeMap::new(); // (rad, deg) -> (lift_idx, r_pos_step, r_eq_step)
     let mut seen_order = BTreeSet::new();
     for rt in &recip_terms {
-        if !seen_order.insert(rt.radicand.clone()) {
+        if !seen_order.insert((rt.radicand.clone(), rt.degree)) {
             continue;
         }
         let pos_step = builder.prove_pos(&rt.radicand)?;
@@ -482,7 +500,7 @@ pub fn prove_recip_radical_sum_via_l1(
             var: rt.fresh_var.clone(),
             radicand: rt.radicand.clone(),
             nonneg_step: pos_step,
-            degree: 2,
+            degree: rt.degree,
         });
         let r_pos_step = builder.push_step(L0Rule::RadicalNonNeg(lift_idx));
         let r_eq_step = builder.push_step(L0Rule::RadicalEq(lift_idx));
@@ -492,11 +510,14 @@ pub fn prove_recip_radical_sum_via_l1(
         builder
             .nonneg_steps
             .insert(Poly::var(&rt.fresh_var), r_pos_step);
-        // Guard `sqrt(A_i)` as a denominator!
+        // Guard `A_i^(1/deg)` as a denominator!
         builder
             .denom_guards
             .push((Expr::Var(rt.fresh_var.clone()), r_pos_step));
-        rad_lift_map.insert(rt.radicand.clone(), (lift_idx, r_pos_step, r_eq_step));
+        rad_lift_map.insert(
+            (rt.radicand.clone(), rt.degree),
+            (lift_idx, r_pos_step, r_eq_step),
+        );
     }
 
     if !builder.guard_all_denominators(other_side) {
@@ -510,19 +531,34 @@ pub fn prove_recip_radical_sum_via_l1(
     }
     let reduced_concl = reduced_cert.conclusion + offset;
 
-    // Build `Q_i = A_i + C_i^2 > 0` and `P_i * (Q_i - 2*C_i*r_i) >= 0` for each `RecipTerm`.
+    // Build `Q_i = A_i + (d-1)*C_i^d > 0` and `P_i * (Q_i - d*C_i^(d-1)*r_i) >= 0` for each `RecipTerm`.
     let mut q_polys: Vec<(Poly, usize)> = Vec::new();
     let mut r_pos_steps: Vec<usize> = Vec::new();
     let mut l1_term_steps: Vec<usize> = Vec::new();
     for rt in &recip_terms {
-        let (_, r_pos_step, r_eq_step) = rad_lift_map[&rt.radicand];
+        let (_, r_pos_step, r_eq_step) = rad_lift_map[&(rt.radicand.clone(), rt.degree)];
         r_pos_steps.push(r_pos_step);
-        let c_sq = Expr::mk_mul(rt.scale_expr.clone(), rt.scale_expr.clone());
-        let q_expr = Expr::mk_add(rt.radicand.clone(), c_sq.clone());
+        let d = rt.degree;
+        let c_pow_d = Expr::mk_pow(rt.scale_expr.clone(), Expr::int(d as i64));
+        let c_pow_dm1 = if d == 2 {
+            rt.scale_expr.clone()
+        } else {
+            Expr::mk_pow(rt.scale_expr.clone(), Expr::int((d - 1) as i64))
+        };
+        let q_expr = Expr::mk_add(
+            rt.radicand.clone(),
+            Expr::mk_mul(Expr::int((d - 1) as i64), c_pow_d),
+        );
         let q_poly = Poly::from_expr(&q_expr, limits).ok()?;
         let a_pos = builder.prove_pos(&rt.radicand)?;
-        let c_sq_nn = builder.push_step(L0Rule::SquareNonNeg(rt.scale_expr.clone()));
-        let q_pos = builder.push_step(L0Rule::AddNonNeg(a_pos, c_sq_nn));
+        let c_pos = builder.prove_pos(&rt.scale_expr)?;
+        let mut c_pow_d_pos = c_pos;
+        for _ in 1..d {
+            c_pow_d_pos = builder.push_step(L0Rule::MulPos(c_pow_d_pos, c_pos));
+        }
+        let dm1_step = builder.prove_pos(&Expr::int((d - 1) as i64))?;
+        let dm1_c_pos = builder.push_step(L0Rule::MulPos(dm1_step, c_pow_d_pos));
+        let q_pos = builder.push_step(L0Rule::AddNonNeg(a_pos, dm1_c_pos));
         let q_pos_id = builder.push_step(L0Rule::PolyIdentity {
             target: q_poly.to_expr(),
             base: Some(q_pos),
@@ -530,22 +566,42 @@ pub fn prove_recip_radical_sum_via_l1(
         });
         q_polys.push((q_poly, q_pos_id));
 
-        // Prove `P_i >= 0` and `P_i * ((r_i - C_i)^2 - (r_i^2 - A_i)) >= 0`.
+        // Prove `P_i >= 0` and `P_i * ((r_i - C_i)^2 * sum_{j=0}^{d-2} (j+1)*C_i^j*r_i^(d-2-j) - (r_i^d - A_i)) >= 0`.
         let p_nn = builder.prove_nonneg(&rt.numer)?;
         let sq_step = builder.push_step(L0Rule::SquareNonNeg(Expr::mk_sub(
             Expr::Var(rt.fresh_var.clone()),
             rt.scale_expr.clone(),
         )));
+        let base_step = if d == 2 {
+            sq_step
+        } else {
+            let mut factor_sum: Option<usize> = None;
+            for j in 0..=(d - 2) {
+                let coeff_step = builder.prove_pos(&Expr::int((j + 1) as i64))?;
+                let mut term_step = coeff_step;
+                for _ in 0..j {
+                    term_step = builder.push_step(L0Rule::MulNonNeg(term_step, c_pos));
+                }
+                for _ in 0..(d - 2 - j) {
+                    term_step = builder.push_step(L0Rule::MulNonNeg(term_step, r_pos_step));
+                }
+                factor_sum = Some(match factor_sum {
+                    None => term_step,
+                    Some(prev) => builder.push_step(L0Rule::AddNonNeg(prev, term_step)),
+                });
+            }
+            builder.push_step(L0Rule::MulNonNeg(sq_step, factor_sum?))
+        };
         let inner_target = Expr::mk_sub(
             q_expr,
             Expr::mk_mul(
-                Expr::int(2),
-                Expr::mk_mul(rt.scale_expr.clone(), Expr::Var(rt.fresh_var.clone())),
+                Expr::int(d as i64),
+                Expr::mk_mul(c_pow_dm1, Expr::Var(rt.fresh_var.clone())),
             ),
         );
         let inner_ge = builder.push_step(L0Rule::PolyIdentity {
             target: inner_target,
-            base: Some(sq_step),
+            base: Some(base_step),
             ideal_terms: vec![(Expr::int(-1), r_eq_step)],
         });
         let p_times_inner = builder.push_step(L0Rule::MulNonNeg(p_nn, inner_ge));
@@ -598,9 +654,8 @@ pub fn prove_recip_radical_sum_via_l1(
     let mut lifted_l = problem.goal.lhs.clone();
     let mut lifted_r = problem.goal.rhs.clone();
     for lift in &builder.radical_lifts {
-        let target = Expr::Call("sqrt".to_string(), vec![lift.radicand.clone()]);
-        lifted_l = lifted_l.replace_subtree(&target, &Expr::Var(lift.var.clone()));
-        lifted_r = lifted_r.replace_subtree(&target, &Expr::Var(lift.var.clone()));
+        lifted_l = lifted_l.replace_frac_power(&lift.radicand, lift.degree, &lift.var);
+        lifted_r = lifted_r.replace_frac_power(&lift.radicand, lift.degree, &lift.var);
     }
     let (nl, dl) = Poly::rational_from_expr(&lifted_l, limits).ok()?;
     let (nr, dr) = Poly::rational_from_expr(&lifted_r, limits).ok()?;
@@ -633,6 +688,32 @@ pub fn prove_recip_radical_sum_via_l1(
     None
 }
 
+fn extract_div_kth_root(e: &Expr) -> Option<(Expr, Expr, u32)> {
+    match e {
+        Expr::Div(num, den) if !num.has_radicals() => {
+            if let Expr::Call(name, args) = den.as_ref()
+                && name == "sqrt"
+                && args.len() == 1
+                && !args[0].has_radicals()
+            {
+                return Some((num.as_ref().clone(), args[0].clone(), 2));
+            }
+            if let Expr::Pow(base, exp) = den.as_ref()
+                && !base.has_radicals()
+                && let Ok(r) = exp.eval_rational(&BTreeMap::new())
+                && r.numer() == &BigInt::from(1)
+                && let Ok(d) = u32::try_from(r.denom())
+                && (2..=4).contains(&d)
+            {
+                return Some((num.as_ref().clone(), base.as_ref().clone(), d));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+#[allow(dead_code)]
 fn extract_div_sqrt(e: &Expr) -> Option<(Expr, Expr)> {
     match e {
         Expr::Div(num, den) if !num.has_radicals() => {

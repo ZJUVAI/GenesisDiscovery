@@ -1,6 +1,7 @@
 //! Untrusted baseline prover and Strategy trait (future AI hook).
 //! Every `Proved` or `Disproved` result is independently verified by `verify`.
 
+pub mod amgm;
 pub mod bound_rel;
 pub mod buffalo;
 pub mod casesplit;
@@ -129,6 +130,11 @@ impl Strategy for BaselineStrategy {
             config.max_sos_vars,
             limits,
         ) {
+            return SolveOutcome::Proved(cert);
+        }
+
+        // Step 3b2: ultra-fast zero-SDP pure-L0 factorwise weighted AM-GM (`prod (A_j + B_j) >= C * M`).
+        if let Some(cert) = amgm::prove_via_factor_amgm(problem, limits) {
             return SolveOutcome::Proved(cert);
         }
 

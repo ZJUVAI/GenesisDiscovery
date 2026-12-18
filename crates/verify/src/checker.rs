@@ -725,7 +725,7 @@ fn verify_proof_inner(
                     .radical_lifts
                     .get(*idx)
                     .ok_or(VerifyError::InvalidRadicalLift(*idx))?;
-                if !(2..=6).contains(&lift.degree) {
+                if !(2..=8).contains(&lift.degree) {
                     return Err(VerifyError::InvalidRadicalLift(*idx));
                 }
                 let (rad_n, _rad_d, rad_sign) =
@@ -746,7 +746,7 @@ fn verify_proof_inner(
                     .radical_lifts
                     .get(*idx)
                     .ok_or(VerifyError::InvalidRadicalLift(*idx))?;
-                if !(2..=6).contains(&lift.degree) {
+                if !(2..=8).contains(&lift.degree) {
                     return Err(VerifyError::InvalidRadicalLift(*idx));
                 }
                 let (rad_n, rad_d, rad_sign) =

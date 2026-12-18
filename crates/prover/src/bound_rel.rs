@@ -552,6 +552,16 @@ pub fn solve_bound(
                 continue;
             }
         }
+        // Canonicalize `cand_expr` identically to `bench replay` (rational -> `Expr::Num`,
+        // irrational -> parsed AST) so `solve_bound` and `bench replay` see the exact same AST.
+        let cand_expr = expr::parse(&cand_expr.to_string())
+            .ok()
+            .map(|e| {
+                e.eval_rational(&BTreeMap::new())
+                    .map(Expr::Num)
+                    .unwrap_or(e)
+            })
+            .unwrap_or(cand_expr);
         let mut sub = BTreeMap::new();
         sub.insert("C".to_string(), cand_expr.clone());
         let inst_problem = Problem {

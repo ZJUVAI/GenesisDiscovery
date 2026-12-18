@@ -33,11 +33,7 @@ pub fn prove_via_titu_cauchy(
     ) {
         return None;
     }
-    if problem.goal.lhs.has_transcendental()
-        || problem.goal.rhs.has_transcendental()
-        || problem.goal.lhs.has_radicals()
-        || problem.goal.rhs.has_radicals()
-    {
+    if problem.goal.lhs.has_transcendental() || problem.goal.rhs.has_transcendental() {
         return None;
     }
 
@@ -48,6 +44,9 @@ pub fn prove_via_titu_cauchy(
         RelOp::Le | RelOp::Lt => (&problem.goal.rhs, &problem.goal.lhs, false),
         _ => return None,
     };
+    if sum_side.has_radicals() {
+        return None;
+    }
 
     let mut raw_terms = Vec::new();
     flatten_add(sum_side, &mut raw_terms);
@@ -173,11 +172,7 @@ pub fn prove_via_complement_titu(
     ) {
         return None;
     }
-    if problem.goal.lhs.has_transcendental()
-        || problem.goal.rhs.has_transcendental()
-        || problem.goal.lhs.has_radicals()
-        || problem.goal.rhs.has_radicals()
-    {
+    if problem.goal.lhs.has_transcendental() || problem.goal.rhs.has_transcendental() {
         return None;
     }
 
@@ -187,6 +182,9 @@ pub fn prove_via_complement_titu(
         RelOp::Ge | RelOp::Gt => (&problem.goal.rhs, &problem.goal.lhs),
         _ => return None,
     };
+    if sum_side.has_radicals() {
+        return None;
+    }
 
     let mut raw_terms = Vec::new();
     flatten_add(sum_side, &mut raw_terms);
@@ -303,7 +301,7 @@ fn try_titu_candidate(
             limits,
         )
     })?;
-    if reduced_cert.homogenization.is_some() || !reduced_cert.radical_lifts.is_empty() {
+    if reduced_cert.case_split.is_some() {
         return None;
     }
 
@@ -311,9 +309,15 @@ fn try_titu_candidate(
     let mut builder = CertBuilder::new(limits);
     builder.seed_assumptions(problem);
 
-    if !builder.guard_all_denominators(&problem.goal.lhs)
-        || !builder.guard_all_denominators(&problem.goal.rhs)
-    {
+    // Guard denominators on `sum_side` (and `other_side` if radical-free; radical denominators are guarded by `reduced_cert`).
+    if sum_on_lhs {
+        if !builder.guard_all_denominators(&problem.goal.lhs) {
+            return None;
+        }
+    } else if !builder.guard_all_denominators(&problem.goal.rhs) {
+        return None;
+    }
+    if !other_side.has_radicals() && !builder.guard_all_denominators(other_side) {
         return None;
     }
 
@@ -343,8 +347,12 @@ fn try_titu_candidate(
         ideal_terms: vec![],
     });
 
-    // Prove `d_other > 0` (if `other_side` has a denominator).
-    let (_, d_other) = Poly::rational_from_expr(other_side, limits).ok()?;
+    // Apply any radical lifts from `reduced_cert` to `other_side` so we can get `d_other` cleanly.
+    let mut lifted_other = other_side.clone();
+    for lift in &reduced_cert.radical_lifts {
+        lifted_other = lifted_other.replace_frac_power(&lift.radicand, lift.degree, &lift.var);
+    }
+    let (_, d_other) = Poly::rational_from_expr(&lifted_other, limits).ok()?;
     let d_other_pos = if d_other == Poly::one() {
         None
     } else {
@@ -379,8 +387,27 @@ fn try_titu_candidate(
         titu_total = builder.push_step(L0Rule::MulNonNeg(titu_total, dp));
     }
 
-    // Splice `reduced_cert.steps` into `builder` (offsetting all step references by `offset`).
+    // Splice `reduced_cert.steps`, `radical_lifts`, `denom_guards`, and `homogenization` into `builder`.
     let offset = builder.steps.len();
+    for lift in &reduced_cert.radical_lifts {
+        builder.radical_lifts.push(RadicalLift {
+            var: lift.var.clone(),
+            radicand: lift.radicand.clone(),
+            nonneg_step: lift.nonneg_step + offset,
+            degree: lift.degree,
+        });
+    }
+    for (de, sid) in &reduced_cert.denom_guards {
+        builder.denom_guards.push((de.clone(), sid + offset));
+    }
+    let homogenization = reduced_cert
+        .homogenization
+        .as_ref()
+        .map(|h| verify::Homogenization {
+            scale_sum: h.scale_sum.clone(),
+            pos_sum_step: h.pos_sum_step.map(|s| s + offset),
+            check_origin: h.check_origin,
+        });
     for rule in &reduced_cert.steps {
         builder.push_step(shift_rule(rule, offset));
     }
@@ -404,9 +431,15 @@ fn try_titu_candidate(
         }
     }
 
-    // Compute exact `target_poly` of `problem.goal`.
-    let (nl, dl) = Poly::rational_from_expr(&problem.goal.lhs, limits).ok()?;
-    let (nr, dr) = Poly::rational_from_expr(&problem.goal.rhs, limits).ok()?;
+    // Compute exact `target_poly` of `problem.goal` (after applying any `reduced_cert.radical_lifts`).
+    let mut lifted_lhs = problem.goal.lhs.clone();
+    let mut lifted_rhs = problem.goal.rhs.clone();
+    for lift in &builder.radical_lifts {
+        lifted_lhs = lifted_lhs.replace_frac_power(&lift.radicand, lift.degree, &lift.var);
+        lifted_rhs = lifted_rhs.replace_frac_power(&lift.radicand, lift.degree, &lift.var);
+    }
+    let (nl, dl) = Poly::rational_from_expr(&lifted_lhs, limits).ok()?;
+    let (nr, dr) = Poly::rational_from_expr(&lifted_rhs, limits).ok()?;
     let raw_diff = nl
         .mul(&dr, limits)
         .ok()?
@@ -439,7 +472,8 @@ fn try_titu_candidate(
         pos_factor_step: div_pos,
         quotient: target_poly.to_expr(),
     });
-    let cert = builder.finish(concl);
+    let mut cert = builder.finish(concl);
+    cert.homogenization = homogenization;
     if verify_proof(problem, &cert, limits).is_ok() {
         return Some(cert);
     }

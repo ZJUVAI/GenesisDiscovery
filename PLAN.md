@@ -51,7 +51,7 @@ results/     # Scoreboards and traces (git-ignored)
 | **Suite 0** | `benchmarks/suite0_soundness.jsonl` | 210 | False inequalities/identities, $0/0$ & origin traps (**0% false proof red line**) |
 | **Suite 1** | `benchmarks/suite1_algebraic.jsonl` | 150 | Competition polynomial, symmetric, conditional & rational identities/equivalences |
 | **Suite 2** | `benchmarks/suite2_inequalities.jsonl` | 715 | 50 classic Olympiad seeds + **665 dual-gated IneqMath** (`dev` 44 + `train` 621) |
-| **Suite 3** | `benchmarks/suite3_constants.jsonl` | 40 | Pure-Rust Constants & PCF proofs: soundness traps, quadratics, Euler series, $2\times 2$ MatrixGauge / Bauer-Muir |
+| **Suite 3** | `benchmarks/suite3_constants.jsonl` | 50 | Pure-Rust Constants & PCF proofs: soundness traps, quadratics, Euler series, $2\times 2$ MatrixGauge / Bauer-Muir / shift, CMF cocycles |
 
 Every solved item is saved to `benchmarks/<suite>_solution.jsonl` and independently replayed with
 `cargo run --release -p bench -- replay <file>`.
@@ -79,14 +79,16 @@ and **100% independent `bench replay`** verification.
 | **Iter 10** | `237909e` | **Pure-L0 Titu / Cauchy-Schwarz Engel-form rational sum reduction** (`cauchy.rs`): collapses multi-denominator sums to 1 denominator (`Shapiro 4-var` 1/1, `olympiad` 1/1) | 408 (38.0%) | 215 (32.3%) | 100 | 53 | 118 | 1,217 ms |
 | **Iter 11** | `dea5cbf` | Strict/weighted Titu (`Gt`/`Lt` + variable weights) + **pure-L0 radical Cauchy-Schwarz** ($\sum c_i \sqrt{A_i} \le R$, incl. irrational RHS $\sqrt{B}$) | 410 (38.1%) | 216 (32.5%) | 102 | 53 | 119 | 1,200 ms |
 | **Iter 12** | `d0f37d7` | **Pure-L0 Complement Titu** ($\sum N_i/D_i \le R \iff \sum (D_i-N_i)/D_i \ge k - R$) for upper-bound rational sums (`ineqmath_dev` 12/44 = 27.3%) | 413 (38.4%) | 219 (32.9%) | 104 | 54 | 121 | 1,210 ms |
-| **Iter 13** | `a874dcb` | **Minimal L0 `CaseSplitCert`** (`abs(E)` elimination + WLOG ordering splits) + **exact algebraic irrational `bound` constants** ($\sqrt{d}$, quadratic irrationals, cube roots) | **422 (39.3%)** | **228 (34.3%)** | **109** | **57** | **125** | 1,932 ms |
+| **Iter 13** | `a874dcb` | **Minimal L0 `CaseSplitCert`** (`abs(E)` elimination + WLOG ordering splits) + **exact algebraic irrational `bound` constants** ($\sqrt{d}$, quadratic irrationals, cube roots) | 422 (39.3%) | 228 (34.3%) | 109 | 57 | 125 | 1,932 ms |
+| **Iter 14** | `aa6bf0e` | **Pure-Rust Constants & PCF Engine (`verify::pcf`, `prover::pcf`)**: `ConstantQuadratic`, `EulerDirect`/`EulerViaGauge`, `MatrixGauge` (w/ `shift` & Bauer-Muir), `CmfCocycle`, auto `Numeric -> Proved` discovery upgrade (**Suite 3 = 50/50**) | 422 (39.3%) | 228 (34.3%) | 109 | 57 | 125 | 1,932 ms |
+| **Iter 15** | *(this commit)* | **Generalized symmetric-point Facial Reduction** `(c,...,c)` + per-block reduction + **Titu/Cauchy `HomogUnit` & `RadicalLift` forwarding** + canonical `bound` AST round-trip | **424 (39.4%)** | **230 (34.6%)** | **111** | **58** | **126** | 2,451 ms |
 
-### Current Suite Status (668 / 1,115 Verified Solutions, 100% Independent Replay, 0% False Proofs)
+### Current Suite Status (680 / 1,125 Verified Solutions, 100% Independent Replay, 0% False Proofs)
 - **Suite 0 (Soundness, 210 items)**: **205 / 205** disprovable traps disproved (100%); 5 intentional $0/0$ undefined traps safely `Unknown`; **0 false proofs**.
 - **Suite 1 (Algebraic, 150 items)**: **150 / 150 (100.0% proved!)** (`Equiv` 40/40, `conditional` 34/34, `lagrange` 33/33, `lagrange_interp` 1/1).
-- **Suite 2 (Inequalities, 715 items)**: **273 / 715** verified (`228 / 665 = 34.3%` IneqMath — **$2.5\times$** v0.1 baseline `13.7%`, `dev` 12/44 = 27.3%, `train` 216/621 = 34.8%; 447 remaining `Unknown`: 229 `relation_undetermined`, 116 `bound_not_proved`, 66 `non_sos_or_high_degree`, 30 `radical_not_sos`, 3 `proved_nonstrict_only`, 3 `equality_not_proved`).
-- **Suite 3 (Constants & PCF, 40 items)**: **40 / 40 (100.0% verified!)** — **30 / 30 proved** (`constant_quadratic` 10/10, `euler_series` 10/10, `matrix_gauge` 10/10 incl. degree-3 polynomial Bauer-Muir via exact rational RREF) + **10 / 10 disproved** (`soundness_trap` 10/10 via exact positive-term convergent enclosures), **0 false proofs**, **100% `bench pcf-replay`**, P50 = 3 ms, P95 = 40 ms.
-  - Leak-free `bench pcf-discover` (`library/discovered_pcfs.jsonl`): **30 `proved`** quadratic PCFs + **1 `numeric`** Euler CF ($a(n)=n+1, b(n)=n+1 \approx e - 2$), strictly separated by `EvidenceLevel`.
+- **Suite 2 (Inequalities, 715 items)**: **275 / 715** verified (`230 / 665 = 34.6%` IneqMath — **$2.5\times$** v0.1 baseline `13.7%`, `dev` 12/44 = 27.3%, `train` 218/621 = 35.1%; 445 remaining `Unknown`: 228 `relation_undetermined`, 115 `bound_not_proved`, 66 `non_sos_or_high_degree`, 30 `radical_not_sos`, 3 `proved_nonstrict_only`, 3 `equality_not_proved`).
+- **Suite 3 (Constants & PCF, 50 items)**: **50 / 50 (100.0% verified!)** — **38 / 38 proved** (`constant_quadratic` 10/10, `euler_series` 10/10, `matrix_gauge` 10/10 incl. degree-3 polynomial Bauer-Muir, `shift_gauge` 5/5, `cmf_cocycle` 3/3) + **12 / 12 disproved** (`soundness_trap` 12/12 via exact positive-term enclosures & polynomial CMF checks), **0 false proofs**, **100% `bench pcf-replay`**, P50 = 3 ms, P95 = 41 ms.
+  - Leak-free `bench pcf-discover` (`library/discovered_pcfs.jsonl`): **31 `proved` + 0 `numeric`** — automatically upgraded discovered Euler CF ($a(n)=n+1, b(n)=n+1 = e - 2$) from `Numeric` to `Proved` via `MatrixGauge` (`shift = 2`) against $e^{-1}$.
 
 ### Leak-Free L1 Discovery & Enumeration-Space Control (`library/l1_lemmas.jsonl`)
 - **Explicit Budget (`DiscoveryBudget`)**: caps per-family grammar candidates (`120`) and total library size (`128`), with canonical pre-filtering (pruned **44 / 108 = 40.7%** of raw grammar candidates before numeric/L0 checks), numerical fast-reject (**8 / 108**), and subsumption/size pruning.

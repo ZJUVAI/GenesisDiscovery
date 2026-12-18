@@ -1694,7 +1694,35 @@ pub fn prove_via_abcd_pairwise_collapse(
             rhs: g_uv,
         },
     };
-    let pair_cert = prove_inequality_sos(&pair_prob, 2, 8, 2, limits)?;
+    let pair_cert_opt = prove_inequality_sos(&pair_prob, 2, 8, 2, limits);
+    let (pair_cert, use_uv_assump) = if let Some(c) = pair_cert_opt {
+        (c, false)
+    } else {
+        // Fallback on the cleared polynomial with single product assumption `__pu * __pv > 0`
+        // (eliminates zero-weight `u, v` blocks and avoids unguarded `1 + u` denominators!).
+        let (pnl, pdl) = Poly::rational_from_expr(&pair_prob.goal.lhs, limits).ok()?;
+        let (pnr, pdr) = Poly::rational_from_expr(&pair_prob.goal.rhs, limits).ok()?;
+        let praw = pnl
+            .mul(&pdr, limits)
+            .ok()?
+            .sub(&pnr.mul(&pdl, limits).ok()?, limits)
+            .ok()?;
+        let ptarget = if is_ge_sum { praw } else { praw.neg() };
+        let uv_prob = Problem {
+            variables: vec!["__pu".to_string(), "__pv".to_string()],
+            assumptions: vec![Relation {
+                lhs: Expr::mk_mul(Expr::Var("__pu".to_string()), Expr::Var("__pv".to_string())),
+                op: RelOp::Gt,
+                rhs: Expr::int(0),
+            }],
+            goal: Relation {
+                lhs: ptarget.to_expr(),
+                op: RelOp::Ge,
+                rhs: Expr::int(0),
+            },
+        };
+        (prove_inequality_sos(&uv_prob, 0, 8, 2, limits)?, true)
+    };
     if pair_cert.homogenization.is_some()
         || !pair_cert.radical_lifts.is_empty()
         || pair_cert.case_split.is_some()
@@ -1718,10 +1746,21 @@ pub fn prove_via_abcd_pairwise_collapse(
         let mut sub_map = BTreeMap::new();
         sub_map.insert("__pu".to_string(), Expr::Var(vars[i].clone()));
         sub_map.insert("__pv".to_string(), Expr::Var(vars[j].clone()));
+        let uv_pos = if use_uv_assump {
+            Some(b.push_step(L0Rule::MulPos(v_pos[i], v_pos[j])))
+        } else {
+            None
+        };
         let mut remap = Vec::with_capacity(pair_cert.steps.len());
         for rule in &pair_cert.steps {
             let nid = match rule {
-                L0Rule::Assume(0) => v_pos[i],
+                L0Rule::Assume(0) => {
+                    if let Some(uv) = uv_pos {
+                        uv
+                    } else {
+                        v_pos[i]
+                    }
+                }
                 L0Rule::Assume(1) => v_pos[j],
                 L0Rule::ConstPos(c) => b.push_step(L0Rule::ConstPos(c.clone())),
                 L0Rule::ConstZero => b.push_step(L0Rule::ConstZero),

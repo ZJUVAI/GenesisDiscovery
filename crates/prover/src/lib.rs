@@ -9,6 +9,7 @@ pub mod discover;
 pub mod holder;
 pub mod l1_apply;
 pub mod multistep;
+pub mod novel_discover;
 pub mod pcf;
 pub mod sos;
 pub mod strategy;
@@ -20,6 +21,9 @@ pub use counterexample::find_counterexample;
 pub use discover::{
     DiscoveryBudget, DiscoveryStats, L1Lemma, discover_l1_lemmas, discover_l1_lemmas_with_stats,
     save_l1_lemmas,
+};
+pub use novel_discover::{
+    ParametricCandidate, ParametricDiscoveryBudget, discover_parametric_bounds,
 };
 pub use pcf::{DiscoveredPcf, PcfDiscoveryBudget, PcfSolveOutcome, discover_pcfs, solve_pcf};
 pub use strategy::{BoundOutcome, ProverConfig, RelationOutcome, SolveOutcome, Strategy};

@@ -1,0 +1,20 @@
+[package]
+name = "discover"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+expr.workspace = true
+egraph.workspace = true
+verify.workspace = true
+prover.workspace = true
+num-bigint.workspace = true
+num-rational.workspace = true
+num-traits.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

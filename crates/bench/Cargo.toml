@@ -9,6 +9,7 @@ expr.workspace = true
 egraph.workspace = true
 verify.workspace = true
 prover.workspace = true
+discover.workspace = true
 clap.workspace = true
 flate2.workspace = true
 num-bigint.workspace = true

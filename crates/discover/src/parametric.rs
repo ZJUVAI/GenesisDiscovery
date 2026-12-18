@@ -9,10 +9,10 @@
 //! Every exported candidate strictly separates `EvidenceLevel` (`Proved` vs `Numeric`) and sets
 //! `literature_checked: false` so novelty is never claimed prior to a literature check.
 
-use crate::BaselineStrategy;
-use crate::bound_rel::solve_bound;
-use crate::strategy::ProverConfig;
 use expr::{PolyLimits, parse_relation};
+use prover::BaselineStrategy;
+use prover::bound_rel::solve_bound;
+use prover::strategy::ProverConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use verify::{EvidenceLevel, Problem, ProofCert, verify_proof};

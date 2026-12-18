@@ -357,6 +357,7 @@ impl CertBuilder {
         ProofCert {
             radical_lifts: self.radical_lifts.clone(),
             homogenization: None,
+            case_split: None,
             steps: self.steps.clone(),
             denom_guards: self.denom_guards.clone(),
             conclusion,

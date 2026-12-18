@@ -9,7 +9,7 @@ use crate::strategy::{BoundOutcome, ProverConfig, RelationOutcome, SolveOutcome,
 use expr::{Expr, RelOp, Relation};
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use num_traits::{ToPrimitive, Zero};
+use num_traits::{Signed, ToPrimitive, Zero};
 use std::collections::BTreeMap;
 use verify::{EvidenceLevel, Problem};
 
@@ -268,6 +268,151 @@ fn numerical_opt_bound(problem: &Problem, is_ge: bool) -> Option<f64> {
     best
 }
 
+/// Factor positive `n = s^2 * d` where `d` is square-free (`s >= 1`, `d >= 1`).
+fn square_free_decomp(mut n: i64) -> (i64, i64) {
+    let mut s = 1i64;
+    let mut f = 2i64;
+    while f * f <= n {
+        while n % (f * f) == 0 {
+            n /= f * f;
+            s *= f;
+        }
+        f += 1;
+    }
+    (s, n)
+}
+
+/// Build canonical exact `Expr` for `coeff * sqrt(d)` (`d >= 1`).
+fn build_sqrt_multiple(coeff: BigRational, d: i64) -> Expr {
+    if d == 1 {
+        return Expr::Num(coeff);
+    }
+    let rad = Expr::Call("sqrt".to_string(), vec![Expr::int(d)]);
+    let one = BigRational::from_integer(BigInt::from(1));
+    let neg_one = BigRational::from_integer(BigInt::from(-1));
+    if coeff == one {
+        rad
+    } else if coeff == neg_one {
+        Expr::mk_neg(rad)
+    } else {
+        Expr::mk_mul(Expr::Num(coeff), rad)
+    }
+}
+
+/// General algebraic number recognizer for candidate tight constants (never trusted without `verify`!):
+/// 1. Clean rational `p/q` (`q <= 60`).
+/// 2. Pure square-root multiple `(a/b) * sqrt(d)` via `v^2` snapping (`q <= 64`, `d <= 200`).
+/// 3. Small-height quadratic irrational `(-B ± k*sqrt(d)) / (2A)` solving `A*v^2 + B*v + C = 0`.
+/// 4. Pure cube-root multiple `(p/q)^(1/3)` via `v^3` snapping (`q <= 32`).
+fn snap_algebraic_constants(v: f64) -> Vec<Expr> {
+    if !v.is_finite() {
+        return vec![];
+    }
+    // 1. Clean rational first.
+    if let Some(snapped) = snap_rational(v, 60)
+        && let Some(sf) = snapped.to_f64()
+        && (sf - v).abs() < 1e-6 * (1.0 + v.abs())
+    {
+        return vec![Expr::Num(snapped)];
+    }
+
+    let mut out: Vec<Expr> = Vec::new();
+
+    // 2. Pure square root `r * sqrt(d)` via `v^2`.
+    let v2 = v * v;
+    if v2 > 1e-8
+        && v2 < 1e6
+        && let Some(snapped) = snap_rational(v2, 64)
+        && let Some(sf) = snapped.to_f64()
+        && (sf - v2).abs() < 1e-5 * (1.0 + v2)
+        && let (Some(num), Some(den)) = (snapped.numer().to_i64(), snapped.denom().to_i64())
+        && num > 0
+        && den > 0
+        && let Some(prod) = num.checked_mul(den)
+    {
+        let (s, d) = square_free_decomp(prod);
+        if d > 1 && d <= 200 {
+            let signed_s = if v < 0.0 { -s } else { s };
+            let coeff = BigRational::new(BigInt::from(signed_s), BigInt::from(den));
+            out.push(build_sqrt_multiple(coeff, d));
+        }
+    }
+
+    // 3. Small-height quadratic irrational `A*v^2 + B*v + C = 0`.
+    if out.is_empty() {
+        let mut best_quad: Option<(i64, Expr)> = None;
+        for a in 1..=6i64 {
+            for b in -24..=24i64 {
+                let c_f = -((a as f64) * v2 + (b as f64) * v);
+                if !c_f.is_finite() || c_f.abs() > 36.5 {
+                    continue;
+                }
+                let c = c_f.round() as i64;
+                if c == 0 || c.abs() > 36 {
+                    continue;
+                }
+                let resid = ((a as f64) * v2 + (b as f64) * v + (c as f64)).abs();
+                let scale = 1.0 + (a as f64) * v2 + (b.abs() as f64) * v.abs();
+                if resid >= 1e-5 * scale {
+                    continue;
+                }
+                let disc = b * b - 4 * a * c;
+                if disc <= 1 {
+                    continue;
+                }
+                let (k, d) = square_free_decomp(disc);
+                if d <= 1 || d > 60 {
+                    continue;
+                }
+                let sqrt_d = (d as f64).sqrt();
+                for sign in [-1i64, 1i64] {
+                    let root = (-(b as f64) + ((sign * k) as f64) * sqrt_d) / (2.0 * a as f64);
+                    if (root - v).abs() < 1e-5 * (1.0 + v.abs()) {
+                        let height = a + b.abs() + c.abs();
+                        if best_quad.as_ref().is_none_or(|(h, _)| height < *h) {
+                            let rat_part = BigRational::new(BigInt::from(-b), BigInt::from(2 * a));
+                            let rad_coeff =
+                                BigRational::new(BigInt::from(sign * k), BigInt::from(2 * a));
+                            let expr = if rat_part.is_zero() {
+                                build_sqrt_multiple(rad_coeff, d)
+                            } else if rad_coeff.is_positive() {
+                                Expr::mk_add(Expr::Num(rat_part), build_sqrt_multiple(rad_coeff, d))
+                            } else {
+                                Expr::mk_sub(
+                                    Expr::Num(rat_part),
+                                    build_sqrt_multiple(-rad_coeff, d),
+                                )
+                            };
+                            best_quad = Some((height, expr));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((_, expr)) = best_quad {
+            out.push(expr);
+        }
+    }
+
+    // 4. Pure cube root `(p/q)^(1/3)` via `v^3`.
+    if out.is_empty() && v > 1e-3 {
+        let v3 = v * v * v;
+        if v3 < 1e5
+            && let Some(snapped) = snap_rational(v3, 32)
+            && let Some(sf) = snapped.to_f64()
+            && (sf - v3).abs() < 1e-5 * (1.0 + v3)
+            && snapped.is_positive()
+        {
+            out.push(Expr::mk_pow(
+                Expr::Num(snapped),
+                Expr::Num(BigRational::new(BigInt::from(1), BigInt::from(3))),
+            ));
+        }
+    }
+
+    out
+}
+
 /// Solve a `bound` discovery problem where `goal` has unknown symbol `C` on the RHS
 /// (e.g., `a/(b+c) + b/(c+a) + c/(a+b) >= C`).
 pub fn solve_bound(
@@ -314,7 +459,28 @@ pub fn solve_bound(
         }
     }
 
-    let mut candidates: Vec<(BigRational, Option<BTreeMap<String, BigRational>>)> = Vec::new();
+    type BoundCandidate = (Expr, f64, Option<BTreeMap<String, BigRational>>);
+    let mut candidates: Vec<BoundCandidate> = Vec::new();
+    let push_candidate = |cands: &mut Vec<BoundCandidate>,
+                          expr: Expr,
+                          val: f64,
+                          witness: Option<BTreeMap<String, BigRational>>| {
+        if !val.is_finite() {
+            return;
+        }
+        if let Some(existing) = cands.iter_mut().find(|(_, ev, _)| (*ev - val).abs() < 1e-7) {
+            // Prefer witness-backed or rational candidate if same numerical value.
+            if existing.2.is_none() && witness.is_some() {
+                existing.2 = witness;
+            }
+            if !matches!(existing.0, Expr::Num(_)) && matches!(expr, Expr::Num(_)) {
+                existing.0 = expr;
+            }
+            return;
+        }
+        cands.push((expr, val, witness));
+    };
+
     for raw in trial_points {
         let pt: BTreeMap<String, BigRational> =
             problem.variables.iter().cloned().zip(raw).collect();
@@ -331,39 +497,52 @@ pub fn solve_bound(
                 RelOp::Ne => lv != rv,
             }
         });
-        if feasible
-            && let Ok(c_val) = problem.goal.lhs.eval_rational(&pt)
-            && !candidates.iter().any(|(c, _)| c == &c_val)
+        if !feasible {
+            continue;
+        }
+        if let Ok(c_val) = problem.goal.lhs.eval_rational(&pt)
+            && let Some(cf) = c_val.to_f64()
         {
-            candidates.push((c_val, Some(pt)));
+            push_candidate(&mut candidates, Expr::Num(c_val), cf, Some(pt));
+        } else {
+            // Exact rational eval failed (e.g., `lhs` contains `sqrt(...)`): evaluate in f64 and snap algebraically!
+            let pt_f64: Option<BTreeMap<String, f64>> = pt
+                .iter()
+                .map(|(k, v)| v.to_f64().map(|vf| (k.clone(), vf)))
+                .collect();
+            if let Some(env_f64) = pt_f64
+                && let Some(val_f64) = problem.goal.lhs.eval_f64(&env_f64)
+            {
+                for expr_c in snap_algebraic_constants(val_f64) {
+                    if let Some(cf) = expr_c.eval_f64(&BTreeMap::new()) {
+                        push_candidate(&mut candidates, expr_c, cf, Some(pt.clone()));
+                    }
+                }
+            }
         }
     }
 
-    // Also run multi-start numerical optimizer once to discover tight rational constants not hit by canonical points!
-    // Require tight agreement (< 1e-6) and clean denominator (<= 60) so irrational optima are never falsely snapped.
+    // Also run multi-start numerical optimizer once to discover tight rational or algebraic irrational constants!
     let num_opt = numerical_opt_bound(problem, is_ge);
-    if let Some(opt_v) = num_opt
-        && let Some(snapped) = snap_rational(opt_v, 60)
-        && let Some(sf) = snapped.to_f64()
-        && (sf - opt_v).abs() < 1e-6
-        && !candidates.iter().any(|(c, _)| c == &snapped)
-    {
-        candidates.push((snapped, None));
+    if let Some(opt_v) = num_opt {
+        for expr_c in snap_algebraic_constants(opt_v) {
+            if let Some(cf) = expr_c.eval_f64(&BTreeMap::new()) {
+                push_candidate(&mut candidates, expr_c, cf, None);
+            }
+        }
     }
 
     // Sort so tightest constant (smallest for `>=`, largest for `<=`) is tried first, cap to top 2!
     if is_ge {
-        candidates.sort_by(|a, b| a.0.cmp(&b.0));
+        candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
     } else {
-        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
     }
     candidates.truncate(2);
 
-    for (cand, witness) in candidates {
+    for (cand_expr, cf, witness) in candidates {
         // Guard against proving a loose bound when numerical optimizer found a strictly tighter value!
-        if let Some(opt_v) = num_opt
-            && let Some(cf) = cand.to_f64()
-        {
+        if let Some(opt_v) = num_opt {
             let is_loose = if is_ge {
                 cf < opt_v - 1e-3
             } else {
@@ -374,7 +553,7 @@ pub fn solve_bound(
             }
         }
         let mut sub = BTreeMap::new();
-        sub.insert("C".to_string(), Expr::Num(cand.clone()));
+        sub.insert("C".to_string(), cand_expr.clone());
         let inst_problem = Problem {
             variables: problem.variables.clone(),
             assumptions: problem.assumptions.clone(),
@@ -386,7 +565,7 @@ pub fn solve_bound(
         };
         if let SolveOutcome::Proved(cert) = strategy.solve(&inst_problem, config) {
             return BoundOutcome {
-                constant: Some(cand),
+                constant: Some(cand_expr),
                 proof: Some(cert),
                 witness,
                 evidence: EvidenceLevel::Proved,

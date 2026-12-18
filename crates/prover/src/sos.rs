@@ -1851,6 +1851,7 @@ pub fn prove_inequality_sos(
                 let cert = ProofCert {
                     radical_lifts: builder.radical_lifts.clone(),
                     homogenization: homogenization.clone(),
+                    case_split: None,
                     steps: cert_steps,
                     denom_guards: builder.denom_guards.clone(),
                     conclusion: concl,
@@ -2099,6 +2100,7 @@ pub fn prove_inequality_sos(
                     let cert = ProofCert {
                         radical_lifts: builder.radical_lifts.clone(),
                         homogenization: homogenization.clone(),
+                        case_split: None,
                         steps: cert_steps,
                         denom_guards: builder.denom_guards.clone(),
                         conclusion: concl,
@@ -2190,6 +2192,7 @@ pub fn prove_inequality_sos(
                 let cert = ProofCert {
                     radical_lifts: builder.radical_lifts.clone(),
                     homogenization: homogenization.clone(),
+                    case_split: None,
                     steps: cert_steps,
                     denom_guards: builder.denom_guards.clone(),
                     conclusion,

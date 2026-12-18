@@ -78,12 +78,13 @@ and **100% independent `bench replay`** verification.
 | **Iter 9** | `4232756` | Minimal `PowerRootLift` (`degree: k` in `RadicalLift`) for `^(1/3)`, `^(2/3)`, `^(3/2)`, `^(1/4)` + cube-root cubic conjugate multiplier | 382 (35.5%) | 191 (28.7%) | 95 | 46 | 107 | 1,210 ms |
 | **Iter 10** | `237909e` | **Pure-L0 Titu / Cauchy-Schwarz Engel-form rational sum reduction** (`cauchy.rs`): collapses multi-denominator sums to 1 denominator (`Shapiro 4-var` 1/1, `olympiad` 1/1) | 408 (38.0%) | 215 (32.3%) | 100 | 53 | 118 | 1,217 ms |
 | **Iter 11** | `dea5cbf` | Strict/weighted Titu (`Gt`/`Lt` + variable weights) + **pure-L0 radical Cauchy-Schwarz** ($\sum c_i \sqrt{A_i} \le R$, incl. irrational RHS $\sqrt{B}$) | 410 (38.1%) | 216 (32.5%) | 102 | 53 | 119 | 1,200 ms |
-| **Iter 12** | *(this commit)* | **Pure-L0 Complement Titu** ($\sum N_i/D_i \le R \iff \sum (D_i-N_i)/D_i \ge k - R$) for upper-bound rational sums (`ineqmath_dev` 12/44 = 27.3%) | **413 (38.4%)** | **219 (32.9%)** | **104** | **54** | **121** | 1,210 ms |
+| **Iter 12** | `d0f37d7` | **Pure-L0 Complement Titu** ($\sum N_i/D_i \le R \iff \sum (D_i-N_i)/D_i \ge k - R$) for upper-bound rational sums (`ineqmath_dev` 12/44 = 27.3%) | 413 (38.4%) | 219 (32.9%) | 104 | 54 | 121 | 1,210 ms |
+| **Iter 13** | *(this commit)* | **Minimal L0 `CaseSplitCert`** (`abs(E)` elimination + WLOG ordering splits) + **exact algebraic irrational `bound` constants** ($\sqrt{d}$, quadratic irrationals, cube roots) | **422 (39.3%)** | **228 (34.3%)** | **109** | **57** | **125** | 1,932 ms |
 
-### Current Suite Status (619 / 1,075 Verified Solutions, 100% `bench replay`, 0% False Proofs)
+### Current Suite Status (628 / 1,075 Verified Solutions, 100% `bench replay`, 0% False Proofs)
 - **Suite 0 (Soundness, 210 items)**: **205 / 205** disprovable traps disproved (100%); 5 intentional $0/0$ undefined traps safely `Unknown`; **0 false proofs**.
 - **Suite 1 (Algebraic, 150 items)**: **150 / 150 (100.0% proved!)** (`Equiv` 40/40, `conditional` 34/34, `lagrange` 33/33, `lagrange_interp` 1/1).
-- **Suite 2 (Inequalities, 715 items)**: **264 / 715** verified (`219 / 665 = 32.9%` IneqMath — **$2.4\times$** v0.1 baseline `13.7%`, `dev` 12/44 = 27.3%, `train` 207/621 = 33.3%; 456 remaining `Unknown`: 233 `relation_undetermined`, 119 `bound_not_proved`, 68 `non_sos_or_high_degree`, 30 `radical_not_sos`, 3 `proved_nonstrict_only`, 3 `equality_not_proved`).
+- **Suite 2 (Inequalities, 715 items)**: **273 / 715** verified (`228 / 665 = 34.3%` IneqMath — **$2.5\times$** v0.1 baseline `13.7%`, `dev` 12/44 = 27.3%, `train` 216/621 = 34.8%; 447 remaining `Unknown`: 229 `relation_undetermined`, 116 `bound_not_proved`, 66 `non_sos_or_high_degree`, 30 `radical_not_sos`, 3 `proved_nonstrict_only`, 3 `equality_not_proved`).
 
 ### Leak-Free L1 Discovery & Enumeration-Space Control (`library/l1_lemmas.jsonl`)
 - **Explicit Budget (`DiscoveryBudget`)**: caps per-family grammar candidates (`120`) and total library size (`128`), with canonical pre-filtering (pruned **44 / 108 = 40.7%** of raw grammar candidates before numeric/L0 checks), numerical fast-reject (**8 / 108**), and subsumption/size pruning.
@@ -95,9 +96,8 @@ and **100% independent `bench replay`** verification.
 ## 5. Next Breakthroughs (Phase 2 — Beyond Pure Deterministic SOS)
 
 1. **Minimal L0 Extensions for Remaining Suite 2 Bottlenecks**:
-   - `PowerRootLift` ($r^k - A = 0$ for cube/fractional powers `^(1/3)`, `^(3/2)`: currently 36 unsolved items).
-   - `CaseSplit` ($P \ge 0 \lor -P \ge 0$ for `abs(x)` and WLOG $a \ge b \ge c$ / $u,v,w$ reduction).
-   - Irrational optimal constants in `bound` (e.g., $\sqrt{3}$, $3\sqrt{2}/2$ via radical-lifted constant search).
+   - Multi-point Facial Reduction (e.g. simultaneous `(1,1,1)` + boundary `(1,0,0)` / `(1,1,0)` for IMO 2001 P2 & Motzkin).
+   - Multi-step / chained Cauchy-Schwarz, Hölder, and AM-GM reductions for remaining `radical_not_sos` & `bound_not_proved` items.
 2. **AI-Guided `Strategy` (Solving the Enumeration-Space Ceiling)**:
    - Train/plug MCTS + neural/LLM policy into `prover::Strategy` using `benchmarks/*_solution.jsonl` proof traces to select substitutions, Cauchy-Schwarz/AM-GM decompositions, and multipliers instead of blind grammar enumeration.
 3. **Constants & RCF/PCF Engine (Suite 3)**:

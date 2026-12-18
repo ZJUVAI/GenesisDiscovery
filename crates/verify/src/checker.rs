@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
 const MAX_CERT_STEPS: usize = 50_000;
+const MAX_CASE_SPLIT_DEPTH: usize = 6;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum VerifyError {
@@ -40,6 +41,8 @@ pub enum VerifyError {
     MissingDenomGuard(String),
     #[error("homogenization invalid: {0}")]
     InvalidHomogenization(String),
+    #[error("case split invalid: {0}")]
+    InvalidCaseSplit(String),
     #[error("conclusion step {0} does not match goal")]
     ConclusionMismatch(usize),
     #[error("transcendental expressions are unsupported in L0 verifier")]
@@ -402,11 +405,108 @@ pub fn verify_proof(
     cert: &ProofCert,
     limits: PolyLimits,
 ) -> Result<(), VerifyError> {
-    if cert.steps.len() > MAX_CERT_STEPS {
-        return Err(VerifyError::TooManySteps);
+    let mut total_steps = 0usize;
+    verify_proof_inner(problem, cert, limits, 0, &mut total_steps)
+}
+
+fn substitute_abs_in_relation(rel: &Relation, target_arg: &Expr, replacement: &Expr) -> Relation {
+    Relation {
+        lhs: rel.lhs.replace_abs(target_arg, replacement),
+        op: rel.op,
+        rhs: rel.rhs.replace_abs(target_arg, replacement),
     }
+}
+
+fn verify_proof_inner(
+    problem: &Problem,
+    cert: &ProofCert,
+    limits: PolyLimits,
+    depth: usize,
+    total_steps: &mut usize,
+) -> Result<(), VerifyError> {
     if problem.goal.lhs.has_transcendental() || problem.goal.rhs.has_transcendental() {
         return Err(VerifyError::UnsupportedTranscendental);
+    }
+
+    if let Some(cs) = &cert.case_split {
+        if depth >= MAX_CASE_SPLIT_DEPTH {
+            return Err(VerifyError::InvalidCaseSplit(
+                "maximum case-split depth exceeded".to_string(),
+            ));
+        }
+        if cs.split_expr.has_transcendental()
+            || cs.split_expr.has_abs()
+            || !cs.split_expr.denominators().is_empty()
+        {
+            return Err(VerifyError::InvalidCaseSplit(
+                "split_expr must be a total polynomial without denominators or abs".to_string(),
+            ));
+        }
+        // Verify `split_expr` is a valid polynomial in `problem.variables` (total on R^n).
+        let _ = Poly::from_expr(&cs.split_expr, limits)?;
+        let allowed_vars: BTreeSet<&str> = problem.variables.iter().map(String::as_str).collect();
+        for v in cs.split_expr.free_vars() {
+            if !allowed_vars.contains(v.as_str()) {
+                return Err(VerifyError::InvalidCaseSplit(format!(
+                    "split_expr references unknown variable '{v}'"
+                )));
+            }
+        }
+
+        let neg_split = Expr::mk_neg(cs.split_expr.clone());
+
+        let mut nonneg_assums: Vec<Relation> = problem
+            .assumptions
+            .iter()
+            .map(|a| substitute_abs_in_relation(a, &cs.split_expr, &cs.split_expr))
+            .collect();
+        nonneg_assums.push(Relation {
+            lhs: cs.split_expr.clone(),
+            op: RelOp::Ge,
+            rhs: Expr::int(0),
+        });
+        let nonneg_prob = Problem {
+            variables: problem.variables.clone(),
+            assumptions: nonneg_assums,
+            goal: substitute_abs_in_relation(&problem.goal, &cs.split_expr, &cs.split_expr),
+        };
+
+        let mut nonpos_assums: Vec<Relation> = problem
+            .assumptions
+            .iter()
+            .map(|a| substitute_abs_in_relation(a, &cs.split_expr, &neg_split))
+            .collect();
+        nonpos_assums.push(Relation {
+            lhs: neg_split.clone(),
+            op: RelOp::Ge,
+            rhs: Expr::int(0),
+        });
+        let nonpos_prob = Problem {
+            variables: problem.variables.clone(),
+            assumptions: nonpos_assums,
+            goal: substitute_abs_in_relation(&problem.goal, &cs.split_expr, &neg_split),
+        };
+
+        verify_proof_inner(
+            &nonneg_prob,
+            &cs.nonneg_branch,
+            limits,
+            depth + 1,
+            total_steps,
+        )?;
+        verify_proof_inner(
+            &nonpos_prob,
+            &cs.nonpos_branch,
+            limits,
+            depth + 1,
+            total_steps,
+        )?;
+        return Ok(());
+    }
+
+    *total_steps = total_steps.saturating_add(cert.steps.len());
+    if *total_steps > MAX_CERT_STEPS {
+        return Err(VerifyError::TooManySteps);
     }
 
     // Validate radical lift variable freshness.

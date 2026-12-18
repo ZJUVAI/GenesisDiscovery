@@ -98,6 +98,16 @@ pub enum L0Rule {
     HomogUnit,
 }
 
+/// Ordered-field totality case split: `split_expr >= 0` OR `-split_expr >= 0`.
+/// When `abs(split_expr)` appears in the problem, it is replaced by `split_expr` in
+/// `nonneg_branch` and by `-split_expr` in `nonpos_branch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaseSplitCert {
+    pub split_expr: Expr,
+    pub nonneg_branch: Box<ProofCert>,
+    pub nonpos_branch: Box<ProofCert>,
+}
+
 /// A self-contained L0 DAG proof certificate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProofCert {
@@ -105,11 +115,23 @@ pub struct ProofCert {
     pub radical_lifts: Vec<RadicalLift>,
     #[serde(default)]
     pub homogenization: Option<Homogenization>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_split: Option<Box<CaseSplitCert>>,
     pub steps: Vec<L0Rule>,
     /// Syntactic denominator guards: `(denominator_expr, step_id)` proving `Gt(Q)`, `Gt(-Q)`, or `Ne(Q)`.
     #[serde(default)]
     pub denom_guards: Vec<(Expr, usize)>,
     pub conclusion: usize,
+}
+
+impl ProofCert {
+    pub fn step_count(&self) -> usize {
+        if let Some(cs) = &self.case_split {
+            1 + cs.nonneg_branch.step_count() + cs.nonpos_branch.step_count()
+        } else {
+            self.steps.len()
+        }
+    }
 }
 
 /// An exact rational (or rational-interval) counterexample certificate.

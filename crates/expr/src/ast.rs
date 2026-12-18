@@ -202,6 +202,90 @@ impl Expr {
         }
     }
 
+    pub fn has_abs(&self) -> bool {
+        match self {
+            Self::Num(_) | Self::Var(_) => false,
+            Self::Neg(a) => a.has_abs(),
+            Self::Add(a, b)
+            | Self::Sub(a, b)
+            | Self::Mul(a, b)
+            | Self::Div(a, b)
+            | Self::Pow(a, b) => a.has_abs() || b.has_abs(),
+            Self::Call(name, args) => {
+                (name == "abs" && args.len() == 1) || args.iter().any(Self::has_abs)
+            }
+        }
+    }
+
+    /// Collect all arguments `arg` of `abs(arg)` in innermost-first (post-order) traversal.
+    pub fn abs_args(&self) -> Vec<Expr> {
+        let mut out = Vec::new();
+        self.collect_abs_args(&mut out);
+        out
+    }
+
+    fn collect_abs_args(&self, out: &mut Vec<Expr>) {
+        match self {
+            Self::Num(_) | Self::Var(_) => {}
+            Self::Neg(a) => a.collect_abs_args(out),
+            Self::Add(a, b)
+            | Self::Sub(a, b)
+            | Self::Mul(a, b)
+            | Self::Div(a, b)
+            | Self::Pow(a, b) => {
+                a.collect_abs_args(out);
+                b.collect_abs_args(out);
+            }
+            Self::Call(name, args) => {
+                for a in args {
+                    a.collect_abs_args(out);
+                }
+                if name == "abs" && args.len() == 1 && !out.contains(&args[0]) {
+                    out.push(args[0].clone());
+                }
+            }
+        }
+    }
+
+    /// Replace every `abs(target_arg)` with `replacement` (bottom-up).
+    pub fn replace_abs(&self, target_arg: &Self, replacement: &Self) -> Self {
+        match self {
+            Self::Num(_) | Self::Var(_) => self.clone(),
+            Self::Neg(a) => Self::Neg(Box::new(a.replace_abs(target_arg, replacement))),
+            Self::Add(a, b) => Self::Add(
+                Box::new(a.replace_abs(target_arg, replacement)),
+                Box::new(b.replace_abs(target_arg, replacement)),
+            ),
+            Self::Sub(a, b) => Self::Sub(
+                Box::new(a.replace_abs(target_arg, replacement)),
+                Box::new(b.replace_abs(target_arg, replacement)),
+            ),
+            Self::Mul(a, b) => Self::Mul(
+                Box::new(a.replace_abs(target_arg, replacement)),
+                Box::new(b.replace_abs(target_arg, replacement)),
+            ),
+            Self::Div(a, b) => Self::Div(
+                Box::new(a.replace_abs(target_arg, replacement)),
+                Box::new(b.replace_abs(target_arg, replacement)),
+            ),
+            Self::Pow(a, b) => Self::Pow(
+                Box::new(a.replace_abs(target_arg, replacement)),
+                Box::new(b.replace_abs(target_arg, replacement)),
+            ),
+            Self::Call(name, args) => {
+                let new_args: Vec<Self> = args
+                    .iter()
+                    .map(|a| a.replace_abs(target_arg, replacement))
+                    .collect();
+                if name == "abs" && new_args.len() == 1 && &new_args[0] == target_arg {
+                    replacement.clone()
+                } else {
+                    Self::Call(name.clone(), new_args)
+                }
+            }
+        }
+    }
+
     /// Replace every exact subtree equal to `target` with `replacement`.
     pub fn replace_subtree(&self, target: &Self, replacement: &Self) -> Self {
         if self == target {

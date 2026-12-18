@@ -2,6 +2,7 @@
 //! Every `Proved` or `Disproved` result is independently verified by `verify`.
 
 pub mod bound_rel;
+pub mod casesplit;
 pub mod cauchy;
 pub mod counterexample;
 pub mod discover;
@@ -53,6 +54,11 @@ impl Strategy for BaselineStrategy {
         }
 
         let limits = PolyLimits::default();
+
+        // Step 1b: automatic `abs(E)` elimination via minimal L0 `CaseSplitCert`.
+        if let Some(cert) = casesplit::prove_via_abs_split(problem, self, config, limits, 0) {
+            return SolveOutcome::Proved(cert);
+        }
 
         // Step 2: equality proving via `egraph` / exact polynomial ideal reduction.
         if problem.goal.op == RelOp::Eq {
@@ -149,6 +155,11 @@ impl Strategy for BaselineStrategy {
             config.max_sos_vars,
             limits,
         ) {
+            return SolveOutcome::Proved(cert);
+        }
+
+        // Step 4c: fallback WLOG ordering `CaseSplitCert` for 2-var and 3-var non-SOS inequalities.
+        if let Some(cert) = casesplit::prove_via_wlog_split(problem, config, limits) {
             return SolveOutcome::Proved(cert);
         }
 
@@ -472,6 +483,35 @@ mod tests {
         match BaselineStrategy.solve(&p_comp, &ProverConfig::default()) {
             SolveOutcome::Proved(cert) => verify_proof(&p_comp, &cert, PolyLimits::default())?,
             other => panic!("expected complement Titu inequality to be proved, got {other:?}"),
+        }
+
+        // Irrational optimal constant discovery in `solve_bound`: `sqrt(a)+sqrt(b)+sqrt(c) <= sqrt(3)`!
+        let p_irrat_bound = Problem {
+            variables: vec!["a".into(), "b".into(), "c".into()],
+            assumptions: vec![
+                parse_relation("a >= 0")?,
+                parse_relation("b >= 0")?,
+                parse_relation("c >= 0")?,
+                parse_relation("a + b + c = 1")?,
+            ],
+            goal: parse_relation("sqrt(a) + sqrt(b) + sqrt(c) <= C")?,
+        };
+        let b_res = solve_bound(&p_irrat_bound, &BaselineStrategy, &ProverConfig::default());
+        assert_eq!(b_res.evidence, verify::EvidenceLevel::Proved);
+        assert_eq!(
+            b_res.constant.as_ref().map(ToString::to_string).as_deref(),
+            Some("sqrt(3)")
+        );
+
+        // Pure-L0 `CaseSplitCert` for `abs`: triangle inequality `abs(x + y) <= abs(x) + abs(y)`.
+        let p_abs = Problem {
+            variables: vec!["x".into(), "y".into()],
+            assumptions: vec![],
+            goal: parse_relation("abs(x + y) <= abs(x) + abs(y)")?,
+        };
+        match BaselineStrategy.solve(&p_abs, &ProverConfig::default()) {
+            SolveOutcome::Proved(cert) => verify_proof(&p_abs, &cert, PolyLimits::default())?,
+            other => panic!("expected abs triangle inequality to be proved, got {other:?}"),
         }
         Ok(())
     }

@@ -654,7 +654,11 @@ pub fn solve_bound(
 
     for (cand_expr, cf, witness) in candidates {
         // Guard against proving a loose bound when numerical optimizer found a strictly tighter value!
-        if let Some(opt_v) = num_opt {
+        // Never discard a witness-backed candidate (since a verified feasible witness proves the true
+        // optimum is at least as extreme as `cf`).
+        if witness.is_none()
+            && let Some(opt_v) = num_opt
+        {
             let is_loose = if is_ge {
                 cf < opt_v - 1e-3
             } else {

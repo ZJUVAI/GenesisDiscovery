@@ -268,6 +268,30 @@ impl Strategy for BaselineStrategy {
         if let Some(cert) = cauchy::prove_denom_quad_lower_cauchy(problem, limits) {
             return SolveOutcome::Proved(cert);
         }
+        if let Some(cert) = amgm::prove_s_p_ge_e2_recip_bound(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = amgm::prove_e2_weighted_recip_amgm(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = cauchy::prove_recip_sum_ge_1_cauchy(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = cauchy::prove_shifted_weighted_nesbitt(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = cauchy::prove_4var_cyclic_cubic_denom(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = rad_lower::prove_unit_sum_xy_sqrt_third(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = rad_lower::prove_sqrt_sum_xy_lower(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = rad_lower::prove_sqrt_pair_sum_ge(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
 
         // Step 3f: ultra-fast (< 1 ms, zero-SDP) pure-L0 Buffalo Way positive-coefficient pass.
         if let Some(cert) = buffalo::prove_via_buffalo_way(problem, false, limits) {

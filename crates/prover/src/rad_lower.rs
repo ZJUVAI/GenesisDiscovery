@@ -902,11 +902,6 @@ pub fn prove_mixed_denom_sqrt_cauchy(
         }
         let mut builder = CertBuilder::new(limits);
         builder.seed_assumptions(leaf_prob);
-        if !builder.guard_all_denominators(&leaf_prob.goal.lhs)
-            || !builder.guard_all_denominators(&leaf_prob.goal.rhs)
-        {
-            return None;
-        }
 
         // Replay `leaf_red` first (which lifts `sqrt(Y_i * Z_i)` and proves `red_prob`!).
         let mut lift_remap = Vec::with_capacity(leaf_red.radical_lifts.len());
@@ -1124,12 +1119,20 @@ pub fn prove_mixed_denom_sqrt_cauchy(
         }
         let _ = prod_orig_s;
 
-        // Compute `leaf_prob`'s lifted target polynomial and divide out `prod_red_p > 0`!
+        // Register lifted denominator guards `(Q_i + big_r) > 0` for `verify_proof`!
         let mut gl = leaf_prob.goal.lhs.clone();
         let mut gr = leaf_prob.goal.rhs.clone();
         for lift in &builder.radical_lifts {
             gl = gl.replace_frac_power(&lift.radicand, lift.degree, &lift.var);
             gr = gr.replace_frac_power(&lift.radicand, lift.degree, &lift.var);
+        }
+        for (dp, &ds) in orig_den_polys.iter().zip(orig_den_pos.iter()) {
+            builder.pos_steps.insert(dp.clone(), ds);
+            builder.nonneg_steps.insert(dp.clone(), ds);
+            builder.nz_steps.insert(dp.clone(), ds);
+        }
+        if !builder.guard_all_denominators(&gl) || !builder.guard_all_denominators(&gr) {
+            return None;
         }
         let (gnl, gdl) = Poly::rational_from_expr(&gl, limits).ok()?;
         let (gnr, gdr) = Poly::rational_from_expr(&gr, limits).ok()?;

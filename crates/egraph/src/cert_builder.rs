@@ -88,6 +88,69 @@ impl CertBuilder {
                 }
             }
         }
+
+        // Second pass: seed rational assumptions (e.g., `a+b+c <= 3/2`, `1/a+1/b+1/c = 1`,
+        // `a+b+c >= 1/a+1/b+1/c`) after guarding every denominator strictly positive!
+        for (idx, a) in problem.assumptions.iter().enumerate() {
+            if (a.lhs.denominators().is_empty() && a.rhs.denominators().is_empty())
+                || a.lhs.has_radicals()
+                || a.rhs.has_radicals()
+                || a.lhs.has_transcendental()
+                || a.rhs.has_transcendental()
+            {
+                continue;
+            }
+            if !self.guard_all_denominators(&a.lhs) || !self.guard_all_denominators(&a.rhs) {
+                continue;
+            }
+            let (Ok((n1, d1)), Ok((n2, d2))) = (
+                Poly::rational_from_expr(&a.lhs, self.limits),
+                Poly::rational_from_expr(&a.rhs, self.limits),
+            ) else {
+                continue;
+            };
+            // Verify both cleared denominators are strictly positive so inequality signs never flip.
+            if (d1 != Poly::one() && self.prove_pos(&d1.to_expr()).is_none())
+                || (d2 != Poly::one() && self.prove_pos(&d2.to_expr()).is_none())
+            {
+                continue;
+            }
+            let Ok(lhs_c) = n1.mul(&d2, self.limits) else {
+                continue;
+            };
+            let Ok(rhs_c) = n2.mul(&d1, self.limits) else {
+                continue;
+            };
+            let Ok(diff) = lhs_c.sub(&rhs_c, self.limits) else {
+                continue;
+            };
+            let step = self.push_step(L0Rule::Assume(idx));
+            match a.op {
+                RelOp::Gt => {
+                    self.pos_steps.entry(diff.clone()).or_insert(step);
+                    self.nonneg_steps.entry(diff.clone()).or_insert(step);
+                    self.nz_steps.entry(diff).or_insert(step);
+                }
+                RelOp::Ge => {
+                    self.nonneg_steps.entry(diff).or_insert(step);
+                }
+                RelOp::Lt => {
+                    let neg = diff.neg();
+                    self.pos_steps.entry(neg.clone()).or_insert(step);
+                    self.nonneg_steps.entry(neg.clone()).or_insert(step);
+                    self.nz_steps.entry(neg).or_insert(step);
+                }
+                RelOp::Le => {
+                    self.nonneg_steps.entry(diff.neg()).or_insert(step);
+                }
+                RelOp::Eq => {
+                    self.eq_steps.entry(diff).or_insert(step);
+                }
+                RelOp::Ne => {
+                    self.nz_steps.entry(diff).or_insert(step);
+                }
+            }
+        }
     }
 
     /// Try to derive an L0 step proving `expr > 0`.

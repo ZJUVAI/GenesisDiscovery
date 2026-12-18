@@ -475,6 +475,22 @@ fn solve_weighted_sos_unscaled(
         }
     }
 
+    // Multi-point Exact Rational Facial Reduction at boundary/pair-symmetric zeros
+    // (e.g., `(1,1,0)` on `x^2+y^2+z^2=2`, `(2,2,-1)` on `a^2+b^2+c^2=9`, `(1/2,1/2,0)` on `x+y+z=1`).
+    if vars.len() == 3
+        && sos_deg <= 6
+        && let Some(res) = solve_weighted_sos_multipoint_facial(
+            target,
+            sos_deg,
+            weights,
+            eq_constraints,
+            vars,
+            limits,
+        )
+    {
+        return Some(res);
+    }
+
     let is_homog = target.is_homogeneous().is_some();
 
     let mut eq_bases: Vec<Vec<Monomial>> = Vec::new();
@@ -1517,18 +1533,542 @@ fn extract_exact_rational_sos_facial(
     Some((out_blocks, eq_mults))
 }
 
+fn eval_monom_at_pt(m: &Monomial, vars: &[String], pt: &[BigRational]) -> BigRational {
+    let mut acc = BigRational::one();
+    for (v, &e) in m.powers() {
+        if let Some(pos) = vars.iter().position(|x| x == v) {
+            if pt[pos].is_zero() {
+                if e > 0 {
+                    return BigRational::zero();
+                }
+            } else {
+                acc *= pt[pos].pow(e as i32);
+            }
+        }
+    }
+    acc
+}
+
+fn eval_poly_at_pt(p: &Poly, vars: &[String], pt: &[BigRational]) -> BigRational {
+    let mut sum = BigRational::zero();
+    for (m, c) in p.terms() {
+        sum += c * eval_monom_at_pt(m, vars, pt);
+    }
+    sum
+}
+
+/// Compute an exact rational basis for the right nullspace `{v : M * v = 0}` via RREF.
+fn rational_nullspace_basis(
+    mut mat: Vec<Vec<BigRational>>,
+    n_cols: usize,
+) -> Vec<Vec<BigRational>> {
+    let n_rows = mat.len();
+    let mut pivot_cols: Vec<(usize, usize)> = Vec::new();
+    let mut row = 0usize;
+    for col in 0..n_cols {
+        if row >= n_rows {
+            break;
+        }
+        let Some(piv) = (row..n_rows).find(|&r| !mat[r][col].is_zero()) else {
+            continue;
+        };
+        mat.swap(row, piv);
+        let pv = mat[row][col].clone();
+        for cell in mat[row].iter_mut().take(n_cols).skip(col) {
+            *cell = &*cell / &pv;
+        }
+        for r in 0..n_rows {
+            if r != row && !mat[r][col].is_zero() {
+                let factor = mat[r][col].clone();
+                for c in col..n_cols {
+                    let sub = &factor * &mat[row][c];
+                    mat[r][c] -= sub;
+                }
+            }
+        }
+        pivot_cols.push((row, col));
+        row += 1;
+    }
+
+    let pivot_set: BTreeSet<usize> = pivot_cols.iter().map(|&(_, c)| c).collect();
+    let mut basis = Vec::new();
+    for fc in 0..n_cols {
+        if pivot_set.contains(&fc) {
+            continue;
+        }
+        let mut v = vec![BigRational::zero(); n_cols];
+        v[fc] = BigRational::one();
+        for &(pr, pc) in &pivot_cols {
+            if !mat[pr][fc].is_zero() {
+                v[pc] = -mat[pr][fc].clone();
+            }
+        }
+        basis.push(v);
+    }
+    basis
+}
+
+/// Multi-point Exact Rational Facial Reduction at exact rational boundary/pair-symmetric zeros.
+#[allow(clippy::type_complexity)]
+fn solve_weighted_sos_multipoint_facial(
+    target: &Poly,
+    sos_deg: u32,
+    weights: &[WeightBlock],
+    eq_constraints: &[(Poly, usize)],
+    vars: &[String],
+    limits: PolyLimits,
+) -> Option<(
+    Vec<(Option<usize>, Vec<(BigRational, Poly)>)>,
+    Vec<(Poly, usize)>,
+)> {
+    if vars.len() != 3 {
+        return None;
+    }
+    let rat = |n: i64, d: i64| BigRational::new(BigInt::from(n), BigInt::from(d));
+    let mut cand_pts: Vec<[BigRational; 3]> = Vec::new();
+    let push_perms =
+        |pts: &mut Vec<[BigRational; 3]>, a: BigRational, b: BigRational, c: BigRational| {
+            for p in [
+                [a.clone(), b.clone(), c.clone()],
+                [a.clone(), c.clone(), b.clone()],
+                [b.clone(), a.clone(), c.clone()],
+                [b.clone(), c.clone(), a.clone()],
+                [c.clone(), a.clone(), b.clone()],
+                [c, b, a],
+            ] {
+                if !pts.contains(&p) {
+                    pts.push(p);
+                }
+            }
+        };
+    // Boundary pair-symmetric zeros `(c, c, 0)` & axis zeros `(c, 0, 0)` & signed sphere zeros `(2, 2, -1)` etc.
+    for (n, d) in [(1, 1), (1, 2), (3, 2), (2, 1)] {
+        push_perms(&mut cand_pts, rat(n, d), rat(n, d), rat(0, 1));
+    }
+    for n in [1, 2, 3] {
+        push_perms(&mut cand_pts, rat(n, 1), rat(0, 1), rat(0, 1));
+    }
+    push_perms(&mut cand_pts, rat(2, 1), rat(2, 1), rat(-1, 1));
+    push_perms(&mut cand_pts, rat(1, 1), rat(1, 1), rat(-1, 1));
+    push_perms(&mut cand_pts, rat(1, 1), rat(1, 1), rat(-2, 1));
+    push_perms(&mut cand_pts, rat(1, 1), rat(-1, 1), rat(0, 1));
+
+    let mut active_pts: Vec<[BigRational; 3]> = Vec::new();
+    for pt in cand_pts {
+        if !eval_poly_at_pt(target, vars, &pt).is_zero() {
+            continue;
+        }
+        if !eq_constraints
+            .iter()
+            .all(|(p, _)| eval_poly_at_pt(p, vars, &pt).is_zero())
+        {
+            continue;
+        }
+        if !weights
+            .iter()
+            .all(|wb| !eval_poly_at_pt(&wb.poly, vars, &pt).is_negative())
+        {
+            continue;
+        }
+        active_pts.push(pt);
+    }
+    if active_pts.is_empty() {
+        return None;
+    }
+
+    // Build exact rational nullspace polynomial basis for each weight block.
+    let mut poly_bases: Vec<Vec<Poly>> = Vec::with_capacity(weights.len());
+    let mut any_reduced = false;
+    for wb in weights {
+        let block_pts: Vec<&[BigRational; 3]> = active_pts
+            .iter()
+            .filter(|pt| eval_poly_at_pt(&wb.poly, vars, *pt).is_positive())
+            .collect();
+        if block_pts.is_empty() {
+            let mut pb = Vec::with_capacity(wb.basis.len());
+            for m in &wb.basis {
+                pb.push(monomial_to_poly(m, limits)?);
+            }
+            poly_bases.push(pb);
+        } else {
+            let mat: Vec<Vec<BigRational>> = block_pts
+                .iter()
+                .map(|pt| {
+                    wb.basis
+                        .iter()
+                        .map(|m| eval_monom_at_pt(m, vars, *pt))
+                        .collect()
+                })
+                .collect();
+            let null_vecs = rational_nullspace_basis(mat, wb.basis.len());
+            if null_vecs.len() < wb.basis.len() {
+                any_reduced = true;
+            }
+            let mut pb = Vec::with_capacity(null_vecs.len());
+            for nv in null_vecs {
+                let mut p = Poly::zero();
+                for (ci, coeff) in nv.iter().enumerate() {
+                    if !coeff.is_zero() {
+                        let mp = monomial_to_poly(&wb.basis[ci], limits)?;
+                        p = p.add(&mp.scale(coeff), limits).ok()?;
+                    }
+                }
+                pb.push(p);
+            }
+            poly_bases.push(pb);
+        }
+    }
+    if !any_reduced {
+        return None;
+    }
+
+    let is_homog = target.is_homogeneous().is_some();
+    let mut eq_bases: Vec<Vec<Monomial>> = Vec::new();
+    for (eq_p, _) in eq_constraints {
+        let eq_deg = eq_p.degree();
+        if eq_deg <= sos_deg {
+            let max_m_deg = (sos_deg - eq_deg).min(4);
+            eq_bases.push(gen_monomials(vars, 0, max_m_deg));
+        } else {
+            eq_bases.push(Vec::new());
+        }
+    }
+
+    let min_t_deg = if is_homog { sos_deg } else { 0 };
+    let all_monoms = gen_monomials(vars, min_t_deg, sos_deg);
+    let monom_idx: BTreeMap<Monomial, usize> = all_monoms
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.clone(), i))
+        .collect();
+    let n_eq_rows = all_monoms.len();
+
+    let mut total_vars = 0usize;
+    let mut block_offsets: Vec<(usize, usize)> = Vec::new();
+    for pb in &poly_bases {
+        let rm = pb.len();
+        block_offsets.push((total_vars, rm));
+        total_vars += rm * (rm + 1) / 2;
+    }
+    let mut eq_var_offsets: Vec<(usize, usize)> = Vec::new();
+    for basis in &eq_bases {
+        eq_var_offsets.push((total_vars, basis.len()));
+        total_vars += basis.len();
+    }
+    if total_vars == 0 || total_vars > 1600 {
+        return None;
+    }
+
+    let mut col_entries: Vec<Vec<(usize, f64)>> = vec![Vec::new(); total_vars];
+    let mut b = vec![0.0f64; n_eq_rows];
+    for (m, c) in target.terms() {
+        if let Some(&row) = monom_idx.get(m) {
+            b[row] = c.to_f64()?;
+        }
+    }
+
+    let sqrt2 = std::f64::consts::SQRT_2;
+    let mut cones: Vec<SupportedConeT<f64>> = vec![SupportedConeT::ZeroConeT(n_eq_rows)];
+    let mut cur_row = n_eq_rows;
+
+    for (bk, wb) in weights.iter().enumerate() {
+        let (offset, rm) = block_offsets[bk];
+        if rm == 0 {
+            continue;
+        }
+        let svec_len = rm * (rm + 1) / 2;
+        cones.push(SupportedConeT::PSDTriangleConeT(rm));
+        let mut idx_in_block = 0usize;
+        for col in 0..rm {
+            for row in 0..=col {
+                let var_id = offset + idx_in_block;
+                let mult = if row == col { 1.0 } else { 2.0 };
+                let svec_scale = if row == col { 1.0 } else { sqrt2 };
+                col_entries[var_id].push((cur_row + idx_in_block, -svec_scale));
+                let prod = poly_bases[bk][row]
+                    .mul(&poly_bases[bk][col], limits)
+                    .ok()?
+                    .mul(&wb.poly, limits)
+                    .ok()?;
+                for (pm, pc) in prod.terms() {
+                    if let Some(&r) = monom_idx.get(pm) {
+                        let v = pc.to_f64()? * mult;
+                        if v != 0.0 {
+                            col_entries[var_id].push((r, v));
+                        }
+                    }
+                }
+                idx_in_block += 1;
+            }
+        }
+        cur_row += svec_len;
+    }
+
+    for (ei, ((eq_p, _), basis)) in eq_constraints.iter().zip(&eq_bases).enumerate() {
+        let (offset, len) = eq_var_offsets[ei];
+        for (bi, bm) in basis.iter().enumerate().take(len) {
+            let var_id = offset + bi;
+            for (em, ec) in eq_p.terms() {
+                if let Ok(prod_m) = bm.mul(em, limits)
+                    && let Some(&r) = monom_idx.get(&prod_m)
+                {
+                    let v = -ec.to_f64()?;
+                    if v != 0.0 {
+                        col_entries[var_id].push((r, v));
+                    }
+                }
+            }
+        }
+    }
+
+    let total_rows = cur_row;
+    let mut full_b = vec![0.0f64; total_rows];
+    full_b[..n_eq_rows].copy_from_slice(&b);
+
+    let mut colptr = Vec::with_capacity(total_vars + 1);
+    let mut rowval = Vec::new();
+    let mut nzval = Vec::new();
+    colptr.push(0usize);
+    for entries in &mut col_entries {
+        entries.sort_by_key(|&(r, _)| r);
+        let mut merged: Vec<(usize, f64)> = Vec::new();
+        for (r, v) in entries.drain(..) {
+            if let Some(last) = merged.last_mut()
+                && last.0 == r
+            {
+                last.1 += v;
+                continue;
+            }
+            merged.push((r, v));
+        }
+        for (r, v) in merged {
+            if v != 0.0 {
+                rowval.push(r);
+                nzval.push(v);
+            }
+        }
+        colptr.push(rowval.len());
+    }
+
+    let a_mat = CscMatrix::new(total_rows, total_vars, colptr, rowval, nzval);
+    let p_mat = CscMatrix::zeros((total_vars, total_vars));
+    let mut q_obj = vec![0.0f64; total_vars];
+    for &(offset, rm) in &block_offsets {
+        if rm == 0 {
+            continue;
+        }
+        let mut idx_in_block = 0usize;
+        for col in 0..rm {
+            for row in 0..=col {
+                if row == col {
+                    q_obj[offset + idx_in_block] = 1e-3;
+                }
+                idx_in_block += 1;
+            }
+        }
+    }
+
+    let settings = DefaultSettings {
+        verbose: false,
+        max_iter: 150,
+        time_limit: 1.5,
+        tol_gap_abs: 1e-9,
+        tol_gap_rel: 1e-9,
+        tol_feas: 1e-9,
+        ..Default::default()
+    };
+    let mut solver = DefaultSolver::new(&p_mat, &q_obj, &a_mat, &full_b, &cones, settings).ok()?;
+    solver.solve();
+    if !matches!(
+        solver.solution.status,
+        SolverStatus::Solved | SolverStatus::AlmostSolved
+    ) {
+        return None;
+    }
+
+    let sol = &solver.solution.x;
+    for max_denom in [120i64, 1000, 10000] {
+        let mut r_mats: Vec<Vec<Vec<BigRational>>> = Vec::with_capacity(weights.len());
+        let mut snap_ok = true;
+        for &(offset, rm) in &block_offsets {
+            let mut r = vec![vec![BigRational::zero(); rm]; rm];
+            let mut idx = 0usize;
+            for col in 0..rm {
+                for row in 0..=col {
+                    let raw = sol[offset + idx];
+                    let val = if raw.abs() < 1e-7 {
+                        BigRational::zero()
+                    } else if let Some(v) = snap_gram_entry(raw, max_denom) {
+                        v
+                    } else {
+                        snap_ok = false;
+                        break;
+                    };
+                    r[row][col] = val.clone();
+                    r[col][row] = val;
+                    idx += 1;
+                }
+                if !snap_ok {
+                    break;
+                }
+            }
+            if !snap_ok {
+                break;
+            }
+            r_mats.push(r);
+        }
+        if !snap_ok {
+            continue;
+        }
+
+        let mut eq_mults: Vec<(Poly, usize)> = Vec::new();
+        for (ei, ((_, eq_step), basis)) in eq_constraints.iter().zip(&eq_bases).enumerate() {
+            let (offset, len) = eq_var_offsets[ei];
+            let mut h = Poly::zero();
+            for (bi, bm) in basis.iter().enumerate().take(len) {
+                let raw = sol[offset + bi];
+                if raw.abs() >= 1e-7 {
+                    let Some(c) = snap_gram_entry(raw, max_denom) else {
+                        snap_ok = false;
+                        break;
+                    };
+                    let Some(mp) = monomial_to_poly(bm, limits) else {
+                        snap_ok = false;
+                        break;
+                    };
+                    let Ok(nh) = h.add(&mp.scale(&c), limits) else {
+                        snap_ok = false;
+                        break;
+                    };
+                    h = nh;
+                }
+            }
+            if !snap_ok {
+                break;
+            }
+            if !h.is_zero() {
+                eq_mults.push((h, *eq_step));
+            }
+        }
+        if !snap_ok {
+            continue;
+        }
+
+        let mut approx = Poly::zero();
+        for (bk, wb) in weights.iter().enumerate() {
+            let rm = poly_bases[bk].len();
+            let mut quad = Poly::zero();
+            for i in 0..rm {
+                for j in i..rm {
+                    let c = &r_mats[bk][i][j];
+                    if c.is_zero() {
+                        continue;
+                    }
+                    let coeff = if i == j { c.clone() } else { c + c };
+                    let Ok(pij) = poly_bases[bk][i].mul(&poly_bases[bk][j], limits) else {
+                        snap_ok = false;
+                        break;
+                    };
+                    let Ok(nq) = quad.add(&pij.scale(&coeff), limits) else {
+                        snap_ok = false;
+                        break;
+                    };
+                    quad = nq;
+                }
+                if !snap_ok {
+                    break;
+                }
+            }
+            if !snap_ok {
+                break;
+            }
+            if !quad.is_zero() {
+                let Ok(wquad) = quad.mul(&wb.poly, limits) else {
+                    snap_ok = false;
+                    break;
+                };
+                let Ok(na) = approx.add(&wquad, limits) else {
+                    snap_ok = false;
+                    break;
+                };
+                approx = na;
+            }
+        }
+        if !snap_ok {
+            continue;
+        }
+        for (h, eq_step) in &eq_mults {
+            if let Some((eq_p, _)) = eq_constraints.iter().find(|(_, s)| s == eq_step) {
+                let Ok(prod) = h.mul(eq_p, limits) else {
+                    snap_ok = false;
+                    break;
+                };
+                let Ok(na) = approx.sub(&prod, limits) else {
+                    snap_ok = false;
+                    break;
+                };
+                approx = na;
+            }
+        }
+        if !snap_ok {
+            continue;
+        }
+
+        let Ok(residual) = target.sub(&approx, limits) else {
+            continue;
+        };
+        if !residual.is_zero()
+            && !exact_linear_repair_residual(
+                &residual,
+                weights,
+                &poly_bases,
+                eq_constraints,
+                &eq_bases,
+                &mut r_mats,
+                &mut eq_mults,
+                limits,
+            )
+        {
+            continue;
+        }
+
+        let mut out_blocks = Vec::new();
+        let mut ldlt_ok = true;
+        for (bk, wb) in weights.iter().enumerate() {
+            if poly_bases[bk].is_empty() {
+                continue;
+            }
+            if let Some(ldlt) = rational_ldlt_polys(&r_mats[bk], &poly_bases[bk], limits) {
+                if !ldlt.is_empty() {
+                    out_blocks.push((wb.step_id, ldlt));
+                }
+            } else {
+                ldlt_ok = false;
+                break;
+            }
+        }
+        if ldlt_ok {
+            return Some((out_blocks, eq_mults));
+        }
+    }
+    None
+}
+
 /// Build weight blocks for polynomial `boosted` up to degree `sos_deg`.
+/// Returns `(weights, local_steps, strict_steps)`.
 fn build_weight_blocks(
     boosted: &Poly,
     sos_deg: u32,
     all_vars: &[String],
     base_nonneg: &[(Poly, usize)],
+    base_strict: &BTreeSet<usize>,
     base_step_len: usize,
     limits: PolyLimits,
-) -> (Vec<WeightBlock>, Vec<L0Rule>) {
+) -> (Vec<WeightBlock>, Vec<L0Rule>, BTreeSet<usize>) {
     let is_homog = boosted.is_homogeneous().is_some() && sos_deg == boosted.degree();
     let mut weights: Vec<WeightBlock> = Vec::new();
     let mut local_steps: Vec<L0Rule> = Vec::new();
+    let mut strict_set: BTreeSet<usize> = base_strict.clone();
 
     if !is_homog || sos_deg.is_multiple_of(2) {
         let half = sos_deg / 2;
@@ -1561,7 +2101,7 @@ fn build_weight_blocks(
         }
     }
 
-    if base_nonneg.len() <= 4 {
+    if base_nonneg.len() <= 4 || (base_nonneg.len() <= 6 && sos_deg <= 4) {
         for i in 0..base_nonneg.len() {
             for j in (i + 1)..base_nonneg.len() {
                 let Ok(prod) = base_nonneg[i].0.mul(&base_nonneg[j].0, limits) else {
@@ -1580,7 +2120,14 @@ fn build_weight_blocks(
                 let basis = gen_monomials(all_vars, min_d, half);
                 if !basis.is_empty() {
                     let prod_step = base_step_len + local_steps.len();
-                    local_steps.push(L0Rule::MulNonNeg(base_nonneg[i].1, base_nonneg[j].1));
+                    if base_strict.contains(&base_nonneg[i].1)
+                        && base_strict.contains(&base_nonneg[j].1)
+                    {
+                        local_steps.push(L0Rule::MulPos(base_nonneg[i].1, base_nonneg[j].1));
+                        strict_set.insert(prod_step);
+                    } else {
+                        local_steps.push(L0Rule::MulNonNeg(base_nonneg[i].1, base_nonneg[j].1));
+                    }
                     weights.push(WeightBlock {
                         poly: prod,
                         step_id: Some(prod_step),
@@ -1605,9 +2152,21 @@ fn build_weight_blocks(
                 let basis = gen_monomials(all_vars, min_d, half);
                 if !basis.is_empty() {
                     let s01 = base_step_len + local_steps.len();
-                    local_steps.push(L0Rule::MulNonNeg(base_nonneg[0].1, base_nonneg[1].1));
+                    let strict_01 = base_strict.contains(&base_nonneg[0].1)
+                        && base_strict.contains(&base_nonneg[1].1);
+                    if strict_01 {
+                        local_steps.push(L0Rule::MulPos(base_nonneg[0].1, base_nonneg[1].1));
+                        strict_set.insert(s01);
+                    } else {
+                        local_steps.push(L0Rule::MulNonNeg(base_nonneg[0].1, base_nonneg[1].1));
+                    }
                     let s012 = base_step_len + local_steps.len();
-                    local_steps.push(L0Rule::MulNonNeg(s01, base_nonneg[2].1));
+                    if strict_01 && base_strict.contains(&base_nonneg[2].1) {
+                        local_steps.push(L0Rule::MulPos(s01, base_nonneg[2].1));
+                        strict_set.insert(s012);
+                    } else {
+                        local_steps.push(L0Rule::MulNonNeg(s01, base_nonneg[2].1));
+                    }
                     weights.push(WeightBlock {
                         poly: p012,
                         step_id: Some(s012),
@@ -1618,30 +2177,121 @@ fn build_weight_blocks(
         }
     }
 
-    (weights, local_steps)
+    // For 3 positive variables + 1 compound inequality assumption `g >= 0` (e.g. `xyz >= xy+yz+zx`),
+    // add `g * e_2` and `g * (v0*v1*v2)` weight blocks so degree-6 proofs like `xyz*(xyz - 3(x+y+z))`
+    // can multiply `g` by symmetric positive forms!
+    if base_nonneg.len() == 4 {
+        let single_vars: Vec<(Poly, usize)> = base_nonneg
+            .iter()
+            .filter(|(p, _)| p.num_terms() == 1 && p.degree() == 1)
+            .cloned()
+            .collect();
+        let compound: Vec<(Poly, usize)> = base_nonneg
+            .iter()
+            .filter(|(p, _)| p.num_terms() > 1)
+            .cloned()
+            .collect();
+        if single_vars.len() == 3 && compound.len() == 1 {
+            let (ref v0, s0) = single_vars[0];
+            let (ref v1, s1) = single_vars[1];
+            let (ref v2, s2) = single_vars[2];
+            let (ref gp, gs) = compound[0];
+            if let (Ok(p01), Ok(p12), Ok(p20)) =
+                (v0.mul(v1, limits), v1.mul(v2, limits), v2.mul(v0, limits))
+            {
+                if let Ok(e2) = p01.add(&p12, limits).and_then(|s| s.add(&p20, limits))
+                    && let Ok(ge2) = gp.mul(&e2, limits)
+                    && ge2.degree() <= sos_deg
+                {
+                    let rem = sos_deg - ge2.degree();
+                    if !is_homog || rem.is_multiple_of(2) {
+                        let half = rem / 2;
+                        let min_d = if is_homog { half } else { 0 };
+                        let basis = gen_monomials(all_vars, min_d, half);
+                        if !basis.is_empty() {
+                            let m01 = base_step_len + local_steps.len();
+                            local_steps.push(L0Rule::MulNonNeg(s0, s1));
+                            let m12 = base_step_len + local_steps.len();
+                            local_steps.push(L0Rule::MulNonNeg(s1, s2));
+                            let m20 = base_step_len + local_steps.len();
+                            local_steps.push(L0Rule::MulNonNeg(s2, s0));
+                            let a1 = base_step_len + local_steps.len();
+                            local_steps.push(L0Rule::AddNonNeg(m01, m12));
+                            let a2 = base_step_len + local_steps.len();
+                            local_steps.push(L0Rule::AddNonNeg(a1, m20));
+                            let g_e2_s = base_step_len + local_steps.len();
+                            local_steps.push(L0Rule::MulNonNeg(gs, a2));
+                            weights.push(WeightBlock {
+                                poly: ge2,
+                                step_id: Some(g_e2_s),
+                                basis,
+                            });
+                        }
+                    }
+                }
+                if let Ok(p012) = p01.mul(v2, limits)
+                    && let Ok(gp012) = gp.mul(&p012, limits)
+                    && gp012.degree() <= sos_deg
+                {
+                    let rem = sos_deg - gp012.degree();
+                    if !is_homog || rem.is_multiple_of(2) {
+                        let half = rem / 2;
+                        let min_d = if is_homog { half } else { 0 };
+                        let basis = gen_monomials(all_vars, min_d, half);
+                        if !basis.is_empty() {
+                            let m01 = base_step_len + local_steps.len();
+                            local_steps.push(L0Rule::MulNonNeg(s0, s1));
+                            let m012 = base_step_len + local_steps.len();
+                            local_steps.push(L0Rule::MulNonNeg(m01, s2));
+                            let g_p_s = base_step_len + local_steps.len();
+                            local_steps.push(L0Rule::MulNonNeg(gs, m012));
+                            weights.push(WeightBlock {
+                                poly: gp012,
+                                step_id: Some(g_p_s),
+                                basis,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (weights, local_steps, strict_set)
 }
 
-/// Emit L0 DAG steps for a solved weighted SOS decomposition, returning the step ID for `boosted >= 0`.
+/// Emit L0 DAG steps for a solved weighted SOS decomposition, returning the step ID for `boosted >= 0` (or `> 0`).
 fn emit_sos_steps(
     cert_steps: &mut Vec<L0Rule>,
     boosted: &Poly,
     sos_blocks: SosBlocks,
     eq_mults: Vec<(Poly, usize)>,
+    strict_steps: &BTreeSet<usize>,
 ) -> usize {
     let mut acc_step: Option<usize> = None;
     for (w_step, terms) in sos_blocks {
         let mut block_acc: Option<usize> = None;
+        let mut block_is_strict = false;
         for (d_coeff, l_poly) in terms {
-            let sq_id = cert_steps.len();
-            cert_steps.push(L0Rule::SquareNonNeg(l_poly.to_expr()));
-            let term_id = if d_coeff.is_one() {
-                sq_id
-            } else {
+            let term_id = if let Some(c) = l_poly.as_constant()
+                && !c.is_zero()
+            {
                 let c_id = cert_steps.len();
-                cert_steps.push(L0Rule::ConstPos(d_coeff));
-                let m_id = cert_steps.len();
-                cert_steps.push(L0Rule::MulNonNeg(c_id, sq_id));
-                m_id
+                cert_steps.push(L0Rule::ConstPos(&d_coeff * &c * &c));
+                block_is_strict = true;
+                c_id
+            } else {
+                let sq_id = cert_steps.len();
+                cert_steps.push(L0Rule::SquareNonNeg(l_poly.to_expr()));
+                if d_coeff.is_one() {
+                    sq_id
+                } else {
+                    let c_id = cert_steps.len();
+                    cert_steps.push(L0Rule::ConstPos(d_coeff));
+                    let m_id = cert_steps.len();
+                    cert_steps.push(L0Rule::MulNonNeg(c_id, sq_id));
+                    m_id
+                }
             };
             block_acc = Some(match block_acc {
                 None => term_id,
@@ -1657,7 +2307,11 @@ fn emit_sos_steps(
                 None => b_id,
                 Some(ws) => {
                     let m_id = cert_steps.len();
-                    cert_steps.push(L0Rule::MulNonNeg(ws, b_id));
+                    if block_is_strict && strict_steps.contains(&ws) {
+                        cert_steps.push(L0Rule::MulPos(ws, b_id));
+                    } else {
+                        cert_steps.push(L0Rule::MulNonNeg(ws, b_id));
+                    }
                     m_id
                 }
             };
@@ -2106,11 +2760,13 @@ pub fn prove_inequality_sos(
             if deg > eff_max_deg {
                 continue;
             }
-            let (weights, local_steps) = build_weight_blocks(
+            let base_strict: BTreeSet<usize> = builder.pos_steps.values().copied().collect();
+            let (weights, local_steps, strict_steps) = build_weight_blocks(
                 &boosted,
                 deg,
                 &all_vars,
                 &base_nonneg,
+                &base_strict,
                 builder.steps.len(),
                 limits,
             );
@@ -2119,7 +2775,13 @@ pub fn prove_inequality_sos(
             {
                 let mut cert_steps = builder.steps.clone();
                 cert_steps.extend(local_steps);
-                let boosted_id = emit_sos_steps(&mut cert_steps, &boosted, sos_blocks, eq_mults);
+                let boosted_id = emit_sos_steps(
+                    &mut cert_steps,
+                    &boosted,
+                    sos_blocks,
+                    eq_mults,
+                    &strict_steps,
+                );
                 let homog_id = match ms {
                     None => boosted_id,
                     Some(m_step) => {
@@ -2253,9 +2915,10 @@ pub fn prove_inequality_sos(
                         let a2 = builder.push_step(L0Rule::AddNonNeg(a1, m2));
                         multipliers.push((p2, Some(a2)));
                     }
-                    // When non-variable inequality constraints exist (e.g. `xyz >= xy+yz+zx`),
-                    // also try `a*b*c > 0` multiplier!
-                    if base_nonneg.iter().any(|(g, _)| g.num_terms() > 1)
+                    // When non-variable inequality or equality constraints exist (e.g. `xyz >= xy+yz+zx`
+                    // or `1/x + 1/y + 1/z = 1`), also try `a*b*c > 0` multiplier!
+                    if ((!eq_constraints.is_empty() && target_poly.degree() <= 4)
+                        || base_nonneg.iter().any(|(g, _)| g.num_terms() > 1))
                         && let Ok(p01) = Poly::var(v0).mul(&Poly::var(v1), limits)
                         && let Ok(p012) = p01.mul(&Poly::var(v2), limits)
                     {
@@ -2377,11 +3040,13 @@ pub fn prove_inequality_sos(
                 if deg > max_sos_deg {
                     continue;
                 }
-                let (weights, local_steps) = build_weight_blocks(
+                let base_strict: BTreeSet<usize> = builder.pos_steps.values().copied().collect();
+                let (weights, local_steps, strict_steps) = build_weight_blocks(
                     &shifted,
                     deg,
                     &all_vars,
                     &base_nonneg,
+                    &base_strict,
                     builder.steps.len(),
                     limits,
                 );
@@ -2390,8 +3055,13 @@ pub fn prove_inequality_sos(
                 {
                     let mut cert_steps = builder.steps.clone();
                     cert_steps.extend(local_steps);
-                    let shifted_ge =
-                        emit_sos_steps(&mut cert_steps, &shifted, sos_blocks, eq_mults);
+                    let shifted_ge = emit_sos_steps(
+                        &mut cert_steps,
+                        &shifted,
+                        sos_blocks,
+                        eq_mults,
+                        &strict_steps,
+                    );
                     let eps_pos = cert_steps.len();
                     cert_steps.push(L0Rule::ConstPos(eps));
                     let eps_m_gt = cert_steps.len();
@@ -2419,7 +3089,8 @@ pub fn prove_inequality_sos(
                 }
             }
         }
-        return None;
+        // Fall through to the main SOS loop: if the decomposition has a strictly positive constant
+        // on a strictly positive weight block (via `ConstPos` + `MulPos`), `verify_proof` accepts it!
     }
 
     let eff_max_sos_deg = if all_vars.len() <= 2 {
@@ -2483,11 +3154,13 @@ pub fn prove_inequality_sos(
             if sos_deg > local_max_deg {
                 continue;
             }
-            let (weights, local_steps) = build_weight_blocks(
+            let base_strict: BTreeSet<usize> = builder.pos_steps.values().copied().collect();
+            let (weights, local_steps, strict_steps) = build_weight_blocks(
                 &boosted,
                 sos_deg,
                 &all_vars,
                 &base_nonneg,
+                &base_strict,
                 builder.steps.len(),
                 limits,
             );
@@ -2501,7 +3174,13 @@ pub fn prove_inequality_sos(
             ) {
                 let mut cert_steps = builder.steps.clone();
                 cert_steps.extend(local_steps);
-                let boosted_id = emit_sos_steps(&mut cert_steps, &boosted, sos_blocks, eq_mults);
+                let boosted_id = emit_sos_steps(
+                    &mut cert_steps,
+                    &boosted,
+                    sos_blocks,
+                    eq_mults,
+                    &strict_steps,
+                );
 
                 let conclusion = match mult_step {
                     None => boosted_id,

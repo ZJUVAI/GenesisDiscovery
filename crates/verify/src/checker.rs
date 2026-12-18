@@ -304,17 +304,72 @@ fn validate_homogenization(
                 .to_string(),
         ));
     }
-    // Check that every assumption and the goal are homogeneous in `problem.variables`.
-    // (For rational expressions `n/d`, both `n` and `d` must be homogeneous.)
+    // Compute exact integer scaling weights under `x_i -> t^L * x_i` (`L = 12`, divisible by 2,3,4,6):
+    // - Each problem variable has weight `L`.
+    // - Each radical lift `r = (n/d)^(1/deg)` has weight `(w(n) - w(d)) / deg` when `n` and `d` are
+    //   weighted-homogeneous and `deg | (w(n) - w(d))`.
+    let base_w: i64 = 12;
+    let mut var_weights: BTreeMap<String, i64> = problem
+        .variables
+        .iter()
+        .map(|v| (v.clone(), base_w))
+        .collect();
+    let weighted_homog_deg = |p: &Poly, weights: &BTreeMap<String, i64>| -> Option<i64> {
+        if p.is_zero() {
+            return Some(0);
+        }
+        let mut expected: Option<i64> = None;
+        for m in p.terms().keys() {
+            let mut d: i64 = 0;
+            for (v, &e) in m.powers() {
+                let w = *weights.get(v)?;
+                d = d.checked_add(w.checked_mul(i64::from(e))?)?;
+            }
+            match expected {
+                None => expected = Some(d),
+                Some(prev) if prev != d => return None,
+                Some(_) => {}
+            }
+        }
+        expected
+    };
+    for lift in &cert.radical_lifts {
+        let rad_lifted = apply_radical_lifts(&lift.radicand, cert);
+        let (rn, rd) = Poly::rational_from_expr(&rad_lifted, limits)?;
+        let wn = weighted_homog_deg(&rn, &var_weights).ok_or_else(|| {
+            VerifyError::InvalidHomogenization(format!(
+                "non-homogeneous radical lift numerator: {}",
+                lift.radicand
+            ))
+        })?;
+        let wd = weighted_homog_deg(&rd, &var_weights).ok_or_else(|| {
+            VerifyError::InvalidHomogenization(format!(
+                "non-homogeneous radical lift denominator: {}",
+                lift.radicand
+            ))
+        })?;
+        let deg_i = i64::from(lift.degree);
+        let delta = wn - wd;
+        if delta % deg_i != 0 {
+            return Err(VerifyError::InvalidHomogenization(format!(
+                "radical lift degree incompatible with homogenization: {}",
+                lift.radicand
+            )));
+        }
+        var_weights.insert(lift.var.clone(), delta / deg_i);
+    }
+
+    // Check that every assumption and the goal are weighted-homogeneous in `problem.variables`.
+    // (For rational expressions `n/d`, both `n` and `d` must be weighted-homogeneous.)
     let check_rel_homog = |rel: &Relation| -> Result<(), VerifyError> {
         let l = apply_radical_lifts(&rel.lhs, cert);
         let r = apply_radical_lifts(&rel.rhs, cert);
         let (n1, d1) = Poly::rational_from_expr(&l, limits)?;
         let (n2, d2) = Poly::rational_from_expr(&r, limits)?;
         let diff = n1.mul(&d2, limits)?.sub(&n2.mul(&d1, limits)?, limits)?;
-        if diff.is_homogeneous().is_none()
-            || d1.is_homogeneous().is_none()
-            || d2.is_homogeneous().is_none()
+        if weighted_homog_deg(&diff, &var_weights).is_none()
+            || weighted_homog_deg(&d1, &var_weights).is_none()
+            || weighted_homog_deg(&d2, &var_weights).is_none()
         {
             return Err(VerifyError::InvalidHomogenization(format!(
                 "non-homogeneous relation: {rel}"

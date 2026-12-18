@@ -26,6 +26,18 @@ fn flatten_add<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
             flatten_add(a, out);
             flatten_add(b, out);
         }
+        Expr::Mul(a, b)
+            if a.eval_rational(&std::collections::BTreeMap::new())
+                .is_ok_and(|c| c.is_one()) =>
+        {
+            flatten_add(b, out);
+        }
+        Expr::Mul(a, b)
+            if b.eval_rational(&std::collections::BTreeMap::new())
+                .is_ok_and(|c| c.is_one()) =>
+        {
+            flatten_add(a, out);
+        }
         _ => out.push(e),
     }
 }

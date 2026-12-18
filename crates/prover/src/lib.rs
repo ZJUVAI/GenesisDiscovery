@@ -235,6 +235,15 @@ impl Strategy for BaselineStrategy {
         if let Some(cert) = rad_lower::prove_via_e2_sqrt_factor(problem, self, config, limits) {
             return SolveOutcome::Proved(cert);
         }
+        if let Some(cert) = rad_lower::prove_via_sqrt3_e2_bound(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = rad_lower::prove_sqrt_ratio_strict_amgm(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = rad_lower::prove_carleman_mixed_root(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
 
         // Step 3f: ultra-fast (< 1 ms, zero-SDP) pure-L0 Buffalo Way positive-coefficient pass.
         if let Some(cert) = buffalo::prove_via_buffalo_way(problem, false, limits) {

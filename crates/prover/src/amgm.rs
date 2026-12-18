@@ -640,7 +640,7 @@ pub fn prove_via_factor_amgm(problem: &Problem, limits: PolyLimits) -> Option<Pr
                     .ok()?
                     .sub(&u_poly.pow(l, limits).ok()?, limits)
                     .ok()?;
-                let zero_s = builder.push_step(L0Rule::ConstZero);
+                let zero_s = builder.push_step(L0Rule::SquareNonNeg(Expr::int(0)));
                 let ab_u_l_step = builder.push_step(L0Rule::PolyIdentity {
                     target: ab_l_m_u_l.to_expr(),
                     base: Some(zero_s),
@@ -722,7 +722,7 @@ pub fn prove_via_factor_amgm(problem: &Problem, limits: PolyLimits) -> Option<Pr
             if is_strict {
                 return None;
             }
-            builder.push_step(L0Rule::ConstZero)
+            builder.push_step(L0Rule::SquareNonNeg(Expr::int(0)))
         } else if is_strict {
             builder.prove_pos(&slack.to_expr())?
         } else {
@@ -1211,7 +1211,65 @@ pub fn prove_via_univar_factor_bound(
                         };
                         let mut sub_cfg = config.clone();
                         sub_cfg.max_multistep_depth = 0;
-                        if let SolveOutcome::Proved(sc) = strategy.solve(&sq_prob, &sub_cfg)
+                        let mut sq_s_opt: Option<usize> = None;
+                        // Direct pure-L0 check for `ab + bc + ca = k_sq / 3` (avoids homogenization/case-split):
+                        // `(a+b+c)^2 - k_sq = (1/2)*((a-b)^2+(b-c)^2+(c-a)^2) + 3*(ab+bc+ca - k_sq/3) >= 0`.
+                        let e2_target = v0
+                            .mul(&v1, limits)
+                            .ok()?
+                            .add(&v1.mul(&v2, limits).ok()?, limits)
+                            .ok()?
+                            .add(&v2.mul(&v0, limits).ok()?, limits)
+                            .ok()?
+                            .sub(
+                                &Poly::constant(&k_sq / BigRational::from_integer(BigInt::from(3))),
+                                limits,
+                            )
+                            .ok()?;
+                        for (a_idx, a) in problem.assumptions.iter().enumerate() {
+                            if a.op == RelOp::Eq
+                                && !a.lhs.has_radicals()
+                                && !a.rhs.has_radicals()
+                                && let Ok((an, ad)) = Poly::rational_from_expr(
+                                    &Expr::mk_sub(a.lhs.clone(), a.rhs.clone()),
+                                    limits,
+                                )
+                                && ad == Poly::one()
+                                && (an == e2_target || an == e2_target.neg())
+                            {
+                                let sgn = if an == e2_target { 3i64 } else { -3i64 };
+                                let a_step = builder.push_step(L0Rule::Assume(a_idx));
+                                let sq01 = builder.push_step(L0Rule::SquareNonNeg(
+                                    v0.sub(&v1, limits).ok()?.to_expr(),
+                                ));
+                                let sq12 = builder.push_step(L0Rule::SquareNonNeg(
+                                    v1.sub(&v2, limits).ok()?.to_expr(),
+                                ));
+                                let sq20 = builder.push_step(L0Rule::SquareNonNeg(
+                                    v2.sub(&v0, limits).ok()?.to_expr(),
+                                ));
+                                let sq012 = builder.push_step(L0Rule::AddNonNeg(sq01, sq12));
+                                let sq_all = builder.push_step(L0Rule::AddNonNeg(sq012, sq20));
+                                let half = builder.push_step(L0Rule::ConstPos(BigRational::new(
+                                    BigInt::from(1),
+                                    BigInt::from(2),
+                                )));
+                                let half_sq = builder.push_step(L0Rule::MulNonNeg(half, sq_all));
+                                let target_sq = sum_v
+                                    .pow(2, limits)
+                                    .ok()?
+                                    .sub(&Poly::constant(k_sq.clone()), limits)
+                                    .ok()?;
+                                sq_s_opt = Some(builder.push_step(L0Rule::PolyIdentity {
+                                    target: target_sq.to_expr(),
+                                    base: Some(half_sq),
+                                    ideal_terms: vec![(Expr::int(sgn), a_step)],
+                                }));
+                                break;
+                            }
+                        }
+                        if sq_s_opt.is_none()
+                            && let SolveOutcome::Proved(sc) = strategy.solve(&sq_prob, &sub_cfg)
                             && sc.case_split.is_none()
                             && sc.homogenization.is_none()
                             && sc.radical_lifts.is_empty()
@@ -1220,7 +1278,9 @@ pub fn prove_via_univar_factor_bound(
                             for rule in &sc.steps {
                                 builder.push_step(crate::holder::shift_rule(rule, off));
                             }
-                            let sq_s = sc.conclusion + off;
+                            sq_s_opt = Some(sc.conclusion + off);
+                        }
+                        if let Some(sq_s) = sq_s_opt {
                             let k_poly = Poly::constant(k_rat);
                             let sum_plus_k = sum_v.add(&k_poly, limits).ok()?;
                             let sum_plus_k_pos = builder.prove_pos(&sum_plus_k.to_expr())?;

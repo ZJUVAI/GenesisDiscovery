@@ -1508,7 +1508,17 @@ fn assemble_square_lift_cert(
             };
             let mut sub_cfg = config.clone();
             sub_cfg.max_multistep_depth = 0;
-            let SolveOutcome::Proved(nn_cert) = strategy.solve(&nn_prob, &sub_cfg) else {
+            let nn_cert = if let Some(sc) = crate::sos::prove_inequality_sos(
+                &nn_prob,
+                sub_cfg.max_multiplier_degree,
+                sub_cfg.max_sos_degree,
+                sub_cfg.max_sos_vars,
+                limits,
+            ) {
+                sc
+            } else if let SolveOutcome::Proved(sc) = strategy.solve(&nn_prob, &sub_cfg) {
+                sc
+            } else {
                 return None;
             };
             if nn_cert.case_split.is_some()

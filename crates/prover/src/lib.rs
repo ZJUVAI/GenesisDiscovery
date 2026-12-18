@@ -212,6 +212,10 @@ impl Strategy for BaselineStrategy {
         if let Some(cert) = rad_lower::prove_via_assump_sqrt_amgm(problem, self, config, limits) {
             return SolveOutcome::Proved(cert);
         }
+        if let Some(cert) = rad_lower::prove_mixed_denom_sqrt_cauchy(problem, self, config, limits)
+        {
+            return SolveOutcome::Proved(cert);
+        }
 
         // Step 3f: ultra-fast (< 1 ms, zero-SDP) pure-L0 Buffalo Way positive-coefficient pass.
         if let Some(cert) = buffalo::prove_via_buffalo_way(problem, false, limits) {

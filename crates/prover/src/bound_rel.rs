@@ -47,7 +47,7 @@ fn numerical_opt_bound(problem: &Problem, is_ge: bool) -> Option<f64> {
         match (&a.lhs, a.op, &a.rhs) {
             (Expr::Var(_), RelOp::Gt, Expr::Num(r)) if r.is_zero() => is_pos = true,
             (Expr::Var(_), RelOp::Ge, Expr::Num(r)) if r.is_zero() => is_nonneg = true,
-            (Expr::Var(_), RelOp::Lt, Expr::Num(r))
+            (Expr::Var(_), RelOp::Lt | RelOp::Le, Expr::Num(r))
                 if *r == BigRational::from_integer(BigInt::from(1)) =>
             {
                 is_unit = true;
@@ -308,10 +308,10 @@ fn snap_algebraic_constants(v: f64) -> Vec<Expr> {
     if !v.is_finite() {
         return vec![];
     }
-    // 1. Clean rational first.
-    if let Some(snapped) = snap_rational(v, 60)
+    // 1. Clean rational first (allow denominators up to 100, e.g., `1/81`, with strict `< 1e-7` guard).
+    if let Some(snapped) = snap_rational(v, 100)
         && let Some(sf) = snapped.to_f64()
-        && (sf - v).abs() < 1e-6 * (1.0 + v.abs())
+        && (sf - v).abs() < 1e-7 * (1.0 + v.abs())
     {
         return vec![Expr::Num(snapped)];
     }

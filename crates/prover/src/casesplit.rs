@@ -330,34 +330,45 @@ pub fn prove_via_wlog_split(
     let bc = Expr::mk_sub(vb, vc.clone());
     let ac = Expr::mk_sub(va, vc);
 
-    let (ab_ge, ab_le) = make_split_branches(problem, &ab);
-    let (ab_ge_bc_ge, ab_ge_bc_le) = make_split_branches(&ab_ge, &bc);
-    let (leaf_1, leaf_2) = make_split_branches(&ab_ge_bc_ge, &ac);
+    try_three_split(problem, &ab, &bc, &ac, config, limits)
+}
 
-    // Quick gate: if `a >= b >= c` fails SOS, abort immediately!
+fn try_three_split(
+    problem: &Problem,
+    s1: &Expr,
+    s2: &Expr,
+    s3: &Expr,
+    config: &ProverConfig,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    let (p_ge, p_le) = make_split_branches(problem, s1);
+    let (p_ge_ge, p_ge_le) = make_split_branches(&p_ge, s2);
+    let (leaf_1, leaf_2) = make_split_branches(&p_ge_ge, s3);
+
+    // Quick gate: if primary branch fails SOS, abort immediately!
     let c1 = solve_leaf_sos(&leaf_1, config, limits)?;
     let c2 = solve_leaf_sos(&leaf_2, config, limits)?;
-    let branch_12 = wrap_split(ac.clone(), c1, c2);
+    let branch_12 = wrap_split(s3.clone(), c1, c2);
 
-    let (leaf_3, leaf_4) = make_split_branches(&ab_ge_bc_le, &ac);
+    let (leaf_3, leaf_4) = make_split_branches(&p_ge_le, s3);
     let c3 = solve_leaf_sos(&leaf_3, config, limits)?;
     let c4 = solve_leaf_sos(&leaf_4, config, limits)?;
-    let branch_34 = wrap_split(ac.clone(), c3, c4);
-    let branch_ab_ge = wrap_split(bc.clone(), branch_12, branch_34);
+    let branch_34 = wrap_split(s3.clone(), c3, c4);
+    let branch_ge = wrap_split(s2.clone(), branch_12, branch_34);
 
-    let (ab_le_bc_ge, ab_le_bc_le) = make_split_branches(&ab_le, &bc);
-    let (leaf_5, leaf_6) = make_split_branches(&ab_le_bc_ge, &ac);
+    let (p_le_ge, p_le_le) = make_split_branches(&p_le, s2);
+    let (leaf_5, leaf_6) = make_split_branches(&p_le_ge, s3);
     let c5 = solve_leaf_sos(&leaf_5, config, limits)?;
     let c6 = solve_leaf_sos(&leaf_6, config, limits)?;
-    let branch_56 = wrap_split(ac.clone(), c5, c6);
+    let branch_56 = wrap_split(s3.clone(), c5, c6);
 
-    let (leaf_7, leaf_8) = make_split_branches(&ab_le_bc_le, &ac);
+    let (leaf_7, leaf_8) = make_split_branches(&p_le_le, s3);
     let c7 = solve_leaf_sos(&leaf_7, config, limits)?;
     let c8 = solve_leaf_sos(&leaf_8, config, limits)?;
-    let branch_78 = wrap_split(ac, c7, c8);
-    let branch_ab_le = wrap_split(bc, branch_56, branch_78);
+    let branch_78 = wrap_split(s3.clone(), c7, c8);
+    let branch_le = wrap_split(s2.clone(), branch_56, branch_78);
 
-    let cert = wrap_split(ab, branch_ab_ge, branch_ab_le);
+    let cert = wrap_split(s1.clone(), branch_ge, branch_le);
     if verify_proof(problem, &cert, limits).is_ok() {
         return Some(cert);
     }

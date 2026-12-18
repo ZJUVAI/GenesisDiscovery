@@ -92,7 +92,7 @@ fn rational_ldlt_polys(
             perm.swap(k, pivot);
         }
         let d = a[k][k].clone();
-        if d.numer().bits() > 512 || d.denom().bits() > 512 {
+        if d.numer().bits() > 2048 || d.denom().bits() > 2048 {
             return None;
         }
         if d.is_zero() {
@@ -124,7 +124,7 @@ fn rational_ldlt_polys(
                 }
                 let delta = &a_ki * &col_ratios[j];
                 a[i][j] -= &delta;
-                if a[i][j].numer().bits() > 512 || a[i][j].denom().bits() > 512 {
+                if a[i][j].numer().bits() > 2048 || a[i][j].denom().bits() > 2048 {
                     return None;
                 }
                 if i != j {
@@ -640,7 +640,10 @@ fn solve_weighted_sos_unscaled(
     }
 
     let sol = &solver.solution.x;
-    for max_denom in [120i64, 2_520, 10_000, 100_000] {
+    // Try clean dyadic (power-of-2) snapping first so all Gram entries share a single
+    // denominator `2^k` (eliminating prime-factor explosion in exact rational LDL^T!),
+    // then fall back to continued-fraction `snap_rational`.
+    for max_denom in [-8i64, -12, -16, 120, 2_520, 10_000] {
         if let Some(res) = extract_exact_rational_sos(
             target,
             weights,
@@ -686,7 +689,7 @@ fn extract_exact_rational_sos(
                 let val = if raw.abs() < 1e-7 {
                     BigRational::zero()
                 } else {
-                    snap_rational(raw, max_denom)?
+                    snap_gram_entry(raw, max_denom)?
                 };
                 q[row][col] = val.clone();
                 q[col][row] = val;
@@ -703,7 +706,7 @@ fn extract_exact_rational_sos(
         for (bi, bm) in basis.iter().enumerate().take(len) {
             let raw = sol[offset + bi];
             if raw.abs() >= 1e-7 {
-                let c = snap_rational(raw, max_denom)?;
+                let c = snap_gram_entry(raw, max_denom)?;
                 let mp = monomial_to_poly(bm, limits)?;
                 h = h.add(&mp.scale(&c), limits).ok()?;
             }
@@ -967,7 +970,7 @@ fn exact_linear_repair_residual(
         for cell in &mut mat[cur_row][col..=n_cols] {
             if !cell.is_zero() {
                 *cell /= &piv_val;
-                if cell.numer().bits() > 512 || cell.denom().bits() > 512 {
+                if cell.numer().bits() > 2048 || cell.denom().bits() > 2048 {
                     return false;
                 }
             }
@@ -981,7 +984,7 @@ fn exact_linear_repair_residual(
                 let sub = &factor * &mat[cur_row][c];
                 if !sub.is_zero() {
                     mat[r][c] -= sub;
-                    if mat[r][c].numer().bits() > 512 || mat[r][c].denom().bits() > 512 {
+                    if mat[r][c].numer().bits() > 2048 || mat[r][c].denom().bits() > 2048 {
                         return false;
                     }
                 }
@@ -1274,7 +1277,10 @@ fn solve_weighted_sos_facial(
     }
 
     let sol = &solver.solution.x;
-    for max_denom in [120i64, 2_520, 10_000, 100_000] {
+    // Try clean dyadic (power-of-2) snapping first so all Gram entries share a single
+    // denominator `2^k` (eliminating prime-factor explosion in exact rational LDL^T!),
+    // then fall back to continued-fraction `snap_rational`.
+    for max_denom in [-8i64, -12, -16, 120, 2_520, 10_000] {
         if let Some(res) = extract_exact_rational_sos_facial(
             target,
             weights,
@@ -1323,7 +1329,7 @@ fn extract_exact_rational_sos_facial(
                 let val = if raw.abs() < 1e-7 {
                     BigRational::zero()
                 } else {
-                    snap_rational(raw, max_denom)?
+                    snap_gram_entry(raw, max_denom)?
                 };
                 r[row][col] = val.clone();
                 r[col][row] = val;
@@ -1360,7 +1366,7 @@ fn extract_exact_rational_sos_facial(
         for (bi, bm) in basis.iter().enumerate().take(len) {
             let raw = sol[offset + bi];
             if raw.abs() >= 1e-7 {
-                let c = snap_rational(raw, max_denom)?;
+                let c = snap_gram_entry(raw, max_denom)?;
                 let mp = monomial_to_poly(bm, limits)?;
                 h = h.add(&mp.scale(&c), limits).ok()?;
             }
@@ -1835,7 +1841,7 @@ pub fn prove_inequality_sos(
     };
 
     if target_poly.is_zero() && matches!(problem.goal.op, RelOp::Ge | RelOp::Le) {
-        let zero_step = builder.push_step(L0Rule::ConstZero);
+        let zero_step = builder.push_step(L0Rule::SquareNonNeg(Expr::int(0)));
         let cert = builder.finish(zero_step);
         if verify_proof(problem, &cert, limits).is_ok() {
             return Some(cert);
@@ -2247,6 +2253,16 @@ pub fn prove_inequality_sos(
                         let a2 = builder.push_step(L0Rule::AddNonNeg(a1, m2));
                         multipliers.push((p2, Some(a2)));
                     }
+                    // When non-variable inequality constraints exist (e.g. `xyz >= xy+yz+zx`),
+                    // also try `a*b*c > 0` multiplier!
+                    if base_nonneg.iter().any(|(g, _)| g.num_terms() > 1)
+                        && let Ok(p01) = Poly::var(v0).mul(&Poly::var(v1), limits)
+                        && let Ok(p012) = p01.mul(&Poly::var(v2), limits)
+                    {
+                        let m01 = builder.push_step(L0Rule::MulPos(s0, s1));
+                        let m012 = builder.push_step(L0Rule::MulPos(m01, s2));
+                        multipliers.push((p012, Some(m012)));
+                    }
                 }
             }
         } else if let Some(ref h) = homogenization
@@ -2278,6 +2294,12 @@ pub fn prove_inequality_sos(
         if target_poly.is_homogeneous().is_none() {
             let one_gt = builder.push_step(L0Rule::ConstPos(BigRational::one()));
             margin_candidates.push((Poly::one(), one_gt));
+            // Also include any non-variable strict `Gt` assumption (e.g. `ab+bc+ca - (a+b+c) > 0`)!
+            for (p, &s) in &builder.pos_steps {
+                if p.num_terms() > 1 && p.degree() <= 3 {
+                    margin_candidates.push((p.clone(), s));
+                }
+            }
         } else if let Some(deg) = target_poly.is_homogeneous()
             && deg <= max_sos_deg
         {
@@ -2427,19 +2449,32 @@ pub fn prove_inequality_sos(
         {
             try_degs.push(base_deg + 1);
         }
-        // Under equality/inequality constraints, allow one degree-2 Putinar lift (tiny for <= 2 vars, up to deg 6 for 3 vars).
+        // Under equality/inequality constraints (or inhomogeneous positive-orthant problems),
+        // allow Putinar lifts up to even degree 6 for 3 vars (e.g. deg-3 polynomials on a sphere
+        // `x^2+y^2+z^2 = R^2` need even `sos_deg = 6`, not odd `5`!) and up to deg 8 for <= 2 vars.
         let putinar_cap = if all_vars.len() <= 2 {
             local_max_deg.min(8)
         } else {
             max_sos_deg.min(6)
         };
-        if (!eq_constraints.is_empty() || (all_vars.len() <= 2 && !base_nonneg.is_empty()))
+        if (!eq_constraints.is_empty()
+            || (all_vars.len() <= 3
+                && !base_nonneg.is_empty()
+                && boosted.is_homogeneous().is_none()))
             && all_vars.len() <= 3
             && mult_step.is_none()
-            && base_deg + 2 <= putinar_cap
-            && !try_degs.contains(&(base_deg + 2))
         {
-            try_degs.push(base_deg + 2);
+            let next_even = if base_deg.is_multiple_of(2) {
+                base_deg + 2
+            } else {
+                base_deg + 3
+            };
+            if base_deg + 2 <= putinar_cap && !try_degs.contains(&(base_deg + 2)) {
+                try_degs.push(base_deg + 2);
+            }
+            if next_even <= putinar_cap && !try_degs.contains(&next_even) {
+                try_degs.push(next_even);
+            }
         }
         if min_eq_deg > base_deg && min_eq_deg <= local_max_deg && !try_degs.contains(&min_eq_deg) {
             try_degs.push(min_eq_deg);
@@ -2501,6 +2536,30 @@ pub fn prove_inequality_sos(
     None
 }
 
+/// Snap a float64 Gram matrix entry:
+/// - `mode < 0`: dyadic snapping `round(raw * 2^k) / 2^k` where `k = (-mode) as u32` (common denominator!).
+/// - `mode > 0`: continued-fraction `snap_rational(raw, mode)`.
+fn snap_gram_entry(raw: f64, mode: i64) -> Option<BigRational> {
+    if !raw.is_finite() {
+        return None;
+    }
+    if mode < 0 {
+        let shift = (-mode) as u32;
+        let scale = (1u64 << shift) as f64;
+        let scaled = raw * scale;
+        if !scaled.is_finite() || scaled.abs() > (i64::MAX as f64) * 0.5 {
+            return None;
+        }
+        let num = scaled.round() as i64;
+        Some(BigRational::new(
+            BigInt::from(num),
+            BigInt::from(1u64 << shift),
+        ))
+    } else {
+        snap_rational(raw, mode)
+    }
+}
+
 fn shift_l0_rule(rule: &L0Rule, offset: usize) -> L0Rule {
     match rule {
         L0Rule::Assume(i) => L0Rule::Assume(*i),
@@ -2533,6 +2592,15 @@ fn shift_l0_rule(rule: &L0Rule, offset: usize) -> L0Rule {
             product_step: product_step + offset,
             pos_factor_step: pos_factor_step + offset,
             quotient: quotient.clone(),
+        },
+        L0Rule::NonNegSquareDiff {
+            lhs_nonneg,
+            rhs_nonneg,
+            sq_diff,
+        } => L0Rule::NonNegSquareDiff {
+            lhs_nonneg: lhs_nonneg + offset,
+            rhs_nonneg: rhs_nonneg + offset,
+            sq_diff: sq_diff + offset,
         },
         L0Rule::RadicalNonNeg(i) => L0Rule::RadicalNonNeg(*i),
         L0Rule::RadicalEq(i) => L0Rule::RadicalEq(*i),

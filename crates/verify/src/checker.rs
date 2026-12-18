@@ -639,6 +639,32 @@ fn verify_proof_inner(
                     _ => return Err(VerifyError::DivPosFactorMismatch(step_idx)),
                 }
             }
+            L0Rule::NonNegSquareDiff {
+                lhs_nonneg,
+                rhs_nonneg,
+                sq_diff,
+            } => {
+                let a_poly = match get_fact(*lhs_nonneg, step_idx, &facts)? {
+                    Fact::Ge(p) | Fact::Gt(p) => p,
+                    _ => return Err(VerifyError::ExpectedNonNeg(*lhs_nonneg)),
+                };
+                let b_poly = match get_fact(*rhs_nonneg, step_idx, &facts)? {
+                    Fact::Ge(p) | Fact::Gt(p) => p,
+                    _ => return Err(VerifyError::ExpectedNonNeg(*rhs_nonneg)),
+                };
+                let a2 = a_poly.mul(a_poly, limits)?;
+                let b2 = b_poly.mul(b_poly, limits)?;
+                let expected = a2.sub(&b2, limits)?;
+                let diff = a_poly.sub(b_poly, limits)?;
+                match get_fact(*sq_diff, step_idx, &facts)? {
+                    Fact::Ge(p) if p == &expected => Fact::Ge(diff),
+                    Fact::Gt(p) if p == &expected => Fact::Gt(diff),
+                    Fact::Ge(_) | Fact::Gt(_) => {
+                        return Err(VerifyError::PolyIdentityMismatch(step_idx));
+                    }
+                    _ => return Err(VerifyError::ExpectedNonNeg(*sq_diff)),
+                }
+            }
             L0Rule::RadicalNonNeg(idx) => {
                 let lift = cert
                     .radical_lifts

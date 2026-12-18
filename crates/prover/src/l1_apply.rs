@@ -717,6 +717,15 @@ fn shift_rule(rule: &L0Rule, offset: usize) -> L0Rule {
             pos_factor_step: pos_factor_step + offset,
             quotient: quotient.clone(),
         },
+        L0Rule::NonNegSquareDiff {
+            lhs_nonneg,
+            rhs_nonneg,
+            sq_diff,
+        } => L0Rule::NonNegSquareDiff {
+            lhs_nonneg: lhs_nonneg + offset,
+            rhs_nonneg: rhs_nonneg + offset,
+            sq_diff: sq_diff + offset,
+        },
         L0Rule::RadicalNonNeg(i) => L0Rule::RadicalNonNeg(*i),
         L0Rule::RadicalEq(i) => L0Rule::RadicalEq(*i),
         L0Rule::HomogUnit => L0Rule::HomogUnit,

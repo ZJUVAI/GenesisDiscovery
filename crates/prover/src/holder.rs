@@ -17,7 +17,7 @@ use egraph::CertBuilder;
 use expr::{Expr, Poly, PolyLimits, RelOp, Relation};
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use num_traits::{One, Signed};
+use num_traits::{One, Signed, Zero};
 use verify::{Homogenization, L0Rule, Problem, ProofCert, RadicalLift, verify_proof};
 
 fn flatten_add<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
@@ -93,76 +93,36 @@ fn extract_recip_sqrt_term(e: &Expr, limits: PolyLimits) -> Option<(Poly, Expr)>
     }
 }
 
-/// Extract `(R_sq_expr, opt_rhs_sqrt_radicand, rhs_coeff)` from `other_side`:
-/// - Radical-free `R` => `(R^2, None, 1)`
-/// - `sqrt(B)` => `(B, Some(B), 1)`
-/// - `c * sqrt(B)` or `sqrt(B) / c` or `(1/sqrt(k)) * sqrt(B)` => `(R^2, Some(rad), coeff)`
+/// Recursively compute exact square `e^2` eliminating `sqrt(...)` in products/quotients
+/// (e.g. `3*sqrt(3)/4 -> 27/16`, `sqrt(3)*sqrt(a*b*c*(a+b+c)) -> 3*a*b*c*(a+b+c)`, `1/sqrt(10) -> 1/10`).
+fn square_expr_elim_sqrt(e: &Expr) -> Option<Expr> {
+    if !e.has_radicals() {
+        return Some(Expr::mk_pow(e.clone(), Expr::int(2)));
+    }
+    match e {
+        Expr::Neg(a) => square_expr_elim_sqrt(a),
+        Expr::Call(name, args) if name == "sqrt" && args.len() == 1 && !args[0].has_radicals() => {
+            Some(args[0].clone())
+        }
+        Expr::Mul(a, b) => Some(Expr::mk_mul(
+            square_expr_elim_sqrt(a)?,
+            square_expr_elim_sqrt(b)?,
+        )),
+        Expr::Div(a, b) => Some(Expr::mk_div(
+            square_expr_elim_sqrt(a)?,
+            square_expr_elim_sqrt(b)?,
+        )),
+        _ => None,
+    }
+}
+
+/// Extract `(R_sq_expr, opt_rhs_sqrt_radicand)` from `other_side`.
 fn extract_rhs_sq(other: &Expr) -> Option<(Expr, Option<(Expr, Expr)>)> {
-    if !other.has_radicals() {
-        return Some((Expr::mk_pow(other.clone(), Expr::int(2)), None));
+    let sq = square_expr_elim_sqrt(other)?;
+    if sq.has_radicals() {
+        return None;
     }
-    if let Expr::Call(name, args) = other
-        && name == "sqrt"
-        && args.len() == 1
-        && !args[0].has_radicals()
-    {
-        return Some((args[0].clone(), Some((Expr::int(1), args[0].clone()))));
-    }
-    if let Expr::Mul(a, b) = other {
-        if !a.has_radicals()
-            && let Expr::Call(name, args) = b.as_ref()
-            && name == "sqrt"
-            && args.len() == 1
-            && !args[0].has_radicals()
-        {
-            return Some((
-                Expr::mk_mul(Expr::mk_pow((**a).clone(), Expr::int(2)), args[0].clone()),
-                Some(((**a).clone(), args[0].clone())),
-            ));
-        }
-        if !b.has_radicals()
-            && let Expr::Call(name, args) = a.as_ref()
-            && name == "sqrt"
-            && args.len() == 1
-            && !args[0].has_radicals()
-        {
-            return Some((
-                Expr::mk_mul(Expr::mk_pow((**b).clone(), Expr::int(2)), args[0].clone()),
-                Some(((**b).clone(), args[0].clone())),
-            ));
-        }
-        // `(1 / sqrt(k)) * sqrt(B)` => `sqrt(B / k)`
-        if let Expr::Div(one, sk) = a.as_ref()
-            && !one.has_radicals()
-            && let Expr::Call(nk, ak) = sk.as_ref()
-            && nk == "sqrt"
-            && ak.len() == 1
-            && !ak[0].has_radicals()
-            && let Expr::Call(nb, ab) = b.as_ref()
-            && nb == "sqrt"
-            && ab.len() == 1
-            && !ab[0].has_radicals()
-        {
-            let rad = Expr::mk_div(ab[0].clone(), ak[0].clone());
-            return Some((
-                Expr::mk_mul(Expr::mk_pow((**one).clone(), Expr::int(2)), rad),
-                None, // handled directly via lifting both `sqrt(k)` and `sqrt(B)`!
-            ));
-        }
-    }
-    if let Expr::Div(a, b) = other
-        && !b.has_radicals()
-        && let Expr::Call(name, args) = a.as_ref()
-        && name == "sqrt"
-        && args.len() == 1
-        && !args[0].has_radicals()
-    {
-        return Some((
-            Expr::mk_div(args[0].clone(), Expr::mk_pow((**b).clone(), Expr::int(2))),
-            Some((Expr::mk_div(Expr::int(1), (**b).clone()), args[0].clone())),
-        ));
-    }
-    None
+    Some((sq, None))
 }
 
 fn shift_rule(rule: &L0Rule, offset: usize) -> L0Rule {
@@ -197,6 +157,15 @@ fn shift_rule(rule: &L0Rule, offset: usize) -> L0Rule {
             product_step: product_step + offset,
             pos_factor_step: pos_factor_step + offset,
             quotient: quotient.clone(),
+        },
+        L0Rule::NonNegSquareDiff {
+            lhs_nonneg,
+            rhs_nonneg,
+            sq_diff,
+        } => L0Rule::NonNegSquareDiff {
+            lhs_nonneg: lhs_nonneg + offset,
+            rhs_nonneg: rhs_nonneg + offset,
+            sq_diff: sq_diff + offset,
         },
         L0Rule::RadicalNonNeg(i) => L0Rule::RadicalNonNeg(*i),
         L0Rule::RadicalEq(i) => L0Rule::RadicalEq(*i),
@@ -1262,4 +1231,313 @@ fn assemble_cauchy_upper_cert(
         return Some(cert);
     }
     None
+}
+
+/// Pure-L0 Squaring Lift for `L >= R` / `L <= R` / `L > R` / `L < R` where one side is
+/// radical-free and the other side has a square-root factor (e.g. `3*sqrt(3)/4`, `9*sqrt(2)/4`,
+/// `sqrt(3)*a*b*c`, `sqrt(3)*sqrt(a*b*c*(a+b+c))`, `1/sqrt(10)`).
+/// Squares both sides into a 100% radical-free inequality, solves via `strategy`, and divides
+/// out `L + R > 0` via `DivPosFactor` in pure L0!
+pub fn prove_via_square_lift(
+    problem: &Problem,
+    strategy: &dyn Strategy,
+    config: &ProverConfig,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    if !matches!(
+        problem.goal.op,
+        RelOp::Ge | RelOp::Gt | RelOp::Le | RelOp::Lt
+    ) {
+        return None;
+    }
+    if problem.goal.lhs.has_transcendental() || problem.goal.rhs.has_transcendental() {
+        return None;
+    }
+    let lhs_rad = problem.goal.lhs.has_radicals();
+    let rhs_rad = problem.goal.rhs.has_radicals();
+    // Apply when:
+    // (a) exactly one side has radicals and squares cleanly to a radical-free expression, OR
+    // (b) neither side has radicals, there is a degree-2 equality constraint (e.g. `ab+bc+ca = 1` or `a^2+b^2+c^2 = 1`),
+    //     and `lhs` and `rhs` have opposite homogeneous parity (so squaring makes both even-degree for Upgrade A!).
+    let parity_deg2_lift = if !lhs_rad && !rhs_rad {
+        let has_deg2_eq = problem.assumptions.iter().any(|a| {
+            a.op == RelOp::Eq
+                && a.lhs.denominators().is_empty()
+                && a.rhs.denominators().is_empty()
+                && Poly::from_expr(&a.lhs, limits).is_ok_and(|p| p.is_homogeneous() == Some(2))
+                && Poly::from_expr(&a.rhs, limits).is_ok_and(|p| p.degree() == 0)
+        });
+        if has_deg2_eq
+            && let (Ok((n1, d1)), Ok((n2, d2))) = (
+                Poly::rational_from_expr(&problem.goal.lhs, limits),
+                Poly::rational_from_expr(&problem.goal.rhs, limits),
+            )
+            && let (Some(dn1), Some(dd1), Some(dn2), Some(dd2)) = (
+                n1.is_homogeneous(),
+                d1.is_homogeneous(),
+                n2.is_homogeneous(),
+                d2.is_homogeneous(),
+            )
+        {
+            let deg_l = dn1 as i32 - dd1 as i32;
+            let deg_r = dn2 as i32 - dd2 as i32;
+            (deg_l - deg_r).abs() % 2 == 1
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if lhs_rad == rhs_rad && !parity_deg2_lift {
+        return None;
+    }
+    let (lhs_sq, _) = extract_rhs_sq(&problem.goal.lhs)?;
+    let (rhs_sq, _) = extract_rhs_sq(&problem.goal.rhs)?;
+    if lhs_sq.has_radicals() || rhs_sq.has_radicals() {
+        return None;
+    }
+
+    let sq_prob = Problem {
+        variables: problem.variables.clone(),
+        assumptions: problem.assumptions.clone(),
+        goal: Relation {
+            lhs: lhs_sq,
+            op: problem.goal.op,
+            rhs: rhs_sq,
+        },
+    };
+    let SolveOutcome::Proved(sq_cert) = strategy.solve(&sq_prob, config) else {
+        return None;
+    };
+    if sq_cert.case_split.is_some() || !sq_cert.radical_lifts.is_empty() {
+        return None;
+    }
+
+    let mut builder = CertBuilder::new(limits);
+    builder.seed_assumptions(problem);
+
+    // Lift all square roots in the radical side!
+    let mut lifted_lhs = problem.goal.lhs.clone();
+    let mut lifted_rhs = problem.goal.rhs.clone();
+    let mut r_eqs: Vec<(Poly, usize)> = Vec::new();
+    let rads: Vec<Expr> = problem
+        .goal
+        .lhs
+        .sqrt_radicands()
+        .into_iter()
+        .chain(problem.goal.rhs.sqrt_radicands())
+        .collect();
+    if rads.len() > 2 {
+        return None;
+    }
+    for (ri, rad) in rads.into_iter().enumerate() {
+        if !builder.guard_all_denominators(&rad) {
+            return None;
+        }
+        let (rn, rd) = Poly::rational_from_expr(&rad, limits).ok()?;
+        let rn_expr = rn.to_expr();
+        let (nn_step, strict_p) = if let Some(ps) = builder.prove_pos(&rn_expr) {
+            (ps, true)
+        } else {
+            (builder.prove_nonneg(&rn_expr)?, false)
+        };
+        let rv = format!("__sqr{ri}");
+        let lidx = builder.radical_lifts.len();
+        builder.radical_lifts.push(RadicalLift {
+            var: rv.clone(),
+            radicand: rad.clone(),
+            nonneg_step: nn_step,
+            degree: 2,
+        });
+        let r_nn = builder.push_step(L0Rule::RadicalNonNeg(lidx));
+        let r_eq = builder.push_step(L0Rule::RadicalEq(lidx));
+        builder.nonneg_steps.insert(Poly::var(&rv), r_nn);
+        if strict_p {
+            builder.pos_steps.insert(Poly::var(&rv), r_nn);
+            builder
+                .denom_guards
+                .push((Expr::Call("sqrt".into(), vec![rad.clone()]), r_nn));
+            builder.denom_guards.push((Expr::Var(rv.clone()), r_nn));
+        }
+        let eq_p = rd
+            .mul(&Poly::var(&rv).pow(2, limits).ok()?, limits)
+            .ok()?
+            .sub(&rn, limits)
+            .ok()?;
+        r_eqs.push((eq_p, r_eq));
+        lifted_lhs = lifted_lhs.replace_frac_power(&rad, 2, &rv);
+        lifted_rhs = lifted_rhs.replace_frac_power(&rad, 2, &rv);
+    }
+
+    if lifted_lhs.has_radicals() || lifted_rhs.has_radicals() {
+        return None;
+    }
+    if !builder.guard_all_denominators(&lifted_lhs) || !builder.guard_all_denominators(&lifted_rhs)
+    {
+        return None;
+    }
+
+    // Splice `sq_cert`!
+    let offset = builder.steps.len();
+    let homogenization = sq_cert.homogenization.as_ref().map(|h| Homogenization {
+        scale_sum: h.scale_sum.clone(),
+        pos_sum_step: h.pos_sum_step.map(|s| s + offset),
+        check_origin: h.check_origin,
+    });
+    for (de, sid) in &sq_cert.denom_guards {
+        builder.denom_guards.push((de.clone(), sid + offset));
+    }
+    for rule in &sq_cert.steps {
+        builder.push_step(shift_rule(rule, offset));
+    }
+    let sq_concl = sq_cert.conclusion + offset;
+
+    // Build `nl*dr + nr*dl > 0` and `nl*dr - nr*dl`!
+    let (nl, dl) = Poly::rational_from_expr(&lifted_lhs, limits).ok()?;
+    let (nr, dr) = Poly::rational_from_expr(&lifted_rhs, limits).ok()?;
+    let a_poly = nl.mul(&dr, limits).ok()?;
+    let b_poly = nr.mul(&dl, limits).ok()?;
+    let conj_poly = a_poly.add(&b_poly, limits).ok()?;
+    let diff_poly = match problem.goal.op {
+        RelOp::Ge | RelOp::Gt => a_poly.sub(&b_poly, limits).ok()?,
+        RelOp::Le | RelOp::Lt => b_poly.sub(&a_poly, limits).ok()?,
+        _ => return None,
+    };
+    let conj_pos = builder.prove_pos(&conj_poly.to_expr());
+    let nonneg_pair = if conj_pos.is_none() {
+        let (big_p, small_p) = match problem.goal.op {
+            RelOp::Ge | RelOp::Gt => (&a_poly, &b_poly),
+            RelOp::Le | RelOp::Lt => (&b_poly, &a_poly),
+            _ => return None,
+        };
+        Some((
+            builder.prove_nonneg(&big_p.to_expr())?,
+            builder.prove_nonneg(&small_p.to_expr())?,
+        ))
+    } else {
+        None
+    };
+
+    // Compute exact `sq_target` proved by `sq_concl` and check `conj * diff - sq_target` modulo `r_eqs`!
+    let (snl, sdl) = Poly::rational_from_expr(&sq_prob.goal.lhs, limits).ok()?;
+    let (snr, sdr) = Poly::rational_from_expr(&sq_prob.goal.rhs, limits).ok()?;
+    let sq_raw = snl
+        .mul(&sdr, limits)
+        .ok()?
+        .sub(&snr.mul(&sdl, limits).ok()?, limits)
+        .ok()?;
+    let sq_target = match problem.goal.op {
+        RelOp::Ge | RelOp::Gt => sq_raw,
+        RelOp::Le | RelOp::Lt => sq_raw.neg(),
+        _ => return None,
+    };
+
+    let want_prod = conj_poly.mul(&diff_poly, limits).ok()?;
+    let gap = want_prod.sub(&sq_target, limits).ok()?;
+    let mut ideal_terms: Vec<(Expr, usize)> = Vec::new();
+    if !gap.is_zero() {
+        // Reduce `gap` using `r_eqs`: `r_i^2 = rn_i / rd_i`!
+        let a2 = a_poly.pow(2, limits).ok()?;
+        let b2 = b_poly.pow(2, limits).ok()?;
+        let _ = (a2, b2);
+        // Simple monomial-free reduction: divide `gap` by `r_eqs[0]` (and `r_eqs[1]` if 2 rads)
+        // by checking exact substitution of `r_i^2` in `want_prod`!
+        if r_eqs.len() == 1 {
+            let eq0 = &r_eqs[0].0;
+            // For `eq0 = rd * r^2 - rn`: find exact quotient `q` such that `gap == q * eq0`!
+            let rv = &builder.radical_lifts[0].var;
+            let q = exact_div_by_r_sq(&gap, eq0, rv, limits)?;
+            ideal_terms.push((q.to_expr(), r_eqs[0].1));
+        } else if r_eqs.len() == 2 {
+            let rv0 = &builder.radical_lifts[0].var;
+            let rv1 = &builder.radical_lifts[1].var;
+            let eq0 = &r_eqs[0].0;
+            let eq1 = &r_eqs[1].0;
+            let (q0, rem) = div_rem_by_r_sq(&gap, eq0, rv0, limits)?;
+            let q1 = exact_div_by_r_sq(&rem, eq1, rv1, limits)?;
+            if !q0.is_zero() {
+                ideal_terms.push((q0.to_expr(), r_eqs[0].1));
+            }
+            if !q1.is_zero() {
+                ideal_terms.push((q1.to_expr(), r_eqs[1].1));
+            }
+        } else {
+            return None;
+        }
+    }
+
+    let prod_step = builder.push_step(L0Rule::PolyIdentity {
+        target: want_prod.to_expr(),
+        base: Some(sq_concl),
+        ideal_terms,
+    });
+    let concl = if let Some(cp) = conj_pos {
+        builder.push_step(L0Rule::DivPosFactor {
+            product_step: prod_step,
+            pos_factor_step: cp,
+            quotient: diff_poly.to_expr(),
+        })
+    } else if let Some((lhs_nn, rhs_nn)) = nonneg_pair {
+        builder.push_step(L0Rule::NonNegSquareDiff {
+            lhs_nonneg: lhs_nn,
+            rhs_nonneg: rhs_nn,
+            sq_diff: prod_step,
+        })
+    } else {
+        return None;
+    };
+    let mut cert = builder.finish(concl);
+    cert.homogenization = homogenization;
+    if verify_proof(problem, &cert, limits).is_ok() {
+        return Some(cert);
+    }
+    None
+}
+
+/// Divide `poly` by `eq_p = rd * r^2 - rn` (where `rd` is a non-zero constant) with respect to `r^2`.
+fn div_rem_by_r_sq(
+    poly: &Poly,
+    eq_p: &Poly,
+    r_var: &str,
+    limits: PolyLimits,
+) -> Option<(Poly, Poly)> {
+    // Extract leading coefficient `rd` of `r^2` in `eq_p` (must be a non-zero constant!).
+    let r2_mon = expr::Monomial::from_powers([(r_var.to_string(), 2u32)].into_iter().collect());
+    let rd = eq_p.terms().get(&r2_mon)?.clone();
+    if rd.is_zero() {
+        return None;
+    }
+    let mut rem = poly.clone();
+    let mut quot = Poly::zero();
+    for _ in 0..8 {
+        let mut step_q = Poly::zero();
+        for (m, c) in rem.terms() {
+            let e = m.powers().get(r_var).copied().unwrap_or(0);
+            if e >= 2 {
+                let mut new_p = m.powers().clone();
+                if e == 2 {
+                    new_p.remove(r_var);
+                } else {
+                    new_p.insert(r_var.to_string(), e - 2);
+                }
+                let mut term = Poly::constant(c / &rd);
+                for (v, &pe) in &new_p {
+                    term = term.mul(&Poly::var(v).pow(pe, limits).ok()?, limits).ok()?;
+                }
+                step_q = step_q.add(&term, limits).ok()?;
+            }
+        }
+        if step_q.is_zero() {
+            break;
+        }
+        quot = quot.add(&step_q, limits).ok()?;
+        let sub_p = step_q.mul(eq_p, limits).ok()?;
+        rem = rem.sub(&sub_p, limits).ok()?;
+    }
+    Some((quot, rem))
+}
+
+fn exact_div_by_r_sq(poly: &Poly, eq_p: &Poly, r_var: &str, limits: PolyLimits) -> Option<Poly> {
+    let (q, rem) = div_rem_by_r_sq(poly, eq_p, r_var, limits)?;
+    if rem.is_zero() { Some(q) } else { None }
 }

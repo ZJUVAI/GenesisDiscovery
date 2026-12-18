@@ -127,6 +127,7 @@ pub fn prove_via_even_power_subst(
     let cert = ProofCert {
         radical_lifts: vec![],
         homogenization,
+        case_split: None,
         steps: builder.steps,
         denom_guards,
         conclusion: concl,

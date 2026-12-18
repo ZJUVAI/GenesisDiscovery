@@ -5,7 +5,8 @@ pub mod model;
 
 pub use checker::{VerifyError, verify_counterexample, verify_proof};
 pub use model::{
-    CounterexampleCert, EvidenceLevel, Homogenization, L0Rule, Problem, ProofCert, RadicalLift,
+    CaseSplitCert, CounterexampleCert, EvidenceLevel, Homogenization, L0Rule, Problem, ProofCert,
+    RadicalLift,
 };
 
 pub fn version() -> &'static str {
@@ -58,6 +59,7 @@ mod tests {
                 },
             ],
             homogenization: None,
+            case_split: None,
             steps: vec![
                 L0Rule::Assume(0),                       // 0: a >= 0
                 L0Rule::Assume(1),                       // 1: b >= 0
@@ -89,6 +91,7 @@ mod tests {
         let cert = ProofCert {
             radical_lifts: vec![],
             homogenization: None,
+            case_split: None,
             steps: vec![L0Rule::ConstZero],
             denom_guards: vec![],
             conclusion: 0,
@@ -111,6 +114,7 @@ mod tests {
         let cert = ProofCert {
             radical_lifts: vec![],
             homogenization: None,
+            case_split: None,
             steps: vec![L0Rule::SquareNonNeg(parse("x")?)],
             denom_guards: vec![],
             conclusion: 0,
@@ -138,6 +142,7 @@ mod tests {
                 pos_sum_step: None,
                 check_origin: true,
             }),
+            case_split: None,
             steps: vec![
                 L0Rule::HomogUnit,
                 L0Rule::ConstPos(rat(1, 1)),
@@ -167,6 +172,7 @@ mod tests {
         let cert = ProofCert {
             radical_lifts: vec![],
             homogenization: None,
+            case_split: None,
             steps: vec![L0Rule::SquareNonNeg(parse("(a + b + c)^250")?)],
             denom_guards: vec![],
             conclusion: 0,

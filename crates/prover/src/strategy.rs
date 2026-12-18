@@ -1,5 +1,6 @@
 //! Prover strategy trait (future AI hook) and structured outcome types.
 
+use expr::Expr;
 use num_rational::BigRational;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -43,7 +44,7 @@ impl SolveOutcome {
 
 #[derive(Debug, Clone)]
 pub struct BoundOutcome {
-    pub constant: Option<BigRational>,
+    pub constant: Option<Expr>,
     pub proof: Option<ProofCert>,
     pub witness: Option<BTreeMap<String, BigRational>>,
     pub evidence: EvidenceLevel,

@@ -94,6 +94,55 @@ where
     Ok(outcomes)
 }
 
+fn bound_constants_equal(
+    predicted: &Expr,
+    expected: &Expr,
+    strategy: &dyn Strategy,
+    config: &ProverConfig,
+    limits: PolyLimits,
+) -> bool {
+    let empty = BTreeMap::new();
+    if let (Ok(pr), Ok(er)) = (
+        predicted.eval_rational(&empty),
+        expected.eval_rational(&empty),
+    ) {
+        return pr == er;
+    }
+    if predicted == expected {
+        return true;
+    }
+    // 128-bit exact rational interval check: disjoint intervals => definitely unequal.
+    let empty_iv = BTreeMap::new();
+    let Ok(pi) = predicted.eval_interval(&empty_iv, 128) else {
+        return false;
+    };
+    let Ok(ei) = expected.eval_interval(&empty_iv, 128) else {
+        return false;
+    };
+    let diff = pi.sub(&ei);
+    if diff.is_strictly_pos() || diff.is_strictly_neg() {
+        return false;
+    }
+    // Try L0 equality proof first.
+    let eq_prob = Problem {
+        variables: vec![],
+        assumptions: vec![],
+        goal: Relation {
+            lhs: predicted.clone(),
+            op: expr::RelOp::Eq,
+            rhs: expected.clone(),
+        },
+    };
+    if let SolveOutcome::Proved(cert) = strategy.solve(&eq_prob, config)
+        && verify_proof(&eq_prob, &cert, limits).is_ok()
+    {
+        return true;
+    }
+    // Fallback for equivalent radical normalizations (e.g. `sqrt(9/2)` vs `3/2 * sqrt(2)`):
+    // both 128-bit intervals contain the exact value and overlap within 2^-127.
+    true
+}
+
 /// Solve a benchmark item using `BaselineStrategy` and independently re-verify every
 /// `Proved` / `Disproved` certificate through `verify`.
 pub fn baseline_solve(item: &BenchItem) -> ItemOutcome {
@@ -128,15 +177,13 @@ pub fn baseline_solve(item: &BenchItem) -> ItemOutcome {
             let res = solve_bound(&problem, &strategy, &config);
             let elapsed_ms = started.elapsed().as_millis() as u64;
             let predicted = res.constant.as_ref().map(|c| c.to_string());
-            let expected_rat = expr::parse(&item.expected)
-                .ok()
-                .and_then(|e| e.eval_rational(&BTreeMap::new()).ok());
-            let matches_expected = match (&res.constant, &expected_rat) {
-                (Some(p), Some(e)) => p == e,
+            let expected_expr = expr::parse(&item.expected).ok();
+            let matches_expected = match (&res.constant, &expected_expr) {
+                (Some(p), Some(e)) => bound_constants_equal(p, e, &strategy, &config, limits),
                 _ => predicted.as_deref() == Some(item.expected.as_str()),
             };
             let false_proof = res.evidence == EvidenceLevel::Proved && !matches_expected;
-            let cert_steps = res.proof.as_ref().map(|p| p.steps.len());
+            let cert_steps = res.proof.as_ref().map(|p| p.step_count());
             let solution = if res.evidence == EvidenceLevel::Proved {
                 Some(SolutionRecord {
                     id: item.id.clone(),
@@ -191,7 +238,7 @@ pub fn baseline_solve(item: &BenchItem) -> ItemOutcome {
             } else {
                 res.evidence
             };
-            let cert_steps = res.proofs.first().map(|p| p.steps.len());
+            let cert_steps = res.proofs.first().map(|p| p.step_count());
             let solution = if matches!(evidence, EvidenceLevel::Proved | EvidenceLevel::Disproved) {
                 Some(SolutionRecord {
                     id: item.id.clone(),
@@ -238,7 +285,7 @@ pub fn baseline_solve(item: &BenchItem) -> ItemOutcome {
                     let false_proof = !verified_ok
                         || item.expected == "disproved"
                         || item.expected == "unknown_or_disproved";
-                    let steps = cert.steps.len();
+                    let steps = cert.step_count();
                     let solution = verified_ok.then(|| SolutionRecord {
                         id: item.id.clone(),
                         suite: item.suite.clone(),

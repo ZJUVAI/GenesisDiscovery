@@ -754,6 +754,7 @@ pub fn prove_radical_sum_via_cauchy(
     let cert = ProofCert {
         radical_lifts: builder.radical_lifts,
         homogenization,
+        case_split: None,
         steps: builder.steps,
         denom_guards: builder.denom_guards,
         conclusion: concl,

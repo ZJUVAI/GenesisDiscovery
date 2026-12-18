@@ -14,6 +14,7 @@
 //!    `__u_k -> prod_{j=k}^{n-2} a_j` (`__u_{n-1} -> 1`), linking to `problem.goal` via
 //!    `PolyIdentity` + `DivPosFactor` in 100% pure L0!
 
+use crate::cauchy::{prove_via_complement_titu, prove_via_titu_cauchy};
 use crate::sos::prove_inequality_sos;
 use egraph::CertBuilder;
 use expr::{Expr, Poly, PolyLimits, RelOp, Relation};
@@ -295,14 +296,35 @@ pub fn prove_via_prod_one_param(
         },
     };
 
-    let sub_cert = prove_inequality_sos(
+    let sub_cert = prove_via_titu_cauchy(
         &reduced_prob,
         max_mult_deg,
         max_sos_deg,
         max_sos_vars,
         limits,
-    )?;
-    if sub_cert.homogenization.is_some() || !sub_cert.radical_lifts.is_empty() {
+    )
+    .or_else(|| {
+        prove_via_complement_titu(
+            &reduced_prob,
+            max_mult_deg,
+            max_sos_deg,
+            max_sos_vars,
+            limits,
+        )
+    })
+    .or_else(|| {
+        prove_inequality_sos(
+            &reduced_prob,
+            max_mult_deg,
+            max_sos_deg,
+            max_sos_vars,
+            limits,
+        )
+    })?;
+    if sub_cert.homogenization.is_some()
+        || !sub_cert.radical_lifts.is_empty()
+        || sub_cert.case_split.is_some()
+    {
         return None;
     }
 

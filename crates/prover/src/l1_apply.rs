@@ -818,10 +818,6 @@ pub fn prove_kth_root_sum_via_l1(
         _ => return None,
     };
 
-    if !rad_side.denominators().is_empty() {
-        return None;
-    }
-
     let mut raw_terms = Vec::new();
     flatten_add(rad_side, &mut raw_terms);
     if raw_terms.is_empty() {
@@ -838,7 +834,8 @@ pub fn prove_kth_root_sum_via_l1(
     let mut has_new_feature = false;
     for t in &raw_terms {
         let (p, a, k) = extract_poly_kth_root(t, limits)?;
-        if !a.denominators().is_empty() {
+        // Allow constant denominators (e.g. `9/4`) inside `a`, reject variable denominators.
+        if a.denominators().iter().any(|d| !matches!(d, Expr::Num(_))) {
             return None;
         }
         if k >= 3 || p.degree() >= 1 {
@@ -1128,7 +1125,8 @@ pub fn prove_cuberoot_sum_via_power_mean(
     let mut rads: Vec<Expr> = Vec::with_capacity(m);
     for t in &raw_terms {
         let (p, a, k) = extract_poly_kth_root(t, limits)?;
-        if k != 3 || p != Poly::one() || !a.denominators().is_empty() {
+        if k != 3 || p != Poly::one() || a.denominators().iter().any(|d| !matches!(d, Expr::Num(_)))
+        {
             return None;
         }
         rads.push(a);

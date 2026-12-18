@@ -390,6 +390,24 @@ fn solve_weighted_sos(
             limits,
         )
         .or_else(|| {
+            if weights.len() > 1
+                && weights[0].step_id.is_none()
+                && sos_deg <= 6
+                && sos_deg.is_multiple_of(2)
+            {
+                solve_weighted_sos_unscaled(
+                    &norm_target,
+                    sos_deg,
+                    &weights[0..1],
+                    eq_constraints,
+                    vars,
+                    limits,
+                )
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
             if (2..=4).contains(&vars.len()) && sos_deg <= 8 {
                 solve_weighted_sos_dynamic_facial(
                     &norm_target,
@@ -422,7 +440,24 @@ fn solve_weighted_sos(
     if res.is_some() {
         return res;
     }
-    // Pure fallback (0% regression risk, 0ms cost on already-solved items):
+    // Pure fallback 1: if `weights.len() > 1` (e.g., unused positive-orthant `a, b, c` blocks on a
+    // globally-SOS polynomial like `(a^2+2)(b^2+2)(c^2+2) - 9*(ab+bc+ca)`), try `1`-only pure SOS!
+    if weights.len() > 1
+        && weights[0].step_id.is_none()
+        && sos_deg <= 6
+        && sos_deg.is_multiple_of(2)
+        && let Some(res) = solve_weighted_sos_unscaled(
+            target,
+            sos_deg,
+            &weights[0..1],
+            eq_constraints,
+            vars,
+            limits,
+        )
+    {
+        return Some(res);
+    }
+    // Pure fallback 2 (0% regression risk, 0ms cost on already-solved items):
     // Dynamically discover exact rational zeros (including asymmetric zeros like `(2, 4, 8)`,
     // `(4/5, 1/5, 0)`, `(1/6, 1/6, 2/3)`, `(1, 1, 1)`) and run exact rational Facial Reduction!
     if (2..=4).contains(&vars.len()) && sos_deg <= 8 {

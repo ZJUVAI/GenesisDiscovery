@@ -41,6 +41,9 @@ pub fn prove_via_buffalo_way(
     {
         return None;
     }
+    if problem.variables.len() == 2 {
+        return prove_via_buffalo_way_2var(problem, allow_sos, limits);
+    }
     if problem.variables.len() != 3 {
         return None;
     }
@@ -136,18 +139,51 @@ pub fn prove_via_buffalo_way(
         q_polys.push(qp);
     }
 
-    // Fast-path `(a + b + c)` multiplier: if `!all_fast`, check whether `(a + b + c) * work_poly`
-    // has ALL non-negative Buffalo coefficients across all 6 orderings (< 1 ms, zero SDP!).
+    // Fast-path Pólya multipliers: if `!all_fast`, check whether `M * work_poly` has ALL non-negative
+    // Buffalo coefficients across all 6 orderings (< 2 ms total, zero SDP!) for
+    // `M in { a+b+c, (a+b+c)^2, ab+bc+ca, (a+b+c)^3 }` (when `deg(M * work_poly) <= 16`).
     let mut mult_pos_poly: Option<Poly> = None;
     if !all_fast && work_poly.degree() <= 15 {
-        let sum_abc = Poly::var(a_var)
+        let mut mult_cands: Vec<Poly> = Vec::new();
+        if let Ok(s_abc) = Poly::var(a_var)
             .add(&Poly::var(b_var), limits)
-            .ok()
-            .and_then(|p| p.add(&Poly::var(c_var), limits).ok());
-        if let Some(s_abc) = sum_abc
-            && base_builder.prove_pos(&s_abc.to_expr()).is_some()
-            && let Ok(mult_work) = work_poly.mul(&s_abc, limits)
+            .and_then(|p| p.add(&Poly::var(c_var), limits))
         {
+            mult_cands.push(s_abc.clone());
+            if work_poly.degree() <= 14
+                && let Ok(s2) = s_abc.pow(2, limits)
+            {
+                mult_cands.push(s2);
+            }
+            if work_poly.degree() <= 13
+                && let Ok(s3) = s_abc.pow(3, limits)
+            {
+                mult_cands.push(s3);
+            }
+        }
+        if work_poly.degree() <= 14
+            && let Ok(e2) = Poly::var(a_var)
+                .mul(&Poly::var(b_var), limits)
+                .and_then(|p| {
+                    Poly::var(b_var)
+                        .mul(&Poly::var(c_var), limits)
+                        .and_then(|q| p.add(&q, limits))
+                })
+                .and_then(|p| {
+                    Poly::var(c_var)
+                        .mul(&Poly::var(a_var), limits)
+                        .and_then(|q| p.add(&q, limits))
+                })
+        {
+            mult_cands.push(e2);
+        }
+        for cand_m in mult_cands {
+            if base_builder.prove_pos(&cand_m.to_expr()).is_none() {
+                continue;
+            }
+            let Ok(mult_work) = work_poly.mul(&cand_m, limits) else {
+                continue;
+            };
             let mut m_qps = Vec::with_capacity(6);
             let mut m_fast = true;
             for &(xv, yv, zv) in &perms {
@@ -165,7 +201,8 @@ pub fn prove_via_buffalo_way(
             if m_fast && m_qps.len() == 6 {
                 q_polys = m_qps;
                 all_fast = true;
-                mult_pos_poly = Some(s_abc);
+                mult_pos_poly = Some(cand_m);
+                break;
             }
         }
     }
@@ -604,6 +641,329 @@ fn detect_and_homogenize(
             }
             return Some((homog, quotient, *eq_step));
         }
+    }
+    None
+}
+
+/// 2-variable Buffalo Way (`x = z + u, y = z`, 2-leaf `CaseSplitCert` on `a - b`), up to degree 16,
+/// with auto-homogenization for `a + b = K`, `a^2 + b^2 = K`, `a*b = K`, Pólya multipliers `(a+b)^k`,
+/// and optional SOS fallback on `(z, u) >= 0`.
+fn prove_via_buffalo_way_2var(
+    problem: &Problem,
+    allow_sos: bool,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    let is_strict = matches!(problem.goal.op, RelOp::Gt | RelOp::Lt);
+    let a_var = &problem.variables[0];
+    let b_var = &problem.variables[1];
+
+    let mut base_builder = CertBuilder::new(limits);
+    base_builder.seed_assumptions(problem);
+    for v in &problem.variables {
+        if !base_builder.nonneg_steps.contains_key(&Poly::var(v)) {
+            return None;
+        }
+    }
+    if !base_builder.guard_all_denominators(&problem.goal.lhs)
+        || !base_builder.guard_all_denominators(&problem.goal.rhs)
+    {
+        return None;
+    }
+
+    let (nl, dl) = Poly::rational_from_expr(&problem.goal.lhs, limits).ok()?;
+    let (nr, dr) = Poly::rational_from_expr(&problem.goal.rhs, limits).ok()?;
+    let raw_diff = nl
+        .mul(&dr, limits)
+        .ok()?
+        .sub(&nr.mul(&dl, limits).ok()?, limits)
+        .ok()?;
+    let target_poly = match problem.goal.op {
+        RelOp::Ge | RelOp::Gt => raw_diff,
+        RelOp::Le | RelOp::Lt => raw_diff.neg(),
+        _ => return None,
+    };
+    if target_poly.is_zero() || target_poly.degree() > 16 {
+        return None;
+    }
+
+    let eq_constraints: Vec<(Poly, usize)> = base_builder
+        .eq_steps
+        .iter()
+        .map(|(p, &s)| (p.clone(), s))
+        .collect();
+    let homog_info: Option<(Poly, Poly, usize)> =
+        detect_and_homogenize(&target_poly, &eq_constraints, limits);
+    let work_poly = match &homog_info {
+        Some((hp, _, _)) => hp,
+        None => &target_poly,
+    };
+    if work_poly.degree() > 16 {
+        return None;
+    }
+
+    let all_pos = problem
+        .variables
+        .iter()
+        .all(|v| base_builder.pos_steps.contains_key(&Poly::var(v)));
+
+    let sub_2 = |poly: &Poly, xv: &str, yv: &str| -> Option<Poly> {
+        let pz = Poly::var("__bz");
+        let pu = Poly::var("__bu");
+        let px = pz.add(&pu, limits).ok()?;
+        let mut out = Poly::zero();
+        for (m, c) in poly.terms() {
+            let mut term = Poly::constant(c.clone());
+            for (v, &e) in m.powers() {
+                let base = if v == xv {
+                    &px
+                } else if v == yv {
+                    &pz
+                } else {
+                    return None;
+                };
+                term = term.mul(&base.pow(e, limits).ok()?, limits).ok()?;
+            }
+            out = out.add(&term, limits).ok()?;
+        }
+        Some(out)
+    };
+
+    let is_fast_qp = |qp: &Poly| -> bool {
+        if qp.terms().values().any(Signed::is_negative) {
+            return false;
+        }
+        if !is_strict {
+            return true;
+        }
+        qp.terms().iter().any(|(m, c)| {
+            c.is_positive()
+                && m.powers().get("__bu").copied().unwrap_or(0) == 0
+                && (m.powers().get("__bz").copied().unwrap_or(0) == 0 || all_pos)
+        })
+    };
+
+    let perms: [(&str, &str); 2] = [(a_var, b_var), (b_var, a_var)];
+    let mut q_polys: Vec<Poly> = Vec::with_capacity(2);
+    let mut all_fast = true;
+    for &(xv, yv) in &perms {
+        let qp = sub_2(work_poly, xv, yv)?;
+        if !is_fast_qp(&qp) {
+            all_fast = false;
+        }
+        q_polys.push(qp);
+    }
+
+    let mut mult_pos_poly: Option<Poly> = None;
+    if !all_fast
+        && work_poly.degree() <= 15
+        && let Ok(s_ab) = Poly::var(a_var).add(&Poly::var(b_var), limits)
+        && base_builder.prove_pos(&s_ab.to_expr()).is_some()
+    {
+        for k in 1..=2u32 {
+            if work_poly.degree() + k > 16 {
+                break;
+            }
+            if let Ok(mk) = s_ab.pow(k, limits)
+                && let Ok(mw) = work_poly.mul(&mk, limits)
+                && let (Some(q0), Some(q1)) = (sub_2(&mw, a_var, b_var), sub_2(&mw, b_var, a_var))
+                && is_fast_qp(&q0)
+                && is_fast_qp(&q1)
+            {
+                q_polys = vec![q0, q1];
+                all_fast = true;
+                mult_pos_poly = Some(mk);
+                break;
+            }
+        }
+    }
+
+    if !all_fast && !allow_sos {
+        return None;
+    }
+
+    let mut sos_cache: BTreeMap<Poly, ProofCert> = BTreeMap::new();
+    if !all_fast {
+        let z_op = if all_pos { RelOp::Gt } else { RelOp::Ge };
+        for qp in &q_polys {
+            if is_fast_qp(qp) || sos_cache.contains_key(qp) {
+                continue;
+            }
+            if qp.degree() > 12 {
+                return None;
+            }
+            let q_prob = Problem {
+                variables: vec!["__bz".into(), "__bu".into()],
+                assumptions: vec![
+                    Relation {
+                        lhs: Expr::Var("__bz".into()),
+                        op: z_op,
+                        rhs: Expr::int(0),
+                    },
+                    Relation {
+                        lhs: Expr::Var("__bu".into()),
+                        op: RelOp::Ge,
+                        rhs: Expr::int(0),
+                    },
+                ],
+                goal: Relation {
+                    lhs: qp.to_expr(),
+                    op: if is_strict { RelOp::Gt } else { RelOp::Ge },
+                    rhs: Expr::int(0),
+                },
+            };
+            let q_cert = prove_inequality_sos(&q_prob, 1, 12, 2, limits)?;
+            if q_cert.homogenization.is_some()
+                || !q_cert.radical_lifts.is_empty()
+                || q_cert.case_split.is_some()
+            {
+                return None;
+            }
+            sos_cache.insert(qp.clone(), q_cert);
+        }
+    }
+
+    let make_leaf = |perm_idx: usize, branch_assump: Relation| -> Option<ProofCert> {
+        let (xv, yv) = perms[perm_idx];
+        let qp = &q_polys[perm_idx];
+        let mut full_assumps = problem.assumptions.clone();
+        full_assumps.push(branch_assump);
+        let branch_prob = Problem {
+            variables: problem.variables.clone(),
+            assumptions: full_assumps,
+            goal: problem.goal.clone(),
+        };
+        let mut builder = CertBuilder::new(limits);
+        builder.seed_assumptions(&branch_prob);
+        if !builder.guard_all_denominators(&branch_prob.goal.lhs)
+            || !builder.guard_all_denominators(&branch_prob.goal.rhs)
+        {
+            return None;
+        }
+        let (z_step, z_is_pos) = if let Some(&ps) = builder.pos_steps.get(&Poly::var(yv)) {
+            (ps, true)
+        } else {
+            (*builder.nonneg_steps.get(&Poly::var(yv))?, false)
+        };
+        let u_poly = Poly::var(xv).sub(&Poly::var(yv), limits).ok()?;
+        let u_step = *builder.nonneg_steps.get(&u_poly)?;
+
+        let work_step = if let Some(q_cert) = sos_cache.get(qp) {
+            let mut sub_map = BTreeMap::new();
+            sub_map.insert("__bz".to_string(), Expr::Var(yv.to_string()));
+            sub_map.insert(
+                "__bu".to_string(),
+                Expr::mk_sub(Expr::Var(xv.to_string()), Expr::Var(yv.to_string())),
+            );
+            let mut remap = Vec::with_capacity(q_cert.steps.len());
+            for rule in &q_cert.steps {
+                let nid = match rule {
+                    L0Rule::Assume(0) => z_step,
+                    L0Rule::Assume(1) => u_step,
+                    L0Rule::Assume(_) => return None,
+                    L0Rule::ConstPos(c) => builder.push_step(L0Rule::ConstPos(c.clone())),
+                    L0Rule::ConstZero => builder.push_step(L0Rule::ConstZero),
+                    L0Rule::SquareNonNeg(e) => {
+                        builder.push_step(L0Rule::SquareNonNeg(e.substitute(&sub_map)))
+                    }
+                    L0Rule::AddNonNeg(a, b) => {
+                        builder.push_step(L0Rule::AddNonNeg(remap[*a], remap[*b]))
+                    }
+                    L0Rule::MulNonNeg(a, b) => {
+                        builder.push_step(L0Rule::MulNonNeg(remap[*a], remap[*b]))
+                    }
+                    L0Rule::MulPos(a, b) => builder.push_step(L0Rule::MulPos(remap[*a], remap[*b])),
+                    L0Rule::WeakenGtToGe(a) => builder.push_step(L0Rule::WeakenGtToGe(remap[*a])),
+                    L0Rule::PolyIdentity {
+                        target,
+                        base,
+                        ideal_terms,
+                    } => builder.push_step(L0Rule::PolyIdentity {
+                        target: target.substitute(&sub_map),
+                        base: base.map(|b| remap[b]),
+                        ideal_terms: ideal_terms
+                            .iter()
+                            .map(|(h, id)| (h.substitute(&sub_map), remap[*id]))
+                            .collect(),
+                    }),
+                    L0Rule::DivPosFactor {
+                        product_step,
+                        pos_factor_step,
+                        quotient,
+                    } => builder.push_step(L0Rule::DivPosFactor {
+                        product_step: remap[*product_step],
+                        pos_factor_step: remap[*pos_factor_step],
+                        quotient: quotient.substitute(&sub_map),
+                    }),
+                    _ => return None,
+                };
+                remap.push(nid);
+            }
+            remap[q_cert.conclusion]
+        } else {
+            emit_nonneg_poly_steps(&mut builder, qp, z_step, z_is_pos, u_step, u_step)?
+        };
+
+        let unmult_step = if let Some(ref mp) = mult_pos_poly {
+            let m_pos = builder.prove_pos(&mp.to_expr())?;
+            let mult_work_poly = work_poly.mul(mp, limits).ok()?;
+            let pid = builder.push_step(L0Rule::PolyIdentity {
+                target: mult_work_poly.to_expr(),
+                base: Some(work_step),
+                ideal_terms: vec![],
+            });
+            builder.push_step(L0Rule::DivPosFactor {
+                product_step: pid,
+                pos_factor_step: m_pos,
+                quotient: work_poly.to_expr(),
+            })
+        } else {
+            work_step
+        };
+
+        let ideal_terms = if let Some((_, ref hq, eq_step)) = homog_info {
+            vec![(hq.to_expr(), eq_step)]
+        } else {
+            vec![]
+        };
+        let concl = builder.push_step(L0Rule::PolyIdentity {
+            target: target_poly.to_expr(),
+            base: Some(unmult_step),
+            ideal_terms,
+        });
+        Some(builder.finish(concl))
+    };
+
+    let ab = Expr::mk_sub(Expr::Var(a_var.clone()), Expr::Var(b_var.clone()));
+    let leaf0 = make_leaf(
+        0,
+        Relation {
+            lhs: ab.clone(),
+            op: RelOp::Ge,
+            rhs: Expr::int(0),
+        },
+    )?;
+    let leaf1 = make_leaf(
+        1,
+        Relation {
+            lhs: Expr::mk_neg(ab.clone()),
+            op: RelOp::Ge,
+            rhs: Expr::int(0),
+        },
+    )?;
+    let root_cert = ProofCert {
+        radical_lifts: vec![],
+        homogenization: None,
+        case_split: Some(Box::new(CaseSplitCert {
+            split_expr: ab,
+            nonneg_branch: Box::new(leaf0),
+            nonpos_branch: Box::new(leaf1),
+        })),
+        steps: vec![],
+        denom_guards: vec![],
+        conclusion: 0,
+    };
+    if verify_proof(problem, &root_cert, limits).is_ok() {
+        return Some(root_cert);
     }
     None
 }

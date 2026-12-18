@@ -709,11 +709,19 @@ fn verify_proof_inner(
                 };
                 let a2 = a_poly.mul(a_poly, limits)?;
                 let b2 = b_poly.mul(b_poly, limits)?;
-                let expected = a2.sub(&b2, limits)?;
+                let expected2 = a2.sub(&b2, limits)?;
+                let expected3 = a_poly
+                    .pow(3, limits)
+                    .and_then(|a3| b_poly.pow(3, limits).and_then(|b3| a3.sub(&b3, limits)))
+                    .ok();
                 let diff = a_poly.sub(b_poly, limits)?;
                 match get_fact(*sq_diff, step_idx, &facts)? {
-                    Fact::Ge(p) if p == &expected => Fact::Ge(diff),
-                    Fact::Gt(p) if p == &expected => Fact::Gt(diff),
+                    Fact::Ge(p) if p == &expected2 || expected3.as_ref() == Some(p) => {
+                        Fact::Ge(diff)
+                    }
+                    Fact::Gt(p) if p == &expected2 || expected3.as_ref() == Some(p) => {
+                        Fact::Gt(diff)
+                    }
                     Fact::Ge(_) | Fact::Gt(_) => {
                         return Err(VerifyError::PolyIdentityMismatch(step_idx));
                     }

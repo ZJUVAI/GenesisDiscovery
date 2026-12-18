@@ -90,8 +90,8 @@ pub enum L0Rule {
         pos_factor_step: usize,
         quotient: Expr,
     },
-    /// Non-negative square difference:
-    /// given `Ge/Gt(A)`, `Ge/Gt(B)`, and `Ge(A^2 - B^2)` (or `Gt(A^2 - B^2)`),
+    /// Non-negative square/cube difference (ordered-field monotonicity of `x^k` on `x >= 0`, `k in {2, 3}`):
+    /// given `Ge/Gt(A)`, `Ge/Gt(B)`, and `Ge(A^k - B^k)` (or `Gt(A^k - B^k)`),
     /// derives `Ge(A - B)` (or `Gt(A - B)`).
     NonNegSquareDiff {
         lhs_nonneg: usize,

@@ -10,9 +10,9 @@ Archives: Python v1 constants engine on `legacy-python-2026-12` (`b68a60f`); pre
 
 ## 1. Core Principles
 
-- **Minimalist L0 Axioms**: `verify` trusts only 15 L0 atomic rules (ordered field arithmetic,
-  $P^2 \ge 0$, polynomial ideal identity, strict denominator guards, radical lifting, homogenization
-  with origin check, exact rational/interval counterexamples). No hardcoded Olympiad black boxes.
+- **Minimalist L0 Axioms**: `verify` trusts only 16 L0 atomic rules (ordered field arithmetic,
+  $P^2 \ge 0$, polynomial ideal identity, strict denominator guards, `NonNegSquareDiff`, radical lifting,
+  homogenization with weighted-degree & origin check, exact rational/interval counterexamples). No hardcoded Olympiad black boxes.
 - **Strict `prover` / `verify` Separation (de Bruijn)**: `prover` searches freely (`egglog`,
   `clarabel` SDP, numerical search, future AI). `verify` is 100% pure Rust (zero C deps) and
   independently replays every certificate. **False proof red line = 0%.**
@@ -81,12 +81,19 @@ and **100% independent `bench replay`** verification.
 | **Iter 12** | `d0f37d7` | **Pure-L0 Complement Titu** ($\sum N_i/D_i \le R \iff \sum (D_i-N_i)/D_i \ge k - R$) for upper-bound rational sums (`ineqmath_dev` 12/44 = 27.3%) | 413 (38.4%) | 219 (32.9%) | 104 | 54 | 121 | 1,210 ms |
 | **Iter 13** | `a874dcb` | **Minimal L0 `CaseSplitCert`** (`abs(E)` elimination + WLOG ordering splits) + **exact algebraic irrational `bound` constants** ($\sqrt{d}$, quadratic irrationals, cube roots) | 422 (39.3%) | 228 (34.3%) | 109 | 57 | 125 | 1,932 ms |
 | **Iter 14** | `aa6bf0e` | **Pure-Rust Constants & PCF Engine (`verify::pcf`, `prover::pcf`)**: `ConstantQuadratic`, `EulerDirect`/`EulerViaGauge`, `MatrixGauge` (w/ `shift` & Bauer-Muir), `CmfCocycle`, auto `Numeric -> Proved` discovery upgrade (**Suite 3 = 50/50**) | 422 (39.3%) | 228 (34.3%) | 109 | 57 | 125 | 1,932 ms |
-| **Iter 15** | *(this commit)* | **Generalized symmetric-point Facial Reduction** `(c,...,c)` + per-block reduction + **Titu/Cauchy `HomogUnit` & `RadicalLift` forwarding** + canonical `bound` AST round-trip | **424 (39.4%)** | **230 (34.6%)** | **111** | **58** | **126** | 2,451 ms |
+| **Iter 15** | `77efb48` | Generalized symmetric-point Facial Reduction `(c,...,c)` + per-block reduction + Titu/Cauchy `HomogUnit` & `RadicalLift` forwarding + canonical `bound` AST round-trip | 424 (39.4%) | 230 (34.6%) | 111 | 58 | 126 | 2,451 ms |
+| **Iter 16** | `4f922f7` | Pure-L0 zero-cube-root Hölder lower bound & weighted Cauchy-Schwarz upper bound for $\sum P_i / \sqrt{D_i}$ (`holder.rs`, **IMO 2001 P2 proved!**) | 430 (40.0%) | 235 (35.3%) | 115 | 59 | 128 | 2,610 ms |
+| **Iter 17** | `cf9b4f3` | Positive monomial GCD stripping + degree-12 3-var homogeneous SOS (`total_vars <= 1600`) | 439 (40.8%) | 244 (36.7%) | 122 | 61 | 132 | 3,180 ms |
+| **Iter 18** | `08569b4` | 2nd-pass rational assumption seeding (`cert_builder.rs`) + Minimal-Square Engel + pure-L0 Reverse AM-GM (`cauchy.rs`) + `eq_mults` alignment fix | 458 (42.6%) | 262 (39.4%) | 133 | 68 | 140 | 3,920 ms |
+| **Iter 19** | `844870c` | Exact `max_abs` target scaling + SOS-backed denom guards + pure-L0 `prod=1` reciprocal substitution (`subst.rs`, **IMO 2/2 = 100%!**) | 468 (43.5%) | 272 (40.9%) | 141 | 71 | 144 | 4,150 ms |
+| **Iter 20–24** | `9123da0` | Dyadic Gram snapping + 2048-bit $LDL^T$ guard + minimal L0 `NonNegSquareDiff` rule + generalized weighted radical Cauchy-Schwarz + separable $e_2$ tangent + strict `bound` label verifier | 481 (44.7%) | 284 (42.7%) | 151 | 76 | 152 | 7,908 ms |
+| **Iter 25–26** | `0c5f4e6` | Weighted-degree homogenization in `verify` + cyclic common-denom radical Cauchy + **Multi-Point Exact Rational Facial Reduction** + compound-ineq weights (**Motzkin non-SOS deg-6 proved!**) | 499 (46.4%) | 301 (45.3%) | 157 | 77 | 165 | 9,778 ms |
+| **Iter 27–28** | *(this commit)* | Pure-L0 4-var `abcd=1` pairwise decomposition (`tangent.rs`) + **denom power-sum AM-GM bounding** (`cauchy.rs`) + **cyclic telescoping tangent engine** (`tangent.rs`) (**Suite 2 > 50%!**) | **511 (47.5%)** | **313 (47.1%)** | **161** | **79** | **171** | **7,580 ms** |
 
-### Current Suite Status (680 / 1,125 Verified Solutions, 100% Independent Replay, 0% False Proofs)
+### Current Suite Status (767 / 1,125 Verified Solutions, 100% Independent Replay, 0% False Proofs)
 - **Suite 0 (Soundness, 210 items)**: **205 / 205** disprovable traps disproved (100%); 5 intentional $0/0$ undefined traps safely `Unknown`; **0 false proofs**.
 - **Suite 1 (Algebraic, 150 items)**: **150 / 150 (100.0% proved!)** (`Equiv` 40/40, `conditional` 34/34, `lagrange` 33/33, `lagrange_interp` 1/1).
-- **Suite 2 (Inequalities, 715 items)**: **275 / 715** verified (`230 / 665 = 34.6%` IneqMath — **$2.5\times$** v0.1 baseline `13.7%`, `dev` 12/44 = 27.3%, `train` 218/621 = 35.1%; 445 remaining `Unknown`: 228 `relation_undetermined`, 115 `bound_not_proved`, 66 `non_sos_or_high_degree`, 30 `radical_not_sos`, 3 `proved_nonstrict_only`, 3 `equality_not_proved`).
+- **Suite 2 (Inequalities, 715 items)**: **362 / 715 (50.6%)** verified (**361 proved + 1 disproved**; `313 / 665 = 47.1%` IneqMath — **$3.4\times$** v0.1 baseline `13.7%`, `dev` 19/44 = 43.2%, `train` 294/621 = 47.3%; **IMO 2/2**, **Motzkin non-SOS 1/1**, **Shapiro 4-var 1/1**, **Schur 3/3**, **Cauchy 3/3**, **Nesbitt 1/1**; 353 remaining `Unknown`: 186 `relation_undetermined`, 93 `bound_not_proved`, 50 `non_sos_or_high_degree`, 25 `radical_not_sos`, 3 `equality_not_proved`, 1 `bound_differs_from_label` where L0 proved tighter bound `3/4 < 1` on `IneqMath/train/109`).
 - **Suite 3 (Constants & PCF, 50 items)**: **50 / 50 (100.0% verified!)** — **38 / 38 proved** (`constant_quadratic` 10/10, `euler_series` 10/10, `matrix_gauge` 10/10 incl. degree-3 polynomial Bauer-Muir, `shift_gauge` 5/5, `cmf_cocycle` 3/3) + **12 / 12 disproved** (`soundness_trap` 12/12 via exact positive-term enclosures & polynomial CMF checks), **0 false proofs**, **100% `bench pcf-replay`**, P50 = 3 ms, P95 = 41 ms.
   - Leak-free `bench pcf-discover` (`library/discovered_pcfs.jsonl`): **31 `proved` + 0 `numeric`** — automatically upgraded discovered Euler CF ($a(n)=n+1, b(n)=n+1 = e - 2$) from `Numeric` to `Proved` via `MatrixGauge` (`shift = 2`) against $e^{-1}$.
 

@@ -336,6 +336,13 @@ pub enum PcfGoal {
         mx: [[Expr; 2]; 2],
         my: [[Expr; 2]; 2],
     },
+    /// 3x3 Conservative Matrix Field (CMF) cocycle identity in `Q[x, y]^{3x3}`
+    /// (for Apéry / 3F2-style higher-rank recurrences):
+    /// `M_x(x, y) * M_y(x + 1, y) == M_y(x, y) * M_x(x, y + 1)` with non-zero determinants.
+    CmfCocycle3 {
+        mx: [[Expr; 3]; 3],
+        my: [[Expr; 3]; 3],
+    },
 }
 
 /// Minimal L0 PCF symbolic proof certificate.
@@ -364,6 +371,8 @@ pub enum PcfProofCert {
     },
     /// Exact bivariate polynomial verification of a Conservative Matrix Field cocycle identity.
     CmfExact,
+    /// Exact 3x3 bivariate polynomial verification of a Conservative Matrix Field cocycle identity.
+    CmfExact3,
 }
 
 fn default_pcf_prec() -> u32 {
@@ -818,6 +827,20 @@ pub fn verify_pcf_proof(goal: &PcfGoal, cert: &PcfProofCert) -> Result<(), PcfVe
             }
             Ok(())
         }
+        (PcfGoal::CmfCocycle3 { mx, my }, PcfProofCert::CmfExact3) => {
+            let (eq, non_deg) = eval_cmf_cocycle3_polys(mx, my)?;
+            if !non_deg {
+                return Err(PcfVerifyError::InvalidCmfCocycle(
+                    "degenerate 3x3 CMF matrix (det == 0)".to_string(),
+                ));
+            }
+            if !eq {
+                return Err(PcfVerifyError::InvalidCmfCocycle(
+                    "3x3 Mx(x,y)*My(x+1,y) != My(x,y)*Mx(x,y+1)".to_string(),
+                ));
+            }
+            Ok(())
+        }
         _ => Err(PcfVerifyError::InvalidMatrixGauge(
             "certificate kind does not match PCF goal".to_string(),
         )),
@@ -917,5 +940,120 @@ pub fn verify_pcf_disproof(goal: &PcfGoal, cert: &PcfDisproofCert) -> Result<(),
                 ))
             }
         }
+        PcfGoal::CmfCocycle3 { mx, my } => {
+            let (eq, _) = eval_cmf_cocycle3_polys(mx, my)?;
+            if !eq {
+                Ok(())
+            } else {
+                Err(PcfVerifyError::InvalidDisproof(
+                    "3x3 CMF cocycle holds identically; cannot disprove".to_string(),
+                ))
+            }
+        }
     }
+}
+
+fn poly_det3(m: &[[Poly; 3]; 3], limits: PolyLimits) -> Result<Poly, PcfVerifyError> {
+    let minor = |r1: usize, r2: usize, c1: usize, c2: usize| -> Result<Poly, PcfVerifyError> {
+        let p1 = m[r1][c1]
+            .mul(&m[r2][c2], limits)
+            .map_err(|e| PcfVerifyError::InvalidCmfCocycle(e.to_string()))?;
+        let p2 = m[r1][c2]
+            .mul(&m[r2][c1], limits)
+            .map_err(|e| PcfVerifyError::InvalidCmfCocycle(e.to_string()))?;
+        p1.sub(&p2, limits)
+            .map_err(|e| PcfVerifyError::InvalidCmfCocycle(e.to_string()))
+    };
+    let t0 = m[0][0]
+        .mul(&minor(1, 2, 1, 2)?, limits)
+        .map_err(|e| PcfVerifyError::InvalidCmfCocycle(e.to_string()))?;
+    let t1 = m[0][1]
+        .mul(&minor(1, 2, 0, 2)?, limits)
+        .map_err(|e| PcfVerifyError::InvalidCmfCocycle(e.to_string()))?;
+    let t2 = m[0][2]
+        .mul(&minor(1, 2, 0, 1)?, limits)
+        .map_err(|e| PcfVerifyError::InvalidCmfCocycle(e.to_string()))?;
+    t0.sub(&t1, limits)
+        .and_then(|d| d.add(&t2, limits))
+        .map_err(|e| PcfVerifyError::InvalidCmfCocycle(e.to_string()))
+}
+
+fn eval_cmf_cocycle3_polys(
+    mx: &[[Expr; 3]; 3],
+    my: &[[Expr; 3]; 3],
+) -> Result<(bool, bool), PcfVerifyError> {
+    let limits = PolyLimits::default();
+    let mut sub_x = BTreeMap::new();
+    sub_x.insert(
+        "x".to_string(),
+        Expr::mk_add(Expr::Var("x".to_string()), Expr::int(1)),
+    );
+    let mut sub_y = BTreeMap::new();
+    sub_y.insert(
+        "y".to_string(),
+        Expr::mk_add(Expr::Var("y".to_string()), Expr::int(1)),
+    );
+
+    let parse_mat =
+        |m: &[[Expr; 3]; 3],
+         sub: Option<&BTreeMap<String, Expr>>|
+         -> Result<[[Poly; 3]; 3], PcfVerifyError> {
+            let mut rows: Vec<[Poly; 3]> = Vec::with_capacity(3);
+            for row in m {
+                let mut cols: Vec<Poly> = Vec::with_capacity(3);
+                for cell in row {
+                    let e = match sub {
+                        Some(s) => cell.substitute(s),
+                        None => cell.clone(),
+                    };
+                    let p = Poly::from_expr(&e, limits)
+                        .map_err(|err| PcfVerifyError::InvalidCmfCocycle(err.to_string()))?;
+                    cols.push(p);
+                }
+                rows.push(cols.try_into().map_err(|_| {
+                    PcfVerifyError::InvalidCmfCocycle("invalid 3x3 row".to_string())
+                })?);
+            }
+            rows.try_into()
+                .map_err(|_| PcfVerifyError::InvalidCmfCocycle("invalid 3x3 matrix".to_string()))
+        };
+
+    let mx_p = parse_mat(mx, None)?;
+    let my_p = parse_mat(my, None)?;
+    let my_sx = parse_mat(my, Some(&sub_x))?;
+    let mx_sy = parse_mat(mx, Some(&sub_y))?;
+
+    let det_x = poly_det3(&mx_p, limits)?;
+    let det_y = poly_det3(&my_p, limits)?;
+    let non_deg = !det_x.is_zero() && !det_y.is_zero();
+
+    let mut equal = true;
+    for i in 0..3 {
+        for j in 0..3 {
+            let mut lhs = Poly::zero();
+            let mut rhs = Poly::zero();
+            for k in 0..3 {
+                let l_term = mx_p[i][k]
+                    .mul(&my_sx[k][j], limits)
+                    .map_err(|e| PcfVerifyError::InvalidCmfCocycle(e.to_string()))?;
+                let r_term = my_p[i][k]
+                    .mul(&mx_sy[k][j], limits)
+                    .map_err(|e| PcfVerifyError::InvalidCmfCocycle(e.to_string()))?;
+                lhs = lhs
+                    .add(&l_term, limits)
+                    .map_err(|e| PcfVerifyError::InvalidCmfCocycle(e.to_string()))?;
+                rhs = rhs
+                    .add(&r_term, limits)
+                    .map_err(|e| PcfVerifyError::InvalidCmfCocycle(e.to_string()))?;
+            }
+            if lhs != rhs {
+                equal = false;
+                break;
+            }
+        }
+        if !equal {
+            break;
+        }
+    }
+    Ok((equal, non_deg))
 }

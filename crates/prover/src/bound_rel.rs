@@ -199,16 +199,35 @@ fn numerical_opt_bound(problem: &Problem, is_ge: bool) -> Option<f64> {
 
     let mut rng = Rng(0xA076_1D64_78BD_642F ^ (n as u64));
     let mut best: Option<f64> = None;
+    let mut feasible_starts: Vec<Vec<f64>> = Vec::with_capacity(28);
 
-    for start in 0..24 {
+    // Collect up to 24 feasible starting points via fast rejection sampling (up to 400 attempts),
+    // including symmetric, small-scale (`0.01..1.0` for `a+b <= 1`, `x^3+y^3 <= x-y`), and
+    // near-boundary seeds (for asymmetric extrema like `(4/5, 1/5, 0)` on `a+b+c = 1`).
+    for attempt in 0..400 {
+        if feasible_starts.len() >= 24 {
+            break;
+        }
         let mut x: Vec<f64> = (0..n)
-            .map(|_| {
+            .map(|i| {
                 let u = rng.next_f64();
                 if is_unit {
                     0.05 + 0.9 * u
                 } else if is_pos || is_nonneg {
-                    if start == 0 {
+                    if attempt == 0 {
                         1.0
+                    } else if attempt == 1 {
+                        0.25
+                    } else if attempt == 2 && n >= 2 {
+                        if i == 0 {
+                            0.8
+                        } else if i == 1 {
+                            0.2
+                        } else {
+                            1e-4
+                        }
+                    } else if attempt % 3 == 0 {
+                        0.02 + 0.96 * u
                     } else {
                         10.0_f64.powf(u * 2.4 - 1.2)
                     }
@@ -220,12 +239,19 @@ fn numerical_opt_bound(problem: &Problem, is_ge: bool) -> Option<f64> {
         if !project(&mut x) {
             continue;
         }
+        if eval_pt(&x).is_some() {
+            feasible_starts.push(x);
+        }
+    }
+
+    for mut x in feasible_starts {
         let Some(mut cur_v) = eval_pt(&x) else {
             continue;
         };
         let mut step = 0.5;
         for _ in 0..80 {
             let mut improved = false;
+            // 1. Axis-aligned coordinate moves.
             for d in 0..n {
                 for dir in [-1.0, 1.0] {
                     let mut cand = x.clone();
@@ -243,6 +269,59 @@ fn numerical_opt_bound(problem: &Problem, is_ge: bool) -> Option<f64> {
                             x = cand;
                             cur_v = cv;
                             improved = true;
+                        }
+                    }
+                }
+            }
+            // 2. Radial scaling moves (slides directly to slanted inequality boundaries like
+            //    `ab+bc+ca >= 3`, `a*sqrt(bc)+... >= 1`, `21ab+2bc+8ca <= 12`).
+            if is_pos || is_nonneg {
+                for dir in [-1.0, 1.0] {
+                    let fac = 1.0 + dir * step * 0.5;
+                    if fac <= 0.05 {
+                        continue;
+                    }
+                    let mut cand: Vec<f64> = x.iter().map(|v| v * fac).collect();
+                    if !project(&mut cand) {
+                        continue;
+                    }
+                    if let Some(cv) = eval_pt(&cand) {
+                        let better = if is_ge {
+                            cv < cur_v - 1e-12
+                        } else {
+                            cv > cur_v + 1e-12
+                        };
+                        if better {
+                            x = cand;
+                            cur_v = cv;
+                            improved = true;
+                        }
+                    }
+                }
+            }
+            // 3. Pairwise opposite moves (slides smoothly along `a+b <= 1`, `a+b+c = 1`, `a >= b+c`).
+            if n <= 4 {
+                for d1 in 0..n {
+                    for d2 in (d1 + 1)..n {
+                        for dir in [-1.0, 1.0] {
+                            let mut cand = x.clone();
+                            cand[d1] += dir * step;
+                            cand[d2] -= dir * step;
+                            if !project(&mut cand) {
+                                continue;
+                            }
+                            if let Some(cv) = eval_pt(&cand) {
+                                let better = if is_ge {
+                                    cv < cur_v - 1e-12
+                                } else {
+                                    cv > cur_v + 1e-12
+                                };
+                                if better {
+                                    x = cand;
+                                    cur_v = cv;
+                                    improved = true;
+                                }
+                            }
                         }
                     }
                 }

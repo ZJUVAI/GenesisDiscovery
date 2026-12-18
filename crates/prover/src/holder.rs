@@ -1353,7 +1353,7 @@ pub fn prove_via_square_lift(
     } else {
         false
     };
-    if lhs_rad == rhs_rad && !parity_deg2_lift {
+    if !lhs_rad && !rhs_rad && !parity_deg2_lift {
         return None;
     }
     let (lhs_sq, _) = extract_rhs_sq(&problem.goal.lhs)?;

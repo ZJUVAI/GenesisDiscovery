@@ -388,7 +388,21 @@ fn solve_weighted_sos(
             eq_constraints,
             vars,
             limits,
-        )?;
+        )
+        .or_else(|| {
+            if (2..=4).contains(&vars.len()) && sos_deg <= 8 {
+                solve_weighted_sos_dynamic_facial(
+                    &norm_target,
+                    sos_deg,
+                    weights,
+                    eq_constraints,
+                    vars,
+                    limits,
+                )
+            } else {
+                None
+            }
+        })?;
         let scaled_blocks = blocks
             .into_iter()
             .map(|(st, pairs)| {
@@ -404,7 +418,24 @@ fn solve_weighted_sos(
             .collect();
         return Some((scaled_blocks, scaled_eqs));
     }
-    solve_weighted_sos_unscaled(target, sos_deg, weights, eq_constraints, vars, limits)
+    let res = solve_weighted_sos_unscaled(target, sos_deg, weights, eq_constraints, vars, limits);
+    if res.is_some() {
+        return res;
+    }
+    // Pure fallback (0% regression risk, 0ms cost on already-solved items):
+    // Dynamically discover exact rational zeros (including asymmetric zeros like `(2, 4, 8)`,
+    // `(4/5, 1/5, 0)`, `(1/6, 1/6, 2/3)`, `(1, 1, 1)`) and run exact rational Facial Reduction!
+    if (2..=4).contains(&vars.len()) && sos_deg <= 8 {
+        return solve_weighted_sos_dynamic_facial(
+            target,
+            sos_deg,
+            weights,
+            eq_constraints,
+            vars,
+            limits,
+        );
+    }
+    None
 }
 
 #[allow(clippy::type_complexity)]
@@ -1675,7 +1706,199 @@ fn solve_weighted_sos_multipoint_facial(
     if active_pts.is_empty() {
         return None;
     }
+    solve_weighted_sos_facial_at_points(
+        target,
+        sos_deg,
+        weights,
+        eq_constraints,
+        vars,
+        &active_pts,
+        limits,
+    )
+}
 
+/// Pure fallback: dynamically discover exact rational zeros (asymmetric, boundary, or symmetric)
+/// of `target` on `{ eq_constraints == 0, weights >= 0 }` and run exact rational Facial Reduction!
+#[allow(clippy::type_complexity)]
+fn solve_weighted_sos_dynamic_facial(
+    target: &Poly,
+    sos_deg: u32,
+    weights: &[WeightBlock],
+    eq_constraints: &[(Poly, usize)],
+    vars: &[String],
+    limits: PolyLimits,
+) -> Option<(
+    Vec<(Option<usize>, Vec<(BigRational, Poly)>)>,
+    Vec<(Poly, usize)>,
+)> {
+    let nv = vars.len();
+    let eval_f64 = |p: &Poly, x: &[f64]| -> f64 {
+        let mut s = 0.0;
+        for (m, c) in p.terms() {
+            let mut t = c.to_f64().unwrap_or(0.0);
+            for (i, v) in vars.iter().enumerate() {
+                let e = m.powers().get(v).copied().unwrap_or(0);
+                if e > 0 {
+                    t *= x[i].powi(e as i32);
+                }
+            }
+            s += t;
+        }
+        s
+    };
+
+    let obj = |x: &[f64]| -> f64 {
+        let tv = eval_f64(target, x);
+        let mut pen = tv * tv;
+        for (eq_p, _) in eq_constraints {
+            let ev = eval_f64(eq_p, x);
+            pen += 100.0 * ev * ev;
+        }
+        for wb in weights {
+            if wb.step_id.is_some() {
+                let wv = eval_f64(&wb.poly, x);
+                if wv < 0.0 {
+                    pen += 1000.0 * wv * wv;
+                }
+            }
+        }
+        pen
+    };
+
+    let mut active_pts: Vec<Vec<BigRational>> = Vec::new();
+    let mut try_add_pt = |pt: Vec<BigRational>| {
+        if active_pts.len() >= 12 || active_pts.contains(&pt) {
+            return;
+        }
+        if !eval_poly_at_pt(target, vars, &pt).is_zero() {
+            return;
+        }
+        if !eq_constraints
+            .iter()
+            .all(|(p, _)| eval_poly_at_pt(p, vars, &pt).is_zero())
+        {
+            return;
+        }
+        if !weights
+            .iter()
+            .all(|wb| !eval_poly_at_pt(&wb.poly, vars, &pt).is_negative())
+        {
+            return;
+        }
+        active_pts.push(pt);
+    };
+
+    // Include `(c, ..., c)` for common rational `c` (`1, 1/2, 1/3, 2`).
+    for (num, den) in [(1i64, 1i64), (1, 2), (1, 3), (2, 1)] {
+        let r = BigRational::new(BigInt::from(num), BigInt::from(den));
+        try_add_pt(vec![r; nv]);
+    }
+
+    // Fast numerical minimization from 16 deterministic starts to discover asymmetric rational zeros
+    // (e.g., `(2, 4, 8)`, `(4/5, 1/5, 0)`, `(1/6, 1/6, 2/3)`).
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15 ^ (nv as u64);
+    let mut next_u = || -> f64 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed as f64) / (u64::MAX as f64)
+    };
+    for start in 0..16 {
+        let mut x: Vec<f64> = (0..nv)
+            .map(|i| {
+                let u = next_u();
+                if start == 0 {
+                    (i + 1) as f64 * 2.0
+                } else if start < 8 {
+                    0.1 + 9.0 * u
+                } else {
+                    (u - 0.2) * 3.0
+                }
+            })
+            .collect();
+        let mut cur = obj(&x);
+        let mut step = 1.0;
+        for _ in 0..70 {
+            let mut improved = false;
+            for d in 0..nv {
+                for dir in [-1.0, 1.0] {
+                    let mut cand = x.clone();
+                    cand[d] += dir * step;
+                    let v = obj(&cand);
+                    if v < cur - 1e-14 {
+                        x = cand;
+                        cur = v;
+                        improved = true;
+                    }
+                }
+            }
+            if !improved {
+                step *= 0.5;
+                if step < 1e-7 {
+                    break;
+                }
+            }
+        }
+        if cur < 1e-6 {
+            let mut snapped = Vec::with_capacity(nv);
+            let mut ok = true;
+            for &xi in &x {
+                if let Some(r) = snap_f64_rational(xi, 16) {
+                    snapped.push(r);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                try_add_pt(snapped);
+            }
+        }
+    }
+
+    if active_pts.is_empty() {
+        return None;
+    }
+    solve_weighted_sos_facial_at_points(
+        target,
+        sos_deg,
+        weights,
+        eq_constraints,
+        vars,
+        &active_pts,
+        limits,
+    )
+}
+
+fn snap_f64_rational(x: f64, max_den: i64) -> Option<BigRational> {
+    if !x.is_finite() {
+        return None;
+    }
+    let mut best: Option<(f64, i64, i64)> = None;
+    for d in 1..=max_den {
+        let n = (x * (d as f64)).round() as i64;
+        let err = ((n as f64) / (d as f64) - x).abs();
+        if err < 1e-3 && best.as_ref().is_none_or(|(be, _, _)| err < *be) {
+            best = Some((err, n, d));
+        }
+    }
+    let (_, n, d) = best?;
+    Some(BigRational::new(BigInt::from(n), BigInt::from(d)))
+}
+
+#[allow(clippy::type_complexity)]
+fn solve_weighted_sos_facial_at_points(
+    target: &Poly,
+    sos_deg: u32,
+    weights: &[WeightBlock],
+    eq_constraints: &[(Poly, usize)],
+    vars: &[String],
+    active_pts: &[Vec<BigRational>],
+    limits: PolyLimits,
+) -> Option<(
+    Vec<(Option<usize>, Vec<(BigRational, Poly)>)>,
+    Vec<(Poly, usize)>,
+)> {
     // Build exact rational nullspace polynomial basis for each weight block.
     let mut poly_bases: Vec<Vec<Poly>> = Vec::with_capacity(weights.len());
     let mut any_reduced = false;

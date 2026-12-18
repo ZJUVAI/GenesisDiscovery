@@ -168,7 +168,17 @@ impl Strategy for BaselineStrategy {
             return SolveOutcome::Proved(cert);
         }
 
-        // Step 4b: unit-product parametrization (`a_1 * ... * a_n = 1` -> `a_i = u_i / u_{i+1}`) in pure L0.
+        // Step 4b: unit-product parametrization (`a_1 * ... * a_n = 1` -> `a_i = u_i / u_{i+1}`) and
+        // reciprocal substitution (`a_i = 1 / r_i`, back-sub `r_i = prod_{j != i} a_j`) in pure L0.
+        if let Some(cert) = subst::prove_via_prod_one_recip(
+            problem,
+            config.max_multiplier_degree,
+            config.max_sos_degree,
+            config.max_sos_vars,
+            limits,
+        ) {
+            return SolveOutcome::Proved(cert);
+        }
         if let Some(cert) = subst::prove_via_prod_one_param(
             problem,
             config.max_multiplier_degree,

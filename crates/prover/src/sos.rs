@@ -367,6 +367,58 @@ fn solve_weighted_sos(
     Vec<(Option<usize>, Vec<(BigRational, Poly)>)>,
     Vec<(Poly, usize)>,
 )> {
+    // Normalize badly-scaled targets (`||target||_inf > 4` or `< 1/4`) to `||target||_inf = 1`
+    // so Clarabel SDP and rational snapping operate at optimal numerical conditioning,
+    // then scale the exact rational SOS weights back by `max_abs` (100% exact!).
+    let max_abs = target
+        .terms()
+        .values()
+        .map(Signed::abs)
+        .max()
+        .unwrap_or_else(BigRational::one);
+    if !max_abs.is_zero()
+        && (max_abs > BigRational::from_integer(BigInt::from(4))
+            || max_abs < BigRational::new(BigInt::from(1), BigInt::from(4)))
+    {
+        let norm_target = target.scale(&max_abs.recip());
+        let (blocks, eqs) = solve_weighted_sos_unscaled(
+            &norm_target,
+            sos_deg,
+            weights,
+            eq_constraints,
+            vars,
+            limits,
+        )?;
+        let scaled_blocks = blocks
+            .into_iter()
+            .map(|(st, pairs)| {
+                (
+                    st,
+                    pairs.into_iter().map(|(c, p)| (c * &max_abs, p)).collect(),
+                )
+            })
+            .collect();
+        let scaled_eqs = eqs
+            .into_iter()
+            .map(|(h, s)| (h.scale(&max_abs), s))
+            .collect();
+        return Some((scaled_blocks, scaled_eqs));
+    }
+    solve_weighted_sos_unscaled(target, sos_deg, weights, eq_constraints, vars, limits)
+}
+
+#[allow(clippy::type_complexity)]
+fn solve_weighted_sos_unscaled(
+    target: &Poly,
+    sos_deg: u32,
+    weights: &[WeightBlock],
+    eq_constraints: &[(Poly, usize)],
+    vars: &[String],
+    limits: PolyLimits,
+) -> Option<(
+    Vec<(Option<usize>, Vec<(BigRational, Poly)>)>,
+    Vec<(Poly, usize)>,
+)> {
     // Exact Facial Reduction at any rational symmetric point `(c, ..., c)` (`c > 0`):
     // Handles homogeneous (`c = 1`), `sum x_i = 1` (`c = 1/n`), `sum x_i = K` (`c = K/n`),
     // AND per-block reduction when some weight blocks vanish at `(c, ..., c)` (e.g. WLOG `a - b >= 0`).
@@ -588,7 +640,7 @@ fn solve_weighted_sos(
     }
 
     let sol = &solver.solution.x;
-    for max_denom in [120i64, 2_520, 10_000] {
+    for max_denom in [120i64, 2_520, 10_000, 100_000] {
         if let Some(res) = extract_exact_rational_sos(
             target,
             weights,
@@ -1222,7 +1274,7 @@ fn solve_weighted_sos_facial(
     }
 
     let sol = &solver.solution.x;
-    for max_denom in [120i64, 2_520, 10_000] {
+    for max_denom in [120i64, 2_520, 10_000, 100_000] {
         if let Some(res) = extract_exact_rational_sos_facial(
             target,
             weights,
@@ -1727,6 +1779,45 @@ pub fn prove_inequality_sos(
     }
 
     // Guard all denominators strictly (`Q > 0` or `Q < 0`).
+    // If a polynomial denominator (e.g., `b^2 - 2*b + 3` or `1 - x*y` under `x+y+z=1`) fails
+    // structural `prove_pos`, try a fast 1-level recursive SOS proof of `Q > 0`!
+    for side in [&lifted_lhs, &lifted_rhs] {
+        for d in side.denominators() {
+            if builder.prove_pos(&d).is_none()
+                && !d.has_radicals()
+                && d.denominators().is_empty()
+                && let Ok(dp) = Poly::from_expr(&d, limits)
+                && dp.degree() <= 3
+                && !problem.goal.lhs.denominators().is_empty()
+                && problem.goal.op != RelOp::Eq
+            {
+                let d_prob = Problem {
+                    variables: problem.variables.clone(),
+                    assumptions: problem.assumptions.clone(),
+                    goal: expr::Relation {
+                        lhs: d.clone(),
+                        op: RelOp::Gt,
+                        rhs: Expr::int(0),
+                    },
+                };
+                if let Some(d_cert) = prove_inequality_sos(&d_prob, 1, 4, max_sos_vars, limits)
+                    && d_cert.homogenization.is_none()
+                    && d_cert.radical_lifts.is_empty()
+                    && d_cert.case_split.is_none()
+                {
+                    let off = builder.steps.len();
+                    for r in &d_cert.steps {
+                        builder.push_step(shift_l0_rule(r, off));
+                    }
+                    let d_step = d_cert.conclusion + off;
+                    builder.pos_steps.insert(dp.clone(), d_step);
+                    builder.nonneg_steps.insert(dp.clone(), d_step);
+                    builder.nz_steps.insert(dp, d_step);
+                    builder.denom_guards.push((d.clone(), d_step));
+                }
+            }
+        }
+    }
     if !builder.guard_all_denominators(&lifted_lhs) || !builder.guard_all_denominators(&lifted_rhs)
     {
         return None;
@@ -2408,4 +2499,43 @@ pub fn prove_inequality_sos(
     }
 
     None
+}
+
+fn shift_l0_rule(rule: &L0Rule, offset: usize) -> L0Rule {
+    match rule {
+        L0Rule::Assume(i) => L0Rule::Assume(*i),
+        L0Rule::ConstPos(c) => L0Rule::ConstPos(c.clone()),
+        L0Rule::ConstZero => L0Rule::ConstZero,
+        L0Rule::SquareNonNeg(e) => L0Rule::SquareNonNeg(e.clone()),
+        L0Rule::AddNonNeg(a, b) => L0Rule::AddNonNeg(a + offset, b + offset),
+        L0Rule::MulNonNeg(a, b) => L0Rule::MulNonNeg(a + offset, b + offset),
+        L0Rule::MulPos(a, b) => L0Rule::MulPos(a + offset, b + offset),
+        L0Rule::WeakenGtToGe(a) => L0Rule::WeakenGtToGe(a + offset),
+        L0Rule::PolyIdentity {
+            target,
+            base,
+            ideal_terms,
+        } => L0Rule::PolyIdentity {
+            target: target.clone(),
+            base: base.map(|b| b + offset),
+            ideal_terms: ideal_terms
+                .iter()
+                .map(|(h, id)| (h.clone(), id + offset))
+                .collect(),
+        },
+        L0Rule::InvertPos(a) => L0Rule::InvertPos(a + offset),
+        L0Rule::InvertNeg(a) => L0Rule::InvertNeg(a + offset),
+        L0Rule::DivPosFactor {
+            product_step,
+            pos_factor_step,
+            quotient,
+        } => L0Rule::DivPosFactor {
+            product_step: product_step + offset,
+            pos_factor_step: pos_factor_step + offset,
+            quotient: quotient.clone(),
+        },
+        L0Rule::RadicalNonNeg(i) => L0Rule::RadicalNonNeg(*i),
+        L0Rule::RadicalEq(i) => L0Rule::RadicalEq(*i),
+        L0Rule::HomogUnit => L0Rule::HomogUnit,
+    }
 }

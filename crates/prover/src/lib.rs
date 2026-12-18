@@ -8,6 +8,7 @@ pub mod counterexample;
 pub mod discover;
 pub mod holder;
 pub mod l1_apply;
+pub mod multistep;
 pub mod pcf;
 pub mod sos;
 pub mod strategy;
@@ -92,6 +93,24 @@ impl Strategy for BaselineStrategy {
             return SolveOutcome::Proved(cert);
         }
         if let Some(cert) = l1_apply::prove_recip_radical_sum_via_l1(
+            problem,
+            config.max_multiplier_degree,
+            config.max_sos_degree,
+            config.max_sos_vars,
+            limits,
+        ) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = l1_apply::prove_kth_root_sum_via_l1(
+            problem,
+            config.max_multiplier_degree,
+            config.max_sos_degree,
+            config.max_sos_vars,
+            limits,
+        ) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = l1_apply::prove_cuberoot_sum_via_power_mean(
             problem,
             config.max_multiplier_degree,
             config.max_sos_degree,
@@ -206,6 +225,11 @@ impl Strategy for BaselineStrategy {
 
         // Step 4c: fallback WLOG ordering `CaseSplitCert` for 2-var and 3-var non-SOS inequalities.
         if let Some(cert) = casesplit::prove_via_wlog_split(problem, config, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+
+        // Step 5: budgeted deterministic multi-step reasoning (`sqrt-var subst`, `general recip subst`).
+        if let Some(cert) = multistep::prove_multistep(problem, self, config, limits) {
             return SolveOutcome::Proved(cert);
         }
 

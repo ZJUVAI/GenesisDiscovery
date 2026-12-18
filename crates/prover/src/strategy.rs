@@ -6,12 +6,18 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use verify::{CounterexampleCert, EvidenceLevel, Problem, ProofCert};
 
+fn default_multistep_depth() -> u8 {
+    2
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProverConfig {
     pub max_counterexample_samples: usize,
     pub max_multiplier_degree: u32,
     pub max_sos_degree: u32,
     pub max_sos_vars: usize,
+    #[serde(default = "default_multistep_depth")]
+    pub max_multistep_depth: u8,
 }
 
 impl Default for ProverConfig {
@@ -21,6 +27,7 @@ impl Default for ProverConfig {
             max_multiplier_degree: 2,
             max_sos_degree: 8,
             max_sos_vars: 6,
+            max_multistep_depth: 2,
         }
     }
 }

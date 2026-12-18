@@ -2372,7 +2372,8 @@ pub fn prove_inequality_sos(
     let mut builder = CertBuilder::new(limits);
     builder.seed_assumptions(problem);
 
-    // Handle square-root and fractional-power (`^(1/3)`, `^(2/3)`, `^(3/2)`, `^(1/4)`) lifting.
+    // Handle square-root and fractional-power (`^(1/3)`, `^(2/3)`, `^(3/2)`, `^(1/4)`) lifting
+    // across BOTH `problem.goal` AND `problem.assumptions` (e.g., `a+b+sqrt(a^2+b^2) <= 10`).
     let mut lifted_lhs = problem.goal.lhs.clone();
     let mut lifted_rhs = problem.goal.rhs.clone();
     let mut all_vars = problem.variables.clone();
@@ -2385,6 +2386,16 @@ pub fn prove_inequality_sos(
         .collect();
     radicands.extend(lifted_lhs.frac_power_radicands());
     radicands.extend(lifted_rhs.frac_power_radicands());
+    let mut has_assump_radicals = false;
+    for a in &problem.assumptions {
+        if a.lhs.has_radicals() || a.rhs.has_radicals() {
+            has_assump_radicals = true;
+            radicands.extend(a.lhs.sqrt_radicands().into_iter().map(|r| (r, 2u32)));
+            radicands.extend(a.rhs.sqrt_radicands().into_iter().map(|r| (r, 2u32)));
+            radicands.extend(a.lhs.frac_power_radicands());
+            radicands.extend(a.rhs.frac_power_radicands());
+        }
+    }
 
     let mut seen_rad: BTreeSet<(Expr, u32)> = BTreeSet::new();
     let mut lift_idx = 0usize;
@@ -2429,6 +2440,61 @@ pub fn prove_inequality_sos(
         all_vars.push(fresh_var);
         lift_idx += 1;
         lifted_any_radical = true;
+    }
+
+    // Now seed any assumptions that contained radicals (using the lifted variables `__r{i}`)!
+    if has_assump_radicals {
+        for (i, rel) in problem.assumptions.iter().enumerate() {
+            if !rel.lhs.has_radicals() && !rel.rhs.has_radicals() {
+                continue;
+            }
+            let mut al = rel.lhs.clone();
+            let mut ar = rel.rhs.clone();
+            for lift in &builder.radical_lifts {
+                al = al.replace_frac_power(&lift.radicand, lift.degree, &lift.var);
+                ar = ar.replace_frac_power(&lift.radicand, lift.degree, &lift.var);
+            }
+            if al.has_radicals() || ar.has_radicals() {
+                continue;
+            }
+            if !builder.guard_all_denominators(&al) || !builder.guard_all_denominators(&ar) {
+                continue;
+            }
+            let (Ok((n1, d1)), Ok((n2, d2))) = (
+                Poly::rational_from_expr(&al, limits),
+                Poly::rational_from_expr(&ar, limits),
+            ) else {
+                continue;
+            };
+            let Ok(diff) = n1
+                .mul(&d2, limits)
+                .and_then(|a| n2.mul(&d1, limits).and_then(|b| a.sub(&b, limits)))
+            else {
+                continue;
+            };
+            let step_id = builder.push_step(L0Rule::Assume(i));
+            match rel.op {
+                RelOp::Eq => {
+                    builder.eq_steps.insert(diff, step_id);
+                }
+                RelOp::Ge => {
+                    builder.nonneg_steps.insert(diff, step_id);
+                }
+                RelOp::Gt => {
+                    builder.pos_steps.insert(diff.clone(), step_id);
+                    builder.nonneg_steps.insert(diff, step_id);
+                }
+                RelOp::Le => {
+                    builder.nonneg_steps.insert(diff.neg(), step_id);
+                }
+                RelOp::Lt => {
+                    let neg = diff.neg();
+                    builder.pos_steps.insert(neg.clone(), step_id);
+                    builder.nonneg_steps.insert(neg, step_id);
+                }
+                RelOp::Ne => {}
+            }
+        }
     }
 
     if all_vars.len() > max_sos_vars {

@@ -59,7 +59,7 @@ impl BenchItem {
     }
 }
 
-/// Self-contained replayable solution record written to `<suite>_solution.jsonl`.
+/// Self-contained replayable solution record written to `<suite>_solution.jsonl.gz`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SolutionRecord {
     pub id: String,

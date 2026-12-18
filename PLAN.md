@@ -22,7 +22,7 @@ Archives: Python v1 constants engine on `legacy-python-2026-12` (`b68a60f`); pre
     an L0 certificate verified by `verify`.
   - **Prove**: uses L0 rules, `egglog`, SOS, tangent-line decomposition, and discovered L1 lemmas
     to solve held-out competition benchmarks and save replayable certificates to
-    `benchmarks/*_solution.jsonl`.
+    `benchmarks/*_solution.jsonl.gz`.
 - **Evidence Levels** (strictly mutually exclusive): `proved`, `disproved`, `numeric`, `known`,
   `checked`, `unknown`.
 
@@ -37,7 +37,7 @@ crates/
   verify/    # 100% pure-Rust minimal L0 DAG verifier & exact rational/interval counterexample checker
   prover/    # Baseline solver, Strategy trait (AI hook), L1 discovery, tangent-line & pure-L0 SOS engines
   bench/     # CLI: validate | discover | run (<= 48 threads) | replay
-benchmarks/  # Suite 0–5 JSONL + replayable *_solution.jsonl certificates (3,000 items total)
+benchmarks/  # Suite 0–5 JSONL + replayable *_solution.jsonl.gz certificates (3,000 items total)
 library/     # Leak-free L0-verified L1 lemmas (l1_lemmas.jsonl)
 results/     # Scoreboards and traces (git-ignored)
 ```
@@ -55,7 +55,7 @@ results/     # Scoreboards and traces (git-ignored)
 | **Suite 4** | `benchmarks/suite4_olympiad.jsonl` | 500 | **Olympiad Competition Corpus**: NeqLIPS (IMO/567/Evan Chen), miniF2F/v2, IMO-Steps, compfiles, IndiMathBench, FIMO, Formal-IMO & national/classic Olympiads |
 | **Suite 5** | `benchmarks/suite5_research.jsonl` | 500 | **Research Papers Corpus**: Hilbert 17th non-SOS (Motzkin, Robinson, Choi–Lam, Stengle, Schmüdgen, Lax–Lax, Reznick), Shapiro ($n=3..23$), Harrison TPHOLs 2007, Hardy, Hilbert, Kantorovich/Pólya–Szegő/Grüss, HLP, Mitrinović, Cîrtoaje & matrix determinants |
 
-Every solved item is saved to `benchmarks/<suite>_solution.jsonl` and independently replayed with
+Every solved item is saved to `benchmarks/<suite>_solution.jsonl.gz` and independently replayed with
 `cargo run --release -p bench -- replay <file>`.
 
 ---
@@ -120,6 +120,6 @@ and **100% independent `bench replay`** verification.
    - Multi-point Facial Reduction (e.g. simultaneous `(1,1,1)` + boundary `(1,0,0)` / `(1,1,0)` for IMO 2001 P2 & Motzkin).
    - Multi-step / chained Cauchy-Schwarz, Hölder, and AM-GM reductions for remaining `radical_not_sos` & `bound_not_proved` items.
 2. **AI-Guided `Strategy` (Solving the Enumeration-Space Ceiling)**:
-   - Train/plug MCTS + neural/LLM policy into `prover::Strategy` using `benchmarks/*_solution.jsonl` proof traces to select substitutions, Cauchy-Schwarz/AM-GM decompositions, and multipliers instead of blind grammar enumeration.
+   - Train/plug MCTS + neural/LLM policy into `prover::Strategy` using `benchmarks/*_solution.jsonl.gz` proof traces to select substitutions, Cauchy-Schwarz/AM-GM decompositions, and multipliers instead of blind grammar enumeration.
 3. **Constants & RCF/PCF Engine (Suite 3 — Phase 2B Next)**:
    - Extend `verify::pcf` / `prover::pcf` to Conservative Matrix Fields (CMF), Creative Telescoping, and automatic symbolic proof upgrading of `Numeric` Ramanujan Machine discoveries into `Proved` certificates.

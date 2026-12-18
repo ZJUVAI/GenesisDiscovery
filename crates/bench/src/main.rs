@@ -31,11 +31,11 @@ enum Commands {
         out: Option<PathBuf>,
         #[arg(long)]
         traces: Option<PathBuf>,
-        /// Write solved items with full replayable certificates to `<dir>/<suite>_solution.jsonl`.
+        /// Write solved items with full replayable certificates to `<dir>/<suite>_solution.jsonl.gz`.
         #[arg(long)]
         solutions_dir: Option<PathBuf>,
     },
-    /// Independently replay every saved certificate in a `<suite>_solution.jsonl` file through `verify`.
+    /// Independently replay every saved certificate in a `<suite>_solution.jsonl[.gz]` file through `verify`.
     Replay { solution_file: PathBuf },
     /// Run leak-free L1 lemma discovery (zero benchmark access) and save L0-verified lemmas.
     Discover {

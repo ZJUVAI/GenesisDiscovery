@@ -147,6 +147,7 @@ dependencies = [
  "clap",
  "egraph",
  "expr",
+ "flate2",
  "num-bigint",
  "num-rational",
  "prover",

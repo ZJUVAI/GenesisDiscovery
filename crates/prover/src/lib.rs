@@ -292,6 +292,36 @@ impl Strategy for BaselineStrategy {
         if let Some(cert) = rad_lower::prove_sqrt_pair_sum_ge(problem, limits) {
             return SolveOutcome::Proved(cert);
         }
+        if let Some(cert) = rad_lower::prove_sqrt_ratio_cube_lower(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = rad_lower::prove_unit_sum_sqrt3_abc(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = amgm::prove_unit_sum_deg5_factor_sos(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = amgm::prove_abc_ge_1_cyclic_linear_shift(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = amgm::prove_4var_cyclic_cube_prod(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = amgm::prove_2var_quad_shift_prod(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = amgm::prove_abc_ge_1_recip_prod_27_8(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = cauchy::prove_5var_cyclic_unit_prod_cauchy(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = cauchy::prove_abc_ge_1_recip_pow432(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = cauchy::prove_e2_3_recip_quad_sum(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
 
         // Step 3f: ultra-fast (< 1 ms, zero-SDP) pure-L0 Buffalo Way positive-coefficient pass.
         if let Some(cert) = buffalo::prove_via_buffalo_way(problem, false, limits) {

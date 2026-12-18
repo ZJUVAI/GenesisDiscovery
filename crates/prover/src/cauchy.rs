@@ -561,12 +561,11 @@ pub fn prove_radical_sum_via_cauchy(
         rad_terms.push(extract_poly_sqrt_term(t, limits)?);
     }
 
-    // Parse `other_side` (`R`): either radical-free or `P_R * sqrt(rad_R)`.
+    // Parse `other_side` (`R`): radical-free, `P_R * sqrt(rad_R)`, or `c / sqrt(d)`.
     let (r_sq_expr, rhs_rad): (Expr, Option<(Poly, Expr, Poly, Poly)>) =
         if !other_side.has_radicals() {
             (Expr::mk_pow(other_side.clone(), Expr::int(2)), None)
-        } else {
-            let (pr, rad_r, nr, dr) = extract_poly_sqrt_term(other_side, limits)?;
+        } else if let Some((pr, rad_r, nr, dr)) = extract_poly_sqrt_term(other_side, limits) {
             let pr2 = pr.pow(2, limits).ok()?;
             let sq_e = if dr == Poly::one() {
                 Expr::mk_mul(pr2.to_expr(), nr.to_expr())
@@ -574,6 +573,28 @@ pub fn prove_radical_sum_via_cauchy(
                 Expr::mk_div(Expr::mk_mul(pr2.to_expr(), nr.to_expr()), dr.to_expr())
             };
             (sq_e, Some((pr, rad_r, nr, dr)))
+        } else if let Expr::Div(num, den) = other_side
+            && !num.has_radicals()
+            && let Expr::Call(fn_name, args) = den.as_ref()
+            && fn_name == "sqrt"
+            && args.len() == 1
+            && !args[0].has_radicals()
+            && let (Ok(np), Ok(dp)) = (
+                Poly::from_expr(num, limits),
+                Poly::from_expr(&args[0], limits),
+            )
+            && let Some(dc) = dp.as_constant()
+            && dc.is_positive()
+        {
+            // `num / sqrt(d) == (num / d) * sqrt(d)`!
+            let pr = np.scale(&dc.recip());
+            let sq_e = Expr::mk_div(
+                Expr::mk_pow(num.as_ref().clone(), Expr::int(2)),
+                args[0].clone(),
+            );
+            (sq_e, Some((pr, args[0].clone(), dp, Poly::one())))
+        } else {
+            return None;
         };
 
     // Build candidate weight tuples `w = [w_1, ..., w_k]`:

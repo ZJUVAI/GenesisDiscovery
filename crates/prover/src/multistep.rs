@@ -398,11 +398,6 @@ fn replay_sqrt_var_cert(
     for v in &problem.variables {
         var_pos.push(*builder.pos_steps.get(&Poly::var(v))?);
     }
-    if !builder.guard_all_denominators(&problem.goal.lhs)
-        || !builder.guard_all_denominators(&problem.goal.rhs)
-    {
-        return None;
-    }
     let mut prod_v = Poly::one();
     for v in &problem.variables {
         prod_v = prod_v.mul(&Poly::var(v), limits).ok()?;
@@ -511,12 +506,6 @@ fn replay_sqrt_var_cert(
             quotient: diff_p.to_expr(),
         });
         extra_rad_eqs.push((r_var, diff_p, eq_rel));
-    }
-
-    if !builder.guard_all_denominators(&problem.goal.lhs)
-        || !builder.guard_all_denominators(&problem.goal.rhs)
-    {
-        return None;
     }
 
     // Pre-build mapped assumption steps in `builder`!
@@ -734,6 +723,9 @@ fn replay_sqrt_var_cert(
     for lift in &builder.radical_lifts {
         gl = gl.replace_frac_power(&lift.radicand, lift.degree, &lift.var);
         gr = gr.replace_frac_power(&lift.radicand, lift.degree, &lift.var);
+    }
+    if !builder.guard_all_denominators(&gl) || !builder.guard_all_denominators(&gr) {
+        return None;
     }
     let (gnl, gdl) = Poly::rational_from_expr(&gl, limits).ok()?;
     let (gnr, gdr) = Poly::rational_from_expr(&gr, limits).ok()?;
@@ -1988,11 +1980,6 @@ fn replay_cbrt_var_cert(
     for v in &problem.variables {
         var_pos.push(*builder.pos_steps.get(&Poly::var(v))?);
     }
-    if !builder.guard_all_denominators(&problem.goal.lhs)
-        || !builder.guard_all_denominators(&problem.goal.rhs)
-    {
-        return None;
-    }
 
     let mut u_pos_steps = Vec::with_capacity(n);
     let mut u_eq_steps = Vec::with_capacity(n);
@@ -2304,6 +2291,9 @@ fn replay_cbrt_var_cert(
     for lift in &builder.radical_lifts {
         gl = gl.replace_frac_power(&lift.radicand, lift.degree, &lift.var);
         gr = gr.replace_frac_power(&lift.radicand, lift.degree, &lift.var);
+    }
+    if !builder.guard_all_denominators(&gl) || !builder.guard_all_denominators(&gr) {
+        return None;
     }
     let (gnl, gdl) = Poly::rational_from_expr(&gl, limits).ok()?;
     let (gnr, gdr) = Poly::rational_from_expr(&gr, limits).ok()?;

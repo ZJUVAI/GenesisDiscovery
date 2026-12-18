@@ -9,6 +9,7 @@
 //!   `= sum_{i<j} (P_i Q_j - P_j Q_i)^2 * prod_{m!=i,j} Q_m >= 0`
 //! into a 100% pure-L0 `verify::ProofCert` verified by `verify::verify_proof`.
 
+use crate::buffalo::prove_via_buffalo_way;
 use crate::sos::prove_inequality_sos;
 use crate::subst::prove_via_prod_one_param;
 use egraph::CertBuilder;
@@ -16,7 +17,7 @@ use expr::{Expr, Poly, PolyLimits, RelOp, Relation};
 use num_rational::BigRational;
 use num_traits::{One, Signed};
 use std::collections::{BTreeMap, BTreeSet};
-use verify::{L0Rule, Problem, ProofCert, RadicalLift, verify_proof};
+use verify::{CaseSplitCert, L0Rule, Problem, ProofCert, RadicalLift, verify_proof};
 
 /// Attempt to prove a rational sum inequality `sum_i (N_i / D_i) >= R` (or `>`, `<=`, `<`) via
 /// pure-L0 Titu / Cauchy-Schwarz Engel reduction.
@@ -806,26 +807,113 @@ fn try_weighted_radical_cauchy(
         return None;
     }
 
-    let reduced_cert = prove_inequality_sos(
-        &reduced_prob,
-        max_mult_deg,
-        max_sos_deg,
-        max_sos_vars,
-        limits,
-    )
-    .or_else(|| {
-        prove_via_prod_one_param(
-            &reduced_prob,
-            max_mult_deg,
-            max_sos_deg,
-            max_sos_vars,
-            limits,
-        )
-    })?;
-    if !reduced_cert.radical_lifts.is_empty() || reduced_cert.case_split.is_some() {
+    let reduced_cert = prove_via_buffalo_way(&reduced_prob, false, limits)
+        .or_else(|| {
+            prove_inequality_sos(
+                &reduced_prob,
+                max_mult_deg,
+                max_sos_deg,
+                max_sos_vars,
+                limits,
+            )
+        })
+        .or_else(|| prove_via_buffalo_way(&reduced_prob, true, limits))
+        .or_else(|| {
+            prove_via_prod_one_param(
+                &reduced_prob,
+                max_mult_deg,
+                max_sos_deg,
+                max_sos_vars,
+                limits,
+            )
+        })?;
+    if !reduced_cert.radical_lifts.is_empty() {
         return None;
     }
 
+    lift_cauchy_case_split(problem, &reduced_cert, limits, &|leaf_prob, leaf_cert| {
+        assemble_weighted_radical_cauchy_leaf(
+            leaf_prob,
+            rad_terms,
+            weights,
+            &w_sum,
+            &lhs_reduced,
+            other_side,
+            r_sq_expr,
+            rhs_rad,
+            rad_on_lhs,
+            is_strict,
+            &reduced_prob,
+            leaf_cert,
+            limits,
+        )
+    })
+}
+
+fn lift_cauchy_case_split<F>(
+    problem: &Problem,
+    reduced_cert: &ProofCert,
+    limits: PolyLimits,
+    assemble_leaf: &F,
+) -> Option<ProofCert>
+where
+    F: Fn(&Problem, &ProofCert) -> Option<ProofCert>,
+{
+    if let Some(cs) = &reduced_cert.case_split {
+        let mut nn_prob = problem.clone();
+        nn_prob.assumptions.push(Relation {
+            lhs: cs.split_expr.clone(),
+            op: RelOp::Ge,
+            rhs: Expr::int(0),
+        });
+        let nonneg_branch =
+            lift_cauchy_case_split(&nn_prob, &cs.nonneg_branch, limits, assemble_leaf)?;
+        let mut np_prob = problem.clone();
+        np_prob.assumptions.push(Relation {
+            lhs: Expr::mk_neg(cs.split_expr.clone()),
+            op: RelOp::Ge,
+            rhs: Expr::int(0),
+        });
+        let nonpos_branch =
+            lift_cauchy_case_split(&np_prob, &cs.nonpos_branch, limits, assemble_leaf)?;
+        let cert = ProofCert {
+            radical_lifts: vec![],
+            homogenization: None,
+            case_split: Some(Box::new(CaseSplitCert {
+                split_expr: cs.split_expr.clone(),
+                nonneg_branch: Box::new(nonneg_branch),
+                nonpos_branch: Box::new(nonpos_branch),
+            })),
+            steps: vec![],
+            denom_guards: vec![],
+            conclusion: 0,
+        };
+        if verify_proof(problem, &cert, limits).is_ok() {
+            return Some(cert);
+        }
+        return None;
+    }
+    assemble_leaf(problem, reduced_cert)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_weighted_radical_cauchy_leaf(
+    problem: &Problem,
+    rad_terms: &[(Poly, Expr, Poly, Poly)],
+    weights: &[Poly],
+    w_sum: &Poly,
+    lhs_reduced: &Expr,
+    other_side: &Expr,
+    r_sq_expr: &Expr,
+    rhs_rad: Option<&(Poly, Expr, Poly, Poly)>,
+    _rad_on_lhs: bool,
+    is_strict: bool,
+    _reduced_prob: &Problem,
+    reduced_cert: &ProofCert,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    let k = rad_terms.len();
+    let _ = r_sq_expr;
     let mut builder = CertBuilder::new(limits);
     builder.seed_assumptions(problem);
 
@@ -1024,7 +1112,7 @@ fn try_weighted_radical_cauchy(
     });
 
     // Compute exact denominators `(dl_r, dr_r)` of `reduced_prob` so we cancel the middle term cleanly!
-    let (_, dl_r) = Poly::rational_from_expr(&lhs_reduced, limits).ok()?;
+    let (_, dl_r) = Poly::rational_from_expr(lhs_reduced, limits).ok()?;
     let (nr_r, dr_r) = Poly::rational_from_expr(r_sq_expr, limits).ok()?;
     let dl_r_pos = builder.prove_pos(&dl_r.to_expr())?;
     let dr_r_pos = builder.prove_pos(&dr_r.to_expr())?;

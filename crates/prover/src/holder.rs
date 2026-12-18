@@ -1405,7 +1405,7 @@ fn assemble_square_lift_cert(
         .into_iter()
         .chain(problem.goal.rhs.sqrt_radicands())
         .collect();
-    if rads.len() > 2 {
+    if rads.len() > 4 {
         return None;
     }
     for (ri, rad) in rads.into_iter().enumerate() {
@@ -1558,26 +1558,16 @@ fn assemble_square_lift_cert(
         let _ = (a2, b2);
         // Simple monomial-free reduction: divide `gap` by `r_eqs[0]` (and `r_eqs[1]` if 2 rads)
         // by checking exact substitution of `r_i^2` in `want_prod`!
-        if r_eqs.len() == 1 {
-            let eq0 = &r_eqs[0].0;
-            // For `eq0 = rd * r^2 - rn`: find exact quotient `q` such that `gap == q * eq0`!
-            let rv = &builder.radical_lifts[0].var;
-            let q = exact_div_by_r_sq(&gap, eq0, rv, limits)?;
-            ideal_terms.push((q.to_expr(), r_eqs[0].1));
-        } else if r_eqs.len() == 2 {
-            let rv0 = &builder.radical_lifts[0].var;
-            let rv1 = &builder.radical_lifts[1].var;
-            let eq0 = &r_eqs[0].0;
-            let eq1 = &r_eqs[1].0;
-            let (q0, rem) = div_rem_by_r_sq(&gap, eq0, rv0, limits)?;
-            let q1 = exact_div_by_r_sq(&rem, eq1, rv1, limits)?;
-            if !q0.is_zero() {
-                ideal_terms.push((q0.to_expr(), r_eqs[0].1));
+        let mut rem = gap.clone();
+        for (ri, (eq_p, eq_step)) in r_eqs.iter().enumerate() {
+            let rv = &builder.radical_lifts[ri].var;
+            let (q, next_rem) = div_rem_by_r_sq(&rem, eq_p, rv, limits)?;
+            if !q.is_zero() {
+                ideal_terms.push((q.to_expr(), *eq_step));
             }
-            if !q1.is_zero() {
-                ideal_terms.push((q1.to_expr(), r_eqs[1].1));
-            }
-        } else {
+            rem = next_rem;
+        }
+        if !rem.is_zero() {
             return None;
         }
     }
@@ -1653,6 +1643,7 @@ fn div_rem_by_r_sq(
     Some((quot, rem))
 }
 
+#[allow(dead_code)]
 fn exact_div_by_r_sq(poly: &Poly, eq_p: &Poly, r_var: &str, limits: PolyLimits) -> Option<Poly> {
     let (q, rem) = div_rem_by_r_sq(poly, eq_p, r_var, limits)?;
     if rem.is_zero() { Some(q) } else { None }

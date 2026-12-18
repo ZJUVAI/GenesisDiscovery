@@ -133,8 +133,12 @@ impl Strategy for BaselineStrategy {
             return SolveOutcome::Proved(cert);
         }
 
-        // Step 3b2: ultra-fast zero-SDP pure-L0 factorwise weighted AM-GM (`prod (A_j + B_j) >= C * M`).
+        // Step 3b2: ultra-fast zero-SDP pure-L0 factorwise weighted AM-GM (`prod (A_j + B_j) >= C * M`)
+        // and univariate factor lower bound + 3-term Hölder (`prod f_i(x_i) >= RHS`).
         if let Some(cert) = amgm::prove_via_factor_amgm(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = amgm::prove_via_univar_factor_bound(problem, self, config, limits) {
             return SolveOutcome::Proved(cert);
         }
 
@@ -222,6 +226,12 @@ impl Strategy for BaselineStrategy {
         {
             return SolveOutcome::Proved(cert);
         }
+        if let Some(cert) = rad_lower::prove_radical_sum_via_amgm(problem, self, config, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = rad_lower::prove_via_e2_sqrt_factor(problem, self, config, limits) {
+            return SolveOutcome::Proved(cert);
+        }
 
         // Step 3f: ultra-fast (< 1 ms, zero-SDP) pure-L0 Buffalo Way positive-coefficient pass.
         if let Some(cert) = buffalo::prove_via_buffalo_way(problem, false, limits) {
@@ -242,6 +252,10 @@ impl Strategy for BaselineStrategy {
 
         // Step 4a: pure-L0 Buffalo Way with SOS on `(z, u, v)` (deduplicated across 6 orderings).
         if let Some(cert) = buffalo::prove_via_buffalo_way(problem, true, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        // Step 4a2: pure-L0 3-way Pigeonhole split around `1` (`(a-1)(b-1) >= 0` or cyclic).
+        if let Some(cert) = casesplit::prove_via_pigeonhole_one(problem, config, limits) {
             return SolveOutcome::Proved(cert);
         }
 

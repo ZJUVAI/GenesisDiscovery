@@ -18,6 +18,7 @@ use verify::{Homogenization, L0Rule, Problem, ProofCert, RadicalLift, verify_pro
 
 type SosBlocks = Vec<(Option<usize>, Vec<(BigRational, Poly)>)>;
 
+#[derive(Clone)]
 struct WeightBlock {
     poly: Poly,
     /// `None` means weight `1`; `Some(step_id)` is a verified `Ge`/`Gt` step for `poly`.
@@ -408,6 +409,30 @@ fn solve_weighted_sos(
             }
         })
         .or_else(|| {
+            if weights.len() == 2
+                && weights[0].step_id.is_none()
+                && sos_deg == 6
+                && weights[1].poly.degree() >= 3
+            {
+                let mut trunc_w = weights.to_vec();
+                trunc_w[0].basis.retain(|m| m.degree() <= 2);
+                if !trunc_w[0].basis.is_empty() {
+                    solve_weighted_sos_unscaled(
+                        &norm_target,
+                        sos_deg,
+                        &trunc_w,
+                        eq_constraints,
+                        vars,
+                        limits,
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
             if (2..=4).contains(&vars.len()) && sos_deg <= 8 {
                 solve_weighted_sos_dynamic_facial(
                     &norm_target,
@@ -456,6 +481,23 @@ fn solve_weighted_sos(
         )
     {
         return Some(res);
+    }
+    // Pure fallback 1b: if `weights.len() == 2` with `sos_deg == 6` and a high-degree weight
+    // `w_1` (`deg >= 3`, e.g. `(a^2-1)*(b^2-1)`), try truncating the `1`-block basis to degree `<= 2`
+    // so unused degree-3 rows don't cause rank-deficiency in Clarabel!
+    if weights.len() == 2
+        && weights[0].step_id.is_none()
+        && sos_deg == 6
+        && weights[1].poly.degree() >= 3
+    {
+        let mut trunc_w = weights.to_vec();
+        trunc_w[0].basis.retain(|m| m.degree() <= 2);
+        if !trunc_w[0].basis.is_empty()
+            && let Some(res) =
+                solve_weighted_sos_unscaled(target, sos_deg, &trunc_w, eq_constraints, vars, limits)
+        {
+            return Some(res);
+        }
     }
     // Pure fallback 2 (0% regression risk, 0ms cost on already-solved items):
     // Dynamically discover exact rational zeros (including asymmetric zeros like `(2, 4, 8)`,

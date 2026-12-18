@@ -480,7 +480,7 @@ fn solve_weighted_sos(
         eq_var_offsets.push((total_vars, basis.len()));
         total_vars += basis.len();
     }
-    if total_vars == 0 || total_vars > 1200 {
+    if total_vars == 0 || total_vars > 1600 {
         return None;
     }
 
@@ -1076,7 +1076,7 @@ fn solve_weighted_sos_facial(
         eq_var_offsets.push((total_vars, basis.len()));
         total_vars += basis.len();
     }
-    if total_vars == 0 || total_vars > 1200 {
+    if total_vars == 0 || total_vars > 1600 {
         return None;
     }
 
@@ -1834,6 +1834,80 @@ pub fn prove_inequality_sos(
         .map(|(p, &s)| (p.clone(), s))
         .collect();
 
+    // --- UPGRADE -1: Exact Positive Monomial GCD Stripping ---
+    // If every term of `target_poly` is divisible by `v_i^{e_i}` where `v_i > 0` is proved,
+    // strip `M_gcd = prod v_i^{e_i} > 0` to cut polynomial degree (often by -3 to -6!) before SOS,
+    // then multiply back via `MulNonNeg` / `MulPos` + `PolyIdentity`.
+    let raw_goal_target_poly = target_poly.clone();
+    let (target_poly, stripped_monom_pos): (Poly, Option<usize>) = {
+        let mut min_exps: BTreeMap<String, u32> = BTreeMap::new();
+        let mut first = true;
+        for m in target_poly.terms().keys() {
+            if first {
+                for (v, &e) in m.powers() {
+                    if builder.pos_steps.contains_key(&Poly::var(v)) && e > 0 {
+                        min_exps.insert(v.clone(), e);
+                    }
+                }
+                first = false;
+            } else {
+                min_exps.retain(|v, cur_e| {
+                    let e = m.powers().get(v).copied().unwrap_or(0);
+                    if e == 0 {
+                        false
+                    } else {
+                        *cur_e = (*cur_e).min(e);
+                        true
+                    }
+                });
+            }
+            if min_exps.is_empty() {
+                break;
+            }
+        }
+        if min_exps.is_empty() || target_poly.terms().is_empty() {
+            (target_poly, None)
+        } else {
+            let mut stripped = Poly::zero();
+            let mut strip_ok = true;
+            for (m, c) in target_poly.terms() {
+                let mut new_exps = m.powers().clone();
+                for (v, &de) in &min_exps {
+                    if let Some(cur) = new_exps.get_mut(v) {
+                        *cur -= de;
+                        if *cur == 0 {
+                            new_exps.remove(v);
+                        }
+                    }
+                }
+                let sm = Monomial::from_powers(new_exps);
+                if let Some(mp) = monomial_to_poly(&sm, limits)
+                    && let Ok(next) = stripped.add(&mp.scale(c), limits)
+                {
+                    stripped = next;
+                } else {
+                    strip_ok = false;
+                    break;
+                }
+            }
+            if !strip_ok {
+                (target_poly, None)
+            } else {
+                let mut m_pos: Option<usize> = None;
+                for (v, &e) in &min_exps {
+                    let vp = builder.pos_steps[&Poly::var(v)];
+                    for _ in 0..e {
+                        m_pos = Some(match m_pos {
+                            None => vp,
+                            Some(prev) => builder.push_step(L0Rule::MulPos(prev, vp)),
+                        });
+                    }
+                }
+                (stripped, m_pos)
+            }
+        }
+    };
+
     // --- UPGRADE 0: Exact Modulo-Monomial Reduction (e.g. `a*b*c = 1`, `a*b*c*d = 1`) ---
     // Only collapse when `orig_target_poly` exceeds `max_sos_deg`, so homogeneity of low-degree
     // polynomials is never destroyed!
@@ -1858,18 +1932,33 @@ pub fn prove_inequality_sos(
         Vec::new()
     };
 
-    let wrap_with_mod_ideal = |cert_steps: &mut Vec<L0Rule>, concl: usize| -> usize {
-        if active_mod_ideal.is_empty() {
-            concl
-        } else {
+    let is_strict_goal = matches!(problem.goal.op, RelOp::Gt | RelOp::Lt);
+    let wrap_with_mod_ideal = |cert_steps: &mut Vec<L0Rule>, mut concl: usize| -> usize {
+        if !active_mod_ideal.is_empty() {
             let final_id = cert_steps.len();
             cert_steps.push(L0Rule::PolyIdentity {
                 target: orig_target_poly.to_expr(),
                 base: Some(concl),
                 ideal_terms: active_mod_ideal.clone(),
             });
-            final_id
+            concl = final_id;
         }
+        if let Some(m_pos) = stripped_monom_pos {
+            let mul_id = cert_steps.len();
+            if is_strict_goal {
+                cert_steps.push(L0Rule::MulPos(concl, m_pos));
+            } else {
+                cert_steps.push(L0Rule::MulNonNeg(concl, m_pos));
+            }
+            let id_step = cert_steps.len();
+            cert_steps.push(L0Rule::PolyIdentity {
+                target: raw_goal_target_poly.to_expr(),
+                base: Some(mul_id),
+                ideal_terms: vec![],
+            });
+            concl = id_step;
+        }
+        concl
     };
 
     // --- UPGRADE A: Automatic Homogenization for deg-1/deg-2 positive sum constraints `S = K` ---
@@ -1903,7 +1992,7 @@ pub fn prove_inequality_sos(
                 h_mults.push((s2, Some(s2_step)));
             }
         }
-        let eff_max_deg = if all_vars.len() <= 2 {
+        let eff_max_deg = if all_vars.len() <= 3 {
             max_sos_deg.max(12)
         } else {
             max_sos_deg
@@ -2224,19 +2313,28 @@ pub fn prove_inequality_sos(
     for (mult_poly, mult_step) in multipliers {
         let boosted = target_poly.mul(&mult_poly, limits).ok()?;
         let base_deg = boosted.degree();
+        // For 3-variable homogeneous polynomials with no equality constraints, Clarabel solves up to deg 12 cleanly!
+        let local_max_deg = if all_vars.len() == 3
+            && eq_constraints.is_empty()
+            && boosted.is_homogeneous().is_some()
+        {
+            eff_max_sos_deg.max(12)
+        } else {
+            eff_max_sos_deg
+        };
         let mut try_degs = vec![base_deg];
         // For non-homogeneous odd-degree polynomials (e.g. deg 3), lifting SOS degree to `base_deg + 1`
         // (e.g. deg 4) enables quadratic squares in the `1` block.
         if boosted.is_homogeneous().is_none()
             && !base_deg.is_multiple_of(2)
-            && base_deg < eff_max_sos_deg.min(6)
+            && base_deg < local_max_deg.min(6)
             && !try_degs.contains(&(base_deg + 1))
         {
             try_degs.push(base_deg + 1);
         }
         // Under equality/inequality constraints, allow one degree-2 Putinar lift (tiny for <= 2 vars, up to deg 6 for 3 vars).
         let putinar_cap = if all_vars.len() <= 2 {
-            eff_max_sos_deg.min(8)
+            local_max_deg.min(8)
         } else {
             max_sos_deg.min(6)
         };
@@ -2248,12 +2346,11 @@ pub fn prove_inequality_sos(
         {
             try_degs.push(base_deg + 2);
         }
-        if min_eq_deg > base_deg && min_eq_deg <= eff_max_sos_deg && !try_degs.contains(&min_eq_deg)
-        {
+        if min_eq_deg > base_deg && min_eq_deg <= local_max_deg && !try_degs.contains(&min_eq_deg) {
             try_degs.push(min_eq_deg);
         }
         for sos_deg in try_degs {
-            if sos_deg > eff_max_sos_deg {
+            if sos_deg > local_max_deg {
                 continue;
             }
             let (weights, local_steps) = build_weight_blocks(

@@ -31,6 +31,10 @@ impl Rng {
 /// Numerical multi-start infimum/supremum search over simple domains/constraints to discover
 /// non-obvious tight rational constants `C*` (never trusted without `verify` proof!).
 fn numerical_opt_bound(problem: &Problem, is_ge: bool) -> Option<f64> {
+    numerical_opt_bound_with_min(problem, is_ge, 1e-6)
+}
+
+fn numerical_opt_bound_with_min(problem: &Problem, is_ge: bool, min_pos: f64) -> Option<f64> {
     let n = problem.variables.len();
     if n == 0 || n > 6 {
         return None;
@@ -96,9 +100,13 @@ fn numerical_opt_bound(problem: &Problem, is_ge: bool) -> Option<f64> {
     let project = |vals: &mut [f64]| -> bool {
         for v in vals.iter_mut() {
             if is_unit {
-                *v = v.clamp(1e-4, 1.0 - 1e-4);
+                if is_nonneg && !is_pos {
+                    *v = v.clamp(0.0, 1.0);
+                } else {
+                    *v = v.clamp(min_pos, 1.0 - min_pos);
+                }
             } else if is_pos {
-                *v = v.max(1e-4);
+                *v = v.max(min_pos);
             } else if is_nonneg {
                 *v = v.max(0.0);
             }
@@ -387,7 +395,8 @@ fn snap_algebraic_constants(v: f64) -> Vec<Expr> {
     if !v.is_finite() {
         return vec![];
     }
-    // 1. Clean rational first (allow denominators up to 100, e.g., `1/81`, with strict `< 1e-7` guard).
+    // 1. Clean rational first (keep denom <= 100 before `sqrt`/`cbrt` so irrationals like `1/sqrt(3)`
+    // are never snapped to convergents like `2131/3691`; larger denoms like `256/3125` are checked after radicals!).
     if let Some(snapped) = snap_rational(v, 100)
         && let Some(sf) = snapped.to_f64()
         && (sf - v).abs() < 1e-7 * (1.0 + v.abs())
@@ -704,7 +713,7 @@ fn has_near_equality_point(problem: &Problem) -> bool {
     };
     // Check `min (lhs - rhs)` when `lhs >= rhs` is proved, or `max (lhs - rhs)` when `lhs <= rhs` is proved.
     let is_ge = matches!(problem.goal.op, RelOp::Ge | RelOp::Gt);
-    if let Some(opt_diff) = numerical_opt_bound(&diff_prob, is_ge)
+    if let Some(opt_diff) = numerical_opt_bound_with_min(&diff_prob, is_ge, 1e-4)
         && opt_diff.abs() < 1e-5
     {
         return true;

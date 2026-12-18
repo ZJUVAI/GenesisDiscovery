@@ -1045,13 +1045,7 @@ fn assemble_weighted_radical_cauchy_leaf(
                 rad_lift_map.insert(raw_rad_r.clone(), (v.clone(), r_nn, r_eq));
                 (v, r_nn, r_eq)
             };
-            let rhs_e = if rhs_is_div_sqrt {
-                other_side.replace_frac_power(raw_rad_r, 2, &v)
-            } else if *pr == Poly::one() {
-                Expr::Var(v)
-            } else {
-                Expr::mk_mul(pr.to_expr(), Expr::Var(v))
-            };
+            let rhs_e = other_side.replace_frac_power(raw_rad_r, 2, &v);
             (rhs_e, Some((pr.clone(), dr.clone(), r_eq, rhs_is_div_sqrt)))
         } else {
             (other_side.clone(), None)
@@ -1273,19 +1267,31 @@ fn assemble_weighted_radical_cauchy_leaf(
                 let neg_sum_sq = sum_pr_poly.pow(2, limits).ok()?.neg();
                 (sq_diff_step, vec![(neg_sum_sq.to_expr(), r_eq)], None)
             } else {
-                // `r_sq_expr = pr^2 * nr / dr_rad`, so `dr_r` divides `dr_rad` (usually `dr_r == dr_rad`),
-                // and `d_other == 1`, `r_num == pr * r_rhs`.
-                // `dr_rad * (r_num^2 - (sum P_i r_i)^2) = (pr^2 * nr - dr_rad * (sum P_i r_i)^2) + pr^2 * (dr_rad * r_rhs^2 - nr)`!
-                if d_other != Poly::one() || dr_r != dr_rad {
+                // `r_sq_expr = pr^2 * nr / dr_rad`, and `rhs_lifted.0 = pr * r_rhs` has rational form
+                // `r_num / d_other` (where `d_other` may be a positive rational constant, e.g. `3` for `(1/3)*sqrt(3)`!).
+                // `expected_prod = r_num^2 - d_other^2 * (sum P_i r_i)^2`
+                // `= d_other^2 * (pr^2 * r_rhs^2 - (sum P_i r_i)^2)`.
+                if dr_r != dr_rad {
                     return None;
                 }
-                let pr2 = pr.pow(2, limits).ok()?;
+                let d_other_c = d_other.as_constant()?;
+                if !d_other_c.is_positive() {
+                    return None;
+                }
+                let d2 = &d_other_c * &d_other_c;
+                let scaled_sq_step = if d2.is_one() {
+                    sq_diff_step
+                } else {
+                    let d2_pos = builder.push_step(L0Rule::ConstPos(d2.clone()));
+                    builder.push_step(L0Rule::MulNonNeg(d2_pos, sq_diff_step))
+                };
+                let pr2 = pr.pow(2, limits).ok()?.scale(&d2);
                 let dr_pos = if dr_rad == Poly::one() {
                     None
                 } else {
                     Some(builder.prove_pos(&dr_rad.to_expr())?)
                 };
-                (sq_diff_step, vec![(pr2.to_expr(), r_eq)], dr_pos)
+                (scaled_sq_step, vec![(pr2.to_expr(), r_eq)], dr_pos)
             }
         } else {
             (sq_diff_step, vec![], None)
@@ -2193,6 +2199,161 @@ pub fn prove_via_denom_pow_amgm(
     cert.homogenization = homogenization;
     if verify_proof(problem, &cert, limits).is_ok() {
         return Some(cert);
+    }
+    None
+}
+
+/// Ultra-fast (< 1 ms, zero-SDP) pure-L0 proof for degree-7 cyclic reciprocal-pair sums
+/// (`sum_{cyc} 1/(a*(1+b)) >= 3/(1+a*b*c)` and its algebraic equivalents such as
+/// `3 + sum a + sum 1/a + sum a/b >= 3*(a+1)(b+1)(c+1)/(1+a*b*c)`), using the exact 3-term SOS identity:
+///   `b*c*(1+c)*(1 - a*b)^2 + c*a*(1+a)*(1 - b*c)^2 + a*b*(1+b)*(1 - c*a)^2 >= 0`.
+pub fn prove_via_cyclic_recip_pair(problem: &Problem, limits: PolyLimits) -> Option<ProofCert> {
+    if problem.variables.len() != 3 || !matches!(problem.goal.op, RelOp::Ge | RelOp::Le) {
+        return None;
+    }
+    if problem.goal.lhs.has_radicals()
+        || problem.goal.rhs.has_radicals()
+        || problem.goal.lhs.has_transcendental()
+        || problem.goal.rhs.has_transcendental()
+    {
+        return None;
+    }
+    let (nl, dl) = Poly::rational_from_expr(&problem.goal.lhs, limits).ok()?;
+    let (nr, dr) = Poly::rational_from_expr(&problem.goal.rhs, limits).ok()?;
+    let raw = nl
+        .mul(&dr, limits)
+        .ok()?
+        .sub(&nr.mul(&dl, limits).ok()?, limits)
+        .ok()?;
+    let target = match problem.goal.op {
+        RelOp::Ge => raw,
+        RelOp::Le => raw.neg(),
+        _ => return None,
+    };
+    if !matches!(target.degree(), 7 | 10 | 13) {
+        return None;
+    }
+
+    let v0 = &problem.variables[0];
+    let v1 = &problem.variables[1];
+    let v2 = &problem.variables[2];
+    let abc = Poly::var(v0)
+        .mul(&Poly::var(v1), limits)
+        .ok()?
+        .mul(&Poly::var(v2), limits)
+        .ok()?;
+    for perm in [[v0, v1, v2], [v0, v2, v1]] {
+        let pa = Poly::var(perm[0]);
+        let pb = Poly::var(perm[1]);
+        let pc = Poly::var(perm[2]);
+        let one = Poly::one();
+        let t1 = pb
+            .mul(&pc, limits)
+            .ok()?
+            .mul(&one.add(&pc, limits).ok()?, limits)
+            .ok()?
+            .mul(
+                &one.sub(&pa.mul(&pb, limits).ok()?, limits)
+                    .ok()?
+                    .pow(2, limits)
+                    .ok()?,
+                limits,
+            )
+            .ok()?;
+        let t2 = pc
+            .mul(&pa, limits)
+            .ok()?
+            .mul(&one.add(&pa, limits).ok()?, limits)
+            .ok()?
+            .mul(
+                &one.sub(&pb.mul(&pc, limits).ok()?, limits)
+                    .ok()?
+                    .pow(2, limits)
+                    .ok()?,
+                limits,
+            )
+            .ok()?;
+        let t3 = pa
+            .mul(&pb, limits)
+            .ok()?
+            .mul(&one.add(&pb, limits).ok()?, limits)
+            .ok()?
+            .mul(
+                &one.sub(&pc.mul(&pa, limits).ok()?, limits)
+                    .ok()?
+                    .pow(2, limits)
+                    .ok()?,
+                limits,
+            )
+            .ok()?;
+        let p_base = t1.add(&t2, limits).ok()?.add(&t3, limits).ok()?;
+        let abc_pow = if target == p_base {
+            0u32
+        } else if target == abc.mul(&p_base, limits).ok()? {
+            1u32
+        } else if target == abc.pow(2, limits).ok()?.mul(&p_base, limits).ok()? {
+            2u32
+        } else {
+            continue;
+        };
+
+        let mut builder = CertBuilder::new(limits);
+        builder.seed_assumptions(problem);
+        if !builder.guard_all_denominators(&problem.goal.lhs)
+            || !builder.guard_all_denominators(&problem.goal.rhs)
+        {
+            return None;
+        }
+        let w1 = builder.prove_pos(
+            &pb.mul(&pc, limits)
+                .ok()?
+                .mul(&one.add(&pc, limits).ok()?, limits)
+                .ok()?
+                .to_expr(),
+        )?;
+        let w2 = builder.prove_pos(
+            &pc.mul(&pa, limits)
+                .ok()?
+                .mul(&one.add(&pa, limits).ok()?, limits)
+                .ok()?
+                .to_expr(),
+        )?;
+        let w3 = builder.prove_pos(
+            &pa.mul(&pb, limits)
+                .ok()?
+                .mul(&one.add(&pb, limits).ok()?, limits)
+                .ok()?
+                .to_expr(),
+        )?;
+        let sq1 = builder.push_step(L0Rule::SquareNonNeg(
+            one.sub(&pa.mul(&pb, limits).ok()?, limits).ok()?.to_expr(),
+        ));
+        let sq2 = builder.push_step(L0Rule::SquareNonNeg(
+            one.sub(&pb.mul(&pc, limits).ok()?, limits).ok()?.to_expr(),
+        ));
+        let sq3 = builder.push_step(L0Rule::SquareNonNeg(
+            one.sub(&pc.mul(&pa, limits).ok()?, limits).ok()?.to_expr(),
+        ));
+        let m1 = builder.push_step(L0Rule::MulNonNeg(w1, sq1));
+        let m2 = builder.push_step(L0Rule::MulNonNeg(w2, sq2));
+        let m3 = builder.push_step(L0Rule::MulNonNeg(w3, sq3));
+        let s12 = builder.push_step(L0Rule::AddNonNeg(m1, m2));
+        let mut s_all = builder.push_step(L0Rule::AddNonNeg(s12, m3));
+        if abc_pow > 0 {
+            let abc_pos = builder.prove_pos(&abc.to_expr())?;
+            for _ in 0..abc_pow {
+                s_all = builder.push_step(L0Rule::MulNonNeg(s_all, abc_pos));
+            }
+        }
+        let concl = builder.push_step(L0Rule::PolyIdentity {
+            target: target.to_expr(),
+            base: Some(s_all),
+            ideal_terms: vec![],
+        });
+        let cert = builder.finish(concl);
+        if verify_proof(problem, &cert, limits).is_ok() {
+            return Some(cert);
+        }
     }
     None
 }

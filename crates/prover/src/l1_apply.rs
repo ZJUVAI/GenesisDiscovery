@@ -655,6 +655,12 @@ fn flatten_add(e: &Expr, out: &mut Vec<Expr>) {
             flatten_add(a, out);
             flatten_add(b, out);
         }
+        Expr::Mul(a, b) if a.eval_rational(&BTreeMap::new()).is_ok_and(|c| c.is_one()) => {
+            flatten_add(b, out);
+        }
+        Expr::Mul(a, b) if b.eval_rational(&BTreeMap::new()).is_ok_and(|c| c.is_one()) => {
+            flatten_add(a, out);
+        }
         _ => out.push(e.clone()),
     }
 }

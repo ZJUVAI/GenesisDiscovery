@@ -73,8 +73,11 @@ impl Strategy for BaselineStrategy {
             };
         }
 
-        // Step 3: automatic local tangent-line decomposition for separable constrained sums.
+        // Step 3: automatic local tangent-line & cyclic telescoping decomposition.
         if let Some(cert) = tangent::prove_via_tangent_line(problem, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = tangent::prove_via_cyclic_telescoping(problem, limits) {
             return SolveOutcome::Proved(cert);
         }
 
@@ -129,6 +132,15 @@ impl Strategy for BaselineStrategy {
             return SolveOutcome::Proved(cert);
         }
         if let Some(cert) = cauchy::prove_via_reverse_am_gm(
+            problem,
+            config.max_multiplier_degree,
+            config.max_sos_degree,
+            config.max_sos_vars,
+            limits,
+        ) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = cauchy::prove_via_denom_pow_amgm(
             problem,
             config.max_multiplier_degree,
             config.max_sos_degree,

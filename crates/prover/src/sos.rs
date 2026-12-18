@@ -1621,27 +1621,27 @@ fn solve_weighted_sos_multipoint_facial(
     Vec<(Option<usize>, Vec<(BigRational, Poly)>)>,
     Vec<(Poly, usize)>,
 )> {
-    if vars.len() != 3 {
+    let nv = vars.len();
+    if nv != 3 {
         return None;
     }
     let rat = |n: i64, d: i64| BigRational::new(BigInt::from(n), BigInt::from(d));
-    let mut cand_pts: Vec<[BigRational; 3]> = Vec::new();
+    let mut cand_pts: Vec<Vec<BigRational>> = Vec::new();
     let push_perms =
-        |pts: &mut Vec<[BigRational; 3]>, a: BigRational, b: BigRational, c: BigRational| {
+        |pts: &mut Vec<Vec<BigRational>>, a: BigRational, b: BigRational, c: BigRational| {
             for p in [
-                [a.clone(), b.clone(), c.clone()],
-                [a.clone(), c.clone(), b.clone()],
-                [b.clone(), a.clone(), c.clone()],
-                [b.clone(), c.clone(), a.clone()],
-                [c.clone(), a.clone(), b.clone()],
-                [c, b, a],
+                vec![a.clone(), b.clone(), c.clone()],
+                vec![a.clone(), c.clone(), b.clone()],
+                vec![b.clone(), a.clone(), c.clone()],
+                vec![b.clone(), c.clone(), a.clone()],
+                vec![c.clone(), a.clone(), b.clone()],
+                vec![c, b, a],
             ] {
                 if !pts.contains(&p) {
                     pts.push(p);
                 }
             }
         };
-    // Boundary pair-symmetric zeros `(c, c, 0)` & axis zeros `(c, 0, 0)` & signed sphere zeros `(2, 2, -1)` etc.
     for (n, d) in [(1, 1), (1, 2), (3, 2), (2, 1)] {
         push_perms(&mut cand_pts, rat(n, d), rat(n, d), rat(0, 1));
     }
@@ -1653,7 +1653,7 @@ fn solve_weighted_sos_multipoint_facial(
     push_perms(&mut cand_pts, rat(1, 1), rat(1, 1), rat(-2, 1));
     push_perms(&mut cand_pts, rat(1, 1), rat(-1, 1), rat(0, 1));
 
-    let mut active_pts: Vec<[BigRational; 3]> = Vec::new();
+    let mut active_pts: Vec<Vec<BigRational>> = Vec::new();
     for pt in cand_pts {
         if !eval_poly_at_pt(target, vars, &pt).is_zero() {
             continue;
@@ -1680,9 +1680,9 @@ fn solve_weighted_sos_multipoint_facial(
     let mut poly_bases: Vec<Vec<Poly>> = Vec::with_capacity(weights.len());
     let mut any_reduced = false;
     for wb in weights {
-        let block_pts: Vec<&[BigRational; 3]> = active_pts
+        let block_pts: Vec<&Vec<BigRational>> = active_pts
             .iter()
-            .filter(|pt| eval_poly_at_pt(&wb.poly, vars, *pt).is_positive())
+            .filter(|pt| eval_poly_at_pt(&wb.poly, vars, pt).is_positive())
             .collect();
         if block_pts.is_empty() {
             let mut pb = Vec::with_capacity(wb.basis.len());
@@ -1696,7 +1696,7 @@ fn solve_weighted_sos_multipoint_facial(
                 .map(|pt| {
                     wb.basis
                         .iter()
-                        .map(|m| eval_monom_at_pt(m, vars, *pt))
+                        .map(|m| eval_monom_at_pt(m, vars, pt))
                         .collect()
                 })
                 .collect();

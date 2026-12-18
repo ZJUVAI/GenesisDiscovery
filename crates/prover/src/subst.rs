@@ -366,7 +366,7 @@ pub fn prove_via_prod_one_param(
 
     let reduced_prob = Problem {
         variables: u_vars.clone(),
-        assumptions: red_assumps,
+        assumptions: red_assumps.clone(),
         goal: Relation {
             lhs: problem.goal.lhs.substitute(&fwd_sub),
             op: problem.goal.op,
@@ -374,36 +374,86 @@ pub fn prove_via_prod_one_param(
         },
     };
 
-    let sub_cert = prove_via_titu_cauchy(
-        &reduced_prob,
-        max_mult_deg,
-        max_sos_deg,
-        max_sos_vars,
-        limits,
-    )
-    .or_else(|| {
-        prove_via_complement_titu(
-            &reduced_prob,
-            max_mult_deg,
-            max_sos_deg,
-            max_sos_vars,
-            limits,
-        )
-    })
-    .or_else(|| prove_via_buffalo_way(&reduced_prob, false, limits))
-    .or_else(|| {
-        prove_inequality_sos(
-            &reduced_prob,
-            max_mult_deg,
-            max_sos_deg,
-            max_sos_vars,
-            limits,
-        )
-    })
-    .or_else(|| prove_via_buffalo_way(&reduced_prob, true, limits))?;
-    if sub_cert.homogenization.is_some() || !sub_cert.radical_lifts.is_empty() {
-        return None;
-    }
+    // Also build the **minimal-degree cleared polynomial** `poly_reduced_prob`:
+    // Clear `problem.goal` ONCE (`target_poly(a)`), substitute `a_i = u_i / u_{i+1}`, and clear
+    // by the exact minimal monomial `M(u) = prod u_i^{max_neg_exp_i}`!
+    // This eliminates nested-fraction degree blowup (e.g., deg 9 -> deg 3 on `train_238`,
+    // deg 24 -> deg 9 on `train_37`, deg 18 -> deg 6 on `train_332`)!
+    let poly_reduced_info: Option<(Problem, Poly)> = (|| {
+        let (nl, dl) = Poly::rational_from_expr(&problem.goal.lhs, limits).ok()?;
+        let (nr, dr) = Poly::rational_from_expr(&problem.goal.rhs, limits).ok()?;
+        let raw = nl
+            .mul(&dr, limits)
+            .ok()?
+            .sub(&nr.mul(&dl, limits).ok()?, limits)
+            .ok()?;
+        let target_p = match problem.goal.op {
+            RelOp::Ge | RelOp::Gt => raw,
+            RelOp::Le | RelOp::Lt => raw.neg(),
+            _ => return None,
+        };
+        // For each term `c * prod a_i^{e_i}`, substituting `a_i = u_i / u_{(i+1)%n}` gives
+        // exponent `e_i - e_{(i-1)%n}` on `u_i`. Compute `shift[i] = max(0, max_term(e_{(i-1)%n} - e_i))`!
+        let mut shift = vec![0i32; n];
+        for m in target_p.terms().keys() {
+            for i in 0..n {
+                let prev = (i + n - 1) % n;
+                let ei = m.powers().get(&problem.variables[i]).copied().unwrap_or(0) as i32;
+                let ep = m
+                    .powers()
+                    .get(&problem.variables[prev])
+                    .copied()
+                    .unwrap_or(0) as i32;
+                let need = ep - ei;
+                if need > shift[i] {
+                    shift[i] = need;
+                }
+            }
+        }
+        let mut cleared_u = Poly::zero();
+        for (m, c) in target_p.terms() {
+            let mut t = Poly::constant(c.clone());
+            for i in 0..n {
+                let prev = (i + n - 1) % n;
+                let ei = m.powers().get(&problem.variables[i]).copied().unwrap_or(0) as i32;
+                let ep = m
+                    .powers()
+                    .get(&problem.variables[prev])
+                    .copied()
+                    .unwrap_or(0) as i32;
+                let exp_u = (ei - ep + shift[i]) as u32;
+                if exp_u > 0 {
+                    t = t
+                        .mul(&Poly::var(&u_vars[i]).pow(exp_u, limits).ok()?, limits)
+                        .ok()?;
+                }
+            }
+            cleared_u = cleared_u.add(&t, limits).ok()?;
+        }
+        let mut monom_u = Poly::one();
+        for (i, &sh) in shift.iter().enumerate() {
+            if sh > 0 {
+                monom_u = monom_u
+                    .mul(&Poly::var(&u_vars[i]).pow(sh as u32, limits).ok()?, limits)
+                    .ok()?;
+            }
+        }
+        let p_op = if matches!(problem.goal.op, RelOp::Gt | RelOp::Lt) {
+            RelOp::Gt
+        } else {
+            RelOp::Ge
+        };
+        let p_prob = Problem {
+            variables: u_vars.clone(),
+            assumptions: red_assumps,
+            goal: Relation {
+                lhs: cleared_u.to_expr(),
+                op: p_op,
+                rhs: Expr::int(0),
+            },
+        };
+        Some((p_prob, monom_u))
+    })();
 
     // Back-substitution map:
     // `__u_{n-1} = 1`, `__u_k = a_k * a_{k+1} * ... * a_{n-2}` for `k < n - 1`!
@@ -421,6 +471,52 @@ pub fn prove_via_prod_one_param(
         back_sub.insert(u_vars[k].clone(), expr_k);
     }
 
+    // 1. Try minimal-degree cleared polynomial form via fast Buffalo Way, SOS, and SOS Buffalo Way!
+    if let Some((ref p_prob, ref monom_u)) = poly_reduced_info {
+        let p_cert = prove_via_buffalo_way(p_prob, false, limits)
+            .or_else(|| {
+                prove_inequality_sos(p_prob, max_mult_deg, max_sos_deg, max_sos_vars, limits)
+            })
+            .or_else(|| prove_via_buffalo_way(p_prob, true, limits));
+        if let Some(cert) = p_cert
+            && cert.homogenization.is_none()
+            && cert.radical_lifts.is_empty()
+            && let Some(full) = replay_prod_one_poly_cert(
+                problem,
+                p_prob,
+                &cert,
+                &back_sub,
+                monom_u,
+                &eq_poly,
+                &[],
+                limits,
+            )
+        {
+            return Some(full);
+        }
+    }
+
+    // 2. Fallback: rational form via Titu / Complement-Titu!
+    let sub_cert = prove_via_titu_cauchy(
+        &reduced_prob,
+        max_mult_deg,
+        max_sos_deg,
+        max_sos_vars,
+        limits,
+    )
+    .or_else(|| {
+        prove_via_complement_titu(
+            &reduced_prob,
+            max_mult_deg,
+            max_sos_deg,
+            max_sos_vars,
+            limits,
+        )
+    })?;
+    if sub_cert.homogenization.is_some() || !sub_cert.radical_lifts.is_empty() {
+        return None;
+    }
+
     replay_prod_one_cert(
         problem,
         &reduced_prob,
@@ -430,6 +526,162 @@ pub fn prove_via_prod_one_param(
         &[],
         limits,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replay_prod_one_poly_cert(
+    problem: &Problem,
+    poly_prob: &Problem,
+    sub_cert: &ProofCert,
+    back_sub: &BTreeMap<String, Expr>,
+    monom_u: &Poly,
+    eq_poly: &Poly,
+    extra_assump_orig_indices: &[usize],
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    let n = problem.variables.len();
+    if let Some(cs) = &sub_cert.case_split {
+        let mapped_split = cs.split_expr.substitute(back_sub);
+        let new_orig_idx = problem.assumptions.len();
+        let mut next_extra = extra_assump_orig_indices.to_vec();
+        next_extra.push(new_orig_idx);
+
+        let mut nonneg_prob = problem.clone();
+        nonneg_prob.assumptions.push(Relation {
+            lhs: mapped_split.clone(),
+            op: RelOp::Ge,
+            rhs: Expr::int(0),
+        });
+        let nonneg_branch = replay_prod_one_poly_cert(
+            &nonneg_prob,
+            poly_prob,
+            &cs.nonneg_branch,
+            back_sub,
+            monom_u,
+            eq_poly,
+            &next_extra,
+            limits,
+        )?;
+
+        let mut nonpos_prob = problem.clone();
+        nonpos_prob.assumptions.push(Relation {
+            lhs: Expr::mk_neg(mapped_split.clone()),
+            op: RelOp::Ge,
+            rhs: Expr::int(0),
+        });
+        let nonpos_branch = replay_prod_one_poly_cert(
+            &nonpos_prob,
+            poly_prob,
+            &cs.nonpos_branch,
+            back_sub,
+            monom_u,
+            eq_poly,
+            &next_extra,
+            limits,
+        )?;
+
+        let cert = ProofCert {
+            radical_lifts: vec![],
+            homogenization: None,
+            case_split: Some(Box::new(CaseSplitCert {
+                split_expr: mapped_split,
+                nonneg_branch: Box::new(nonneg_branch),
+                nonpos_branch: Box::new(nonpos_branch),
+            })),
+            steps: vec![],
+            denom_guards: vec![],
+            conclusion: 0,
+        };
+        if verify_proof(problem, &cert, limits).is_ok() {
+            return Some(cert);
+        }
+        return None;
+    }
+
+    let mut builder = CertBuilder::new(limits);
+    builder.seed_assumptions(problem);
+    let mut var_pos_steps: Vec<usize> = Vec::with_capacity(n);
+    for v in &problem.variables {
+        var_pos_steps.push(*builder.pos_steps.get(&Poly::var(v))?);
+    }
+    let eq_step = *builder.eq_steps.get(eq_poly)?;
+    if !builder.guard_all_denominators(&problem.goal.lhs)
+        || !builder.guard_all_denominators(&problem.goal.rhs)
+    {
+        return None;
+    }
+
+    let mut u_pos_steps: Vec<usize> = vec![0; n];
+    u_pos_steps[n - 1] = builder.push_step(L0Rule::ConstPos(BigRational::one()));
+    for k in (0..n - 1).rev() {
+        u_pos_steps[k] = if k == n - 2 {
+            var_pos_steps[k]
+        } else {
+            builder.push_step(L0Rule::MulPos(var_pos_steps[k], u_pos_steps[k + 1]))
+        };
+    }
+
+    let mut step_remap: Vec<usize> = Vec::with_capacity(sub_cert.steps.len());
+    for rule in &sub_cert.steps {
+        let mapped = match rule {
+            L0Rule::Assume(idx) => {
+                if *idx < n {
+                    u_pos_steps[*idx]
+                } else {
+                    let orig_idx = *extra_assump_orig_indices.get(*idx - n)?;
+                    builder.push_step(L0Rule::Assume(orig_idx))
+                }
+            }
+            other => {
+                let r = map_rule_exprs(other, back_sub, &step_remap)?;
+                builder.push_step(r)
+            }
+        };
+        step_remap.push(mapped);
+    }
+    let sub_concl_step = step_remap[sub_cert.conclusion];
+
+    // `sub_concl_step` proves `cleared_u(back_sub) >= 0`, which equals `monom_u(back_sub) * target_poly (mod eq_poly)`!
+    let sub_proved_poly = Poly::from_expr(&poly_prob.goal.lhs.substitute(back_sub), limits).ok()?;
+    let m_sub = Poly::from_expr(&monom_u.to_expr().substitute(back_sub), limits).ok()?;
+    let m_pos = builder.prove_pos(&m_sub.to_expr())?;
+
+    let (nl, dl) = Poly::rational_from_expr(&problem.goal.lhs, limits).ok()?;
+    let (nr, dr) = Poly::rational_from_expr(&problem.goal.rhs, limits).ok()?;
+    let raw = nl
+        .mul(&dr, limits)
+        .ok()?
+        .sub(&nr.mul(&dl, limits).ok()?, limits)
+        .ok()?;
+    let target_poly = match problem.goal.op {
+        RelOp::Ge | RelOp::Gt => raw,
+        RelOp::Le | RelOp::Lt => raw.neg(),
+        _ => return None,
+    };
+
+    let wanted = m_sub.mul(&target_poly, limits).ok()?;
+    let diff = wanted.sub(&sub_proved_poly, limits).ok()?;
+    let ideal_terms = if diff.is_zero() {
+        vec![]
+    } else {
+        let q = exact_div_by_prod_minus_one(&diff, eq_poly, limits)?;
+        vec![(q.to_expr(), eq_step)]
+    };
+    let prod_step = builder.push_step(L0Rule::PolyIdentity {
+        target: wanted.to_expr(),
+        base: Some(sub_concl_step),
+        ideal_terms,
+    });
+    let concl = builder.push_step(L0Rule::DivPosFactor {
+        product_step: prod_step,
+        pos_factor_step: m_pos,
+        quotient: target_poly.to_expr(),
+    });
+    let cert = builder.finish(concl);
+    if verify_proof(problem, &cert, limits).is_ok() {
+        return Some(cert);
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]

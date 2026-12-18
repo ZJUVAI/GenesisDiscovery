@@ -1165,10 +1165,43 @@ pub fn prove_via_cyclic_telescoping(problem: &Problem, limits: PolyLimits) -> Op
         _ => return None,
     };
 
+    // Flatten additions, distributing constant scalar factors `c * (A + B + ...)` -> `c*A, c*B, ...`.
+    fn flatten_add_const_dist(e: &Expr, out: &mut Vec<Expr>) {
+        match e {
+            Expr::Add(a, b) => {
+                flatten_add_const_dist(a, out);
+                flatten_add_const_dist(b, out);
+            }
+            Expr::Mul(a, b) if a.free_vars().is_empty() => {
+                let mut inner = Vec::new();
+                flatten_add_const_dist(b, &mut inner);
+                if inner.len() > 1 {
+                    for t in inner {
+                        out.push(Expr::mk_mul((**a).clone(), t));
+                    }
+                } else {
+                    out.push(e.clone());
+                }
+            }
+            Expr::Mul(a, b) if b.free_vars().is_empty() => {
+                let mut inner = Vec::new();
+                flatten_add_const_dist(a, &mut inner);
+                if inner.len() > 1 {
+                    for t in inner {
+                        out.push(Expr::mk_mul(t, (**b).clone()));
+                    }
+                } else {
+                    out.push(e.clone());
+                }
+            }
+            other => out.push(other.clone()),
+        }
+    }
+
     let mut ge_terms = Vec::new();
     let mut le_terms = Vec::new();
-    flatten_add(ge_side, &mut ge_terms);
-    flatten_add(le_side, &mut le_terms);
+    flatten_add_const_dist(ge_side, &mut ge_terms);
+    flatten_add_const_dist(le_side, &mut le_terms);
     if ge_terms.len() != n || le_terms.len() != n {
         return None;
     }

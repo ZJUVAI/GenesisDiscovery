@@ -3213,8 +3213,25 @@ pub fn prove_inequality_sos(
                 try_degs.push(next_even);
             }
         }
+        let max_nonneg_deg = base_nonneg
+            .iter()
+            .map(|(p, _)| p.degree())
+            .max()
+            .unwrap_or(0);
         if min_eq_deg > base_deg && min_eq_deg <= local_max_deg && !try_degs.contains(&min_eq_deg) {
             try_degs.push(min_eq_deg);
+        }
+        if max_nonneg_deg > base_deg
+            && max_nonneg_deg <= putinar_cap
+            && !try_degs.contains(&max_nonneg_deg)
+        {
+            try_degs.push(max_nonneg_deg);
+        }
+        if max_nonneg_deg >= 2
+            && max_nonneg_deg + 2 <= putinar_cap
+            && !try_degs.contains(&(max_nonneg_deg + 2))
+        {
+            try_degs.push(max_nonneg_deg + 2);
         }
         for sos_deg in try_degs {
             if sos_deg > local_max_deg {

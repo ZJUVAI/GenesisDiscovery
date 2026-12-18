@@ -684,9 +684,11 @@ fn extract_exact_rational_sos(
         let weighted = wb.poly.mul(&quad, limits).ok()?;
         approx = approx.add(&weighted, limits).ok()?;
     }
-    for ((h, _), (eq_p, _)) in eq_mults.iter().zip(eq_constraints) {
-        let prod = h.mul(eq_p, limits).ok()?;
-        approx = approx.add(&prod, limits).ok()?;
+    for (h, eq_step) in &eq_mults {
+        if let Some((eq_p, _)) = eq_constraints.iter().find(|(_, s)| s == eq_step) {
+            let prod = h.mul(eq_p, limits).ok()?;
+            approx = approx.add(&prod, limits).ok()?;
+        }
     }
 
     let residual = target.sub(&approx, limits).ok()?;
@@ -805,8 +807,8 @@ fn exact_linear_repair_residual(
     }
 
     let mut cols: Vec<(ColKind, Poly)> = Vec::new();
-    const MAX_COLS: usize = 256;
-    const MAX_ROWS: usize = 80;
+    const MAX_COLS: usize = 512;
+    const MAX_ROWS: usize = 120;
 
     // Priority 1: Free equality multiplier columns (zero PSD risk!).
     'eq_loop: for (ei, ((eq_p, _), basis)) in eq_constraints.iter().zip(eq_bases).enumerate() {
@@ -1338,9 +1340,11 @@ fn extract_exact_rational_sos_facial(
         let weighted = wb.poly.mul(&quad, limits).ok()?;
         approx = approx.add(&weighted, limits).ok()?;
     }
-    for ((h, _), (eq_p, _)) in eq_mults.iter().zip(eq_constraints) {
-        let prod = h.mul(eq_p, limits).ok()?;
-        approx = approx.add(&prod, limits).ok()?;
+    for (h, eq_step) in &eq_mults {
+        if let Some((eq_p, _)) = eq_constraints.iter().find(|(_, s)| s == eq_step) {
+            let prod = h.mul(eq_p, limits).ok()?;
+            approx = approx.add(&prod, limits).ok()?;
+        }
     }
 
     let mut rem_res = target.sub(&approx, limits).ok()?;

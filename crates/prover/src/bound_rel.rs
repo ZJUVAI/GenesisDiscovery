@@ -438,8 +438,16 @@ pub fn solve_bound(
     for k in [1i64, 2, 3, 4, n_i, 2 * n_i] {
         trial_points.push(vec![r(k, n_i); n]);
     }
-    for k in [0i64, -1, 1, 2] {
+    for (num, den) in [(1i64, 2i64), (3, 2), (2, 3), (3, 4), (1, 4)] {
+        trial_points.push(vec![r(num, den); n]);
+    }
+    for k in [0i64, -1, 1, 2, 3] {
         trial_points.push(vec![r(k, 1); n]);
+    }
+    if n == 3 {
+        trial_points.push(vec![r(2, 1), r(1, 1), r(1, 1)]);
+        trial_points.push(vec![r(1, 1), r(2, 1), r(1, 1)]);
+        trial_points.push(vec![r(1, 1), r(1, 1), r(2, 1)]);
     }
     for c in [1i64, 2, 3, 4] {
         if n >= 1 {

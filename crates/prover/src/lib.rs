@@ -128,6 +128,15 @@ impl Strategy for BaselineStrategy {
         ) {
             return SolveOutcome::Proved(cert);
         }
+        if let Some(cert) = cauchy::prove_via_reverse_am_gm(
+            problem,
+            config.max_multiplier_degree,
+            config.max_sos_degree,
+            config.max_sos_vars,
+            limits,
+        ) {
+            return SolveOutcome::Proved(cert);
+        }
         if let Some(cert) = cauchy::prove_radical_sum_via_cauchy(
             problem,
             config.max_multiplier_degree,

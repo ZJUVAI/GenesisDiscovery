@@ -530,16 +530,18 @@ impl Expr {
                     }
                     return Ok(b.pow_i32(ei)?);
                 }
-                // Handle half-integer exponents p/2 via sqrt + pow.
-                if *r.denom() == BigInt::from(2) {
+                // Handle rational exponents p/q (q in 2..=6) via exact certified nth_root + pow.
+                if let Some(q) = r.denom().to_u32()
+                    && (2..=6).contains(&q)
+                {
                     let Some(p) = r.numer().to_i32() else {
                         return Err(EvalError::Interval(IntervalError::UnsupportedExponent));
                     };
                     if p.abs() > 64 {
                         return Err(EvalError::Interval(IntervalError::UnsupportedExponent));
                     }
-                    let s = b.sqrt(precision_bits)?;
-                    return Ok(s.pow_i32(p)?);
+                    let root = b.nth_root(q, precision_bits)?;
+                    return Ok(root.pow_i32(p)?);
                 }
                 Err(EvalError::Interval(IntervalError::UnsupportedExponent))
             }

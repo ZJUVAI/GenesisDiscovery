@@ -166,47 +166,50 @@ impl Interval {
     /// Certified exact rational bracket for `sqrt([lo, hi])`:
     /// returns `[l, u]` with `0 <= l <= u`, `l^2 <= lo`, and `hi <= u^2`.
     pub fn sqrt(&self, precision_bits: u32) -> Result<Self, IntervalError> {
+        self.nth_root(2, precision_bits)
+    }
+
+    /// Certified exact rational bracket for `[lo, hi]^(1/deg)` (`deg in 2..=6`, `lo >= 0`):
+    /// returns `[l, u]` with `0 <= l <= u`, `l^deg <= lo`, and `hi <= u^deg`.
+    pub fn nth_root(&self, deg: u32, precision_bits: u32) -> Result<Self, IntervalError> {
+        if !(2..=6).contains(&deg) {
+            return Err(IntervalError::UnsupportedExponent);
+        }
         if self.lo.is_negative() {
             return Err(IntervalError::NegativeSqrt);
         }
         let bits = precision_bits.clamp(16, 1024);
-        let l = sqrt_lower_bound(&self.lo, bits);
-        let u = sqrt_upper_bound(&self.hi, bits);
-        // Defensive invariant check: l^2 <= lo and u^2 >= hi.
-        debug_assert!(&l * &l <= self.lo);
-        debug_assert!(&u * &u >= self.hi);
+        let l = nth_root_lower_bound(&self.lo, deg, bits);
+        let u = nth_root_upper_bound(&self.hi, deg, bits);
+        debug_assert!(l.pow(deg as i32) <= self.lo);
+        debug_assert!(u.pow(deg as i32) >= self.hi);
         Ok(Self { lo: l, hi: u })
     }
 }
 
-/// Exact lower bound `l >= 0` with `l^2 <= x` using integer square root on scaled `x`.
-fn sqrt_lower_bound(x: &BigRational, bits: u32) -> BigRational {
+/// Exact lower bound `l >= 0` with `l^deg <= x` using integer `deg`-th root on scaled `x`.
+fn nth_root_lower_bound(x: &BigRational, deg: u32, bits: u32) -> BigRational {
     if x.is_zero() {
         return BigRational::zero();
     }
-    // Scale by 2^(2*bits): let k = floor(sqrt(x * 4^bits)) = isqrt(floor(x * 4^bits)).
-    // Then (k / 2^bits)^2 = k^2 / 4^bits <= floor(x * 4^bits) / 4^bits <= x.
     let scale = BigInt::one() << (bits as usize);
-    let scale_sq = BigInt::one() << ((2 * bits) as usize);
-    let scaled = (x.numer() * &scale_sq) / x.denom();
-    let k = scaled.sqrt();
+    let scale_pow = BigInt::one() << ((deg * bits) as usize);
+    let scaled = (x.numer() * &scale_pow) / x.denom();
+    let k = scaled.nth_root(deg);
     BigRational::new(k, scale)
 }
 
-/// Exact upper bound `u >= 0` with `u^2 >= x` using integer square root on scaled `x`.
-fn sqrt_upper_bound(x: &BigRational, bits: u32) -> BigRational {
+/// Exact upper bound `u >= 0` with `u^deg >= x` using integer `deg`-th root on scaled `x`.
+fn nth_root_upper_bound(x: &BigRational, deg: u32, bits: u32) -> BigRational {
     if x.is_zero() {
         return BigRational::zero();
     }
-    // Compute ceil(x * 4^bits) = (numer * 4^bits + denom - 1) / denom.
-    // Let k = isqrt(ceil_scaled); if k^2 < ceil_scaled, k += 1.
-    // Then (k / 2^bits)^2 = k^2 / 4^bits >= ceil_scaled / 4^bits >= x.
     let scale = BigInt::one() << (bits as usize);
-    let scale_sq = BigInt::one() << ((2 * bits) as usize);
-    let num = x.numer() * &scale_sq;
+    let scale_pow = BigInt::one() << ((deg * bits) as usize);
+    let num = x.numer() * &scale_pow;
     let ceil_scaled = (&num + x.denom() - BigInt::one()) / x.denom();
-    let mut k = ceil_scaled.sqrt();
-    if &k * &k < ceil_scaled {
+    let mut k = ceil_scaled.nth_root(deg);
+    if k.pow(deg) < ceil_scaled {
         k += BigInt::one();
     }
     BigRational::new(k, scale)

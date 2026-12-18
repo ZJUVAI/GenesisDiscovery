@@ -443,6 +443,14 @@ pub fn solve_pcf(goal: &PcfGoal) -> PcfSolveOutcome {
                 reason: "cmf_cocycle_not_proved".to_string(),
             }
         }
+        PcfGoal::CmfCocycle3 { .. } => {
+            if verify_pcf_proof(goal, &PcfProofCert::CmfExact3).is_ok() {
+                return PcfSolveOutcome::Proved(PcfProofCert::CmfExact3);
+            }
+            PcfSolveOutcome::Unknown {
+                reason: "cmf_cocycle3_not_proved".to_string(),
+            }
+        }
     }
 }
 
@@ -519,12 +527,15 @@ pub fn discover_pcfs(budget: &PcfDiscoveryBudget) -> Vec<DiscoveredPcf> {
         }
     }
 
-    // 2. Linear/quadratic PCFs matched numerically against fundamental constants (`EvidenceLevel::Numeric`).
+    // 2. Linear/quadratic PCFs matched numerically against fundamental constants (`EvidenceLevel::Numeric`)
+    //    and automatically upgraded to `EvidenceLevel::Proved` whenever a MatrixGauge certificate is found.
     let targets: &[(&str, f64)] = &[
         ("e", std::f64::consts::E),
         ("pi", std::f64::consts::PI),
         ("ln2", std::f64::consts::LN_2),
         ("pi^2/6", std::f64::consts::PI * std::f64::consts::PI / 6.0),
+        ("zeta3", 1.202_056_903_159_594_2),
+        ("catalan", 0.915_965_594_177_219),
     ];
 
     for a2 in [0i64, 1, 4] {

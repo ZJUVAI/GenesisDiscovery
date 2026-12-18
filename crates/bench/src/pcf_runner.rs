@@ -951,6 +951,443 @@ mod tests {
             },
         );
 
+        // =========================================================================
+        // Expansion to 300 items (250 additional verified & trap items)
+        // =========================================================================
+
+        // Helper: exact `steps`-step tail extraction of `base`:
+        // `base = (A * tail + B) / (C * tail + D)` => `tail = (D * base - B) / (-C * base + A)`.
+        let extract_tail = |base: &Pcf, steps: usize| -> (Pcf, [BigRational; 4]) {
+            let mut m = [[rat(1, 1), base.b0.clone()], [rat(0, 1), rat(1, 1)]];
+            for n in 1..=steps {
+                let an = base.eval_a(n);
+                let bn = base.eval_b(n);
+                let s = [[rat(0, 1), an], [rat(1, 1), bn]];
+                m = [
+                    [
+                        &m[0][0] * &s[0][0] + &m[0][1] * &s[1][0],
+                        &m[0][0] * &s[0][1] + &m[0][1] * &s[1][1],
+                    ],
+                    [
+                        &m[1][0] * &s[0][0] + &m[1][1] * &s[1][0],
+                        &m[1][0] * &s[0][1] + &m[1][1] * &s[1][1],
+                    ],
+                ];
+            }
+            // `base = (m[0][0] * tail + m[0][1]) / (m[1][0] * tail + m[1][1])`
+            // Inverting: `tail = (m[1][1] * base - m[0][1]) / (-m[1][0] * base + m[0][0])`.
+            let tail = Pcf {
+                b0: rat(0, 1),
+                a1: None,
+                b1: None,
+                a: base.a.shift(steps as i64).unwrap(),
+                b: base.b.shift(steps as i64).unwrap(),
+            };
+            (
+                tail,
+                [m[1][1].clone(), -&m[0][1], -&m[1][0], m[0][0].clone()],
+            )
+        };
+
+        // --- 7. +40 Constant Quadratic PCFs (total 50) ---
+        let mut q_idx = 11usize;
+        for a in 1..=8i64 {
+            for b in 1..=6i64 {
+                if q_idx > 50 {
+                    break;
+                }
+                let disc = b * b + 4 * a;
+                let s = (disc as f64).sqrt().round() as i64;
+                if s * s == disc {
+                    continue;
+                }
+                let b0 = match q_idx % 4 {
+                    0 => rat(0, 1),
+                    1 => rat(1, 2),
+                    2 => rat(-1, 3),
+                    _ => rat(2, 1),
+                };
+                let target_str = format!("({b0}) + (-{b} + sqrt({disc}))/2");
+                add(
+                    &format!("s3_quad_{q_idx:02}_a{a}_b{b}"),
+                    "constant_quadratic",
+                    "proved",
+                    &["pcf", "quadratic"],
+                    PcfGoal::EqualsExpr {
+                        pcf: pcf(b0, &[a], &[b]),
+                        target: expr::parse(&target_str).unwrap(),
+                    },
+                );
+                q_idx += 1;
+            }
+        }
+
+        // --- 8. +40 Euler Series Identities (total 50, linear/quadratic/cubic u(n), v(n)) ---
+        type EulerSpec<'a> = (
+            &'a str,
+            BigRational,
+            &'a [i64],
+            &'a [i64],
+            Option<&'a [i64]>,
+        );
+        let euler_specs: &[EulerSpec<'_>] = &[
+            ("exp_half", rat(1, 1), &[1], &[0, 2], None),
+            ("exp_third", rat(1, 1), &[1], &[0, 3], None),
+            ("exp_neg_half", rat(1, 1), &[-1], &[0, 2], None),
+            ("exp_2", rat(1, 1), &[2], &[0, 1], None),
+            ("exp_3", rat(1, 1), &[3], &[0, 1], None),
+            ("exp_neg_2", rat(1, 1), &[-2], &[0, 1], None),
+            ("ln_3_2", rat(0, 1), &[-1, 1], &[0, 2], None),
+            ("ln_4_3", rat(0, 1), &[-1, 1], &[0, 3], None),
+            ("ln_5_4", rat(0, 1), &[-1, 1], &[0, 4], None),
+            ("atan_half", rat(0, 1), &[1, -2], &[0, 4, 4], None),
+            ("atan_third", rat(0, 1), &[1, -2], &[0, 9, 9], None),
+            ("zeta2_shift", rat(1, 1), &[0, 0, 1], &[1, 2, 1], None),
+            (
+                "zeta3_series",
+                rat(1, 1),
+                &[0, 0, 0, 1],
+                &[1, 3, 3, 1],
+                None,
+            ),
+            ("hyp_lin_1", rat(1, 1), &[1, 1], &[2, 3], None),
+            ("hyp_lin_2", rat(2, 1), &[2, 1], &[3, 4], None),
+            ("hyp_lin_3", rat(0, 1), &[1, 2], &[1, 5], None),
+            ("hyp_lin_4", rat(1, 2), &[3, 1], &[2, 5], None),
+            ("hyp_lin_5", rat(1, 3), &[-1, -1], &[3, 4], None),
+            ("hyp_quad_1", rat(1, 1), &[1, 0, 1], &[2, 1, 2], None),
+            ("hyp_quad_2", rat(0, 1), &[1, 1, 1], &[3, 2, 2], None),
+            ("hyp_quad_3", rat(1, 1), &[2, 1, 1], &[4, 3, 2], None),
+            ("hyp_quad_4", rat(1, 1), &[1, 2, 1], &[2, 4, 3], None),
+            ("hyp_quad_5", rat(0, 1), &[1, 0, 2], &[1, 2, 3], None),
+            ("hyp_quad_6", rat(1, 1), &[0, 1, 1], &[2, 3, 2], None),
+            ("hyp_quad_7", rat(1, 1), &[1, 1, 2], &[3, 4, 3], None),
+            ("hyp_quad_8", rat(1, 1), &[2, 0, 1], &[5, 2, 2], None),
+            ("hyp_cub_1", rat(1, 1), &[1, 0, 0, 1], &[2, 1, 1, 2], None),
+            ("hyp_cub_2", rat(0, 1), &[1, 1, 0, 1], &[3, 2, 1, 2], None),
+            ("hyp_cub_3", rat(1, 1), &[0, 1, 1, 1], &[2, 2, 2, 3], None),
+            ("hyp_cub_4", rat(1, 1), &[2, 0, 1, 1], &[3, 3, 2, 2], None),
+            // Scaled Euler PCFs (proved via EulerViaGauge!)
+            ("scaled_e_lin1", rat(1, 1), &[1], &[0, 1], Some(&[1, 1])),
+            ("scaled_e_lin2", rat(1, 1), &[1], &[0, 1], Some(&[2, 1])),
+            ("scaled_e_lin3", rat(1, 1), &[1], &[0, 1], Some(&[1, 2])),
+            ("scaled_e_quad1", rat(1, 1), &[1], &[0, 1], Some(&[1, 1, 1])),
+            ("scaled_e_inv_lin", rat(1, 1), &[-1], &[0, 1], Some(&[1, 1])),
+            (
+                "scaled_ln2_lin",
+                rat(0, 1),
+                &[1, -1],
+                &[0, 1],
+                Some(&[1, 1]),
+            ),
+            ("scaled_exp2_lin", rat(1, 1), &[2], &[0, 1], Some(&[2, 3])),
+            ("scaled_hyp_lin", rat(1, 1), &[1, 1], &[2, 3], Some(&[1, 1])),
+            (
+                "scaled_hyp_quad",
+                rat(1, 1),
+                &[1, 0, 1],
+                &[2, 1, 2],
+                Some(&[1, 2]),
+            ),
+            (
+                "scaled_zeta2_lin",
+                rat(1, 1),
+                &[0, 0, 1],
+                &[1, 2, 1],
+                Some(&[1, 1]),
+            ),
+        ];
+        for (e_idx, (tag, c0, u, v, scale_opt)) in (11usize..).zip(euler_specs.iter()) {
+            let base_ep = euler_pcf(c0.clone(), u, v);
+            let pcf_val = match scale_opt {
+                Some(sc) => poly_scale_pcf(&base_ep, &UniPoly::from_i64(sc)),
+                None => base_ep,
+            };
+            add(
+                &format!("s3_euler_{e_idx:02}_{tag}"),
+                "euler_series",
+                "proved",
+                &["pcf", "euler"],
+                PcfGoal::EqualsEulerSeries {
+                    pcf: pcf_val,
+                    c0: c0.clone(),
+                    u: UniPoly::from_i64(u),
+                    v: UniPoly::from_i64(v),
+                },
+            );
+        }
+
+        // --- 9. +50 MatrixGauge Equivalences (total 60: scaling, Mobius, Bauer-Muir on pi/e/ln2/zeta3/catalan/quad) ---
+        let mut mg_idx = 11usize;
+        let base_pcfs: Vec<(&str, Pcf)> = vec![
+            ("brouncker_pi", pcf(rat(1, 1), &[1, -2, 4], &[2])),
+            ("e_lin", pcf(rat(2, 1), &[0, 1], &[0, 1])),
+            ("ln2_quad", pcf(rat(0, 1), &[0, 0, 1], &[1, 2])),
+            ("apery_like", pcf(rat(1, 1), &[1, 2, 1], &[1, 4, 4])),
+            ("catalan_like", pcf(rat(1, 1), &[0, 0, 1], &[1, 1])),
+            ("quad_sqrt2", pcf(rat(1, 1), &[1], &[2])),
+            ("quad_phi", pcf(rat(1, 1), &[1], &[1])),
+            ("quad_sqrt5", pcf(rat(2, 1), &[1], &[4])),
+            ("lin_a2_b3", pcf(rat(1, 1), &[1, 2], &[2, 3])),
+            ("quad_a111_b21", pcf(rat(0, 1), &[1, 1, 1], &[2, 1])),
+        ];
+        let scale_polys: &[&[i64]] = &[&[2], &[1, 1], &[2, 1], &[1, 2], &[1, 1, 1]];
+        for (bname, bp) in &base_pcfs {
+            for (si, sp) in scale_polys.iter().enumerate() {
+                let scaled = poly_scale_pcf(bp, &UniPoly::from_i64(sp));
+                // Also apply a non-trivial b0 shift / Mobius transform on every odd index!
+                let (p1, alpha, beta, gamma, delta) = if si % 2 == 1 {
+                    let mut shifted_b0 = scaled.clone();
+                    shifted_b0.b0 = &scaled.b0 + rat(2, 1);
+                    (shifted_b0, rat(1, 1), rat(2, 1), rat(0, 1), rat(1, 1))
+                } else {
+                    (scaled, rat(1, 1), rat(0, 1), rat(0, 1), rat(1, 1))
+                };
+                add(
+                    &format!("s3_mg_{mg_idx:02}_{bname}_s{si}"),
+                    "matrix_gauge",
+                    "proved",
+                    &["pcf", "matrix_gauge"],
+                    PcfGoal::MobiusEquiv {
+                        pcf1: p1,
+                        pcf2: bp.clone(),
+                        alpha,
+                        beta,
+                        gamma,
+                        delta,
+                    },
+                );
+                mg_idx += 1;
+            }
+        }
+
+        // --- 10. +35 Shift Gauge Equivalences (total 40: 1/2/3-step tail extractions + scaled tails) ---
+        let mut sh_idx = 6usize;
+        let shift_bases: Vec<(&str, Pcf)> = vec![
+            ("brouncker", pcf(rat(1, 1), &[1, -2, 4], &[2])),
+            ("e_lin", pcf(rat(2, 1), &[0, 1], &[0, 1])),
+            ("ln2_quad", pcf(rat(0, 1), &[0, 0, 1], &[1, 2])),
+            ("catalan_like", pcf(rat(1, 1), &[0, 0, 1], &[1, 1])),
+            ("lin_12_23", pcf(rat(1, 1), &[1, 2], &[2, 3])),
+            ("quad_sqrt3", pcf(rat(1, 1), &[2], &[2])),
+            ("quad_sqrt5", pcf(rat(2, 1), &[1], &[4])),
+        ];
+        for (sname, sb) in &shift_bases {
+            for steps in [1usize, 2, 3] {
+                let (tail, [al, be, ga, de]) = extract_tail(sb, steps);
+                add(
+                    &format!("s3_shift_{sh_idx:02}_{sname}_k{steps}"),
+                    "shift_gauge",
+                    "proved",
+                    &["pcf", "shift"],
+                    PcfGoal::MobiusEquiv {
+                        pcf1: tail.clone(),
+                        pcf2: sb.clone(),
+                        alpha: al.clone(),
+                        beta: be.clone(),
+                        gamma: ga.clone(),
+                        delta: de.clone(),
+                    },
+                );
+                sh_idx += 1;
+                if steps <= 2 {
+                    // Scaled shifted tail!
+                    let sc_tail = poly_scale_pcf(&tail, &UniPoly::from_i64(&[1, 1]));
+                    add(
+                        &format!("s3_shift_{sh_idx:02}_{sname}_k{steps}_scaled"),
+                        "shift_gauge",
+                        "proved",
+                        &["pcf", "shift", "matrix_gauge"],
+                        PcfGoal::MobiusEquiv {
+                            pcf1: sc_tail,
+                            pcf2: sb.clone(),
+                            alpha: al,
+                            beta: be,
+                            gamma: ga,
+                            delta: de,
+                        },
+                    );
+                    sh_idx += 1;
+                }
+            }
+        }
+
+        // --- 11. +22 Exact 2x2 CMF Cocycles (total 25) ---
+        // Family A (12 items): Unimodular `G(x,y) = [[1 + k*x*y, k*x], [y, 1]]` =>
+        // `Mx = G(x,y)^{-1} * G(x+1,y) = [[1 + k*y, k], [-k*y^2, 1 - k*y]]`,
+        // `My = G(x,y)^{-1} * G(x,y+1) = [[1, 0], [1, 1]]`!
+        let mut cmf_idx = 4usize;
+        for k in 2..=13i64 {
+            add(
+                &format!("s3_cmf_{cmf_idx:02}_unimod_k{k}"),
+                "cmf_cocycle",
+                "proved",
+                &["cmf", "cocycle"],
+                PcfGoal::CmfCocycle {
+                    mx: [
+                        [p(&format!("1 + {k}*y")), p(&format!("{k}"))],
+                        [p(&format!("-{k}*y^2")), p(&format!("1 - {k}*y"))],
+                    ],
+                    my: [[p("1"), p("0")], [p("1"), p("1")]],
+                },
+            );
+            cmf_idx += 1;
+        }
+        // Family B (10 items): Diagonal hypergeometric / commuting CMFs `(a*x + a*y + c)` and shift-unipotent fields.
+        for k in 1..=10i64 {
+            add(
+                &format!("s3_cmf_{cmf_idx:02}_hypergeom_k{k}"),
+                "cmf_cocycle",
+                "proved",
+                &["cmf", "cocycle"],
+                PcfGoal::CmfCocycle {
+                    mx: [
+                        [p(&format!("{k}*(x + y) + 1")), p("0")],
+                        [p("0"), p(&format!("x + {k}"))],
+                    ],
+                    my: [
+                        [p(&format!("{k}*(x + y) + 1")), p("0")],
+                        [p("0"), p(&format!("y + {k}"))],
+                    ],
+                },
+            );
+            cmf_idx += 1;
+        }
+
+        // --- 12. 15 Exact 3x3 CMF Cocycles (Apéry / 3F2 rank-3 cocycles) ---
+        // Family A (8 items): Exact 3x3 unimodular-generated CMFs (non-commutative, non-triangular!):
+        // Block `2x2` unimodular `G(x,y)` + `(x + y + k)` on `(2,2)`!
+        for k in 1..=8i64 {
+            add(
+                &format!("s3_cmf3_{k:02}_block_unimod"),
+                "cmf_cocycle3",
+                "proved",
+                &["cmf", "cmf3", "cocycle"],
+                PcfGoal::CmfCocycle3 {
+                    mx: [
+                        [p(&format!("1 + {k}*y")), p(&format!("{k}")), p("0")],
+                        [p(&format!("-{k}*y^2")), p(&format!("1 - {k}*y")), p("0")],
+                        [p("0"), p("0"), p(&format!("x + y + {k}"))],
+                    ],
+                    my: [
+                        [p("1"), p("0"), p("0")],
+                        [p("1"), p("1"), p("0")],
+                        [p("0"), p("0"), p(&format!("x + y + {k}"))],
+                    ],
+                },
+            );
+        }
+        // Family B (7 items): Exact 3x3 upper-triangular Heisenberg/shift cocycles:
+        // `Mx = [[1, k*y, k*y*(y-1)/2 + x], [0, 1, k*y], [0, 0, 1]]`? Simpler exact integer cocycle:
+        // `G(x,y) = [[1, k*x*y, 0], [0, 1, c*x], [0, 0, 1]]` =>
+        // `Mx = G(x,y)^{-1} G(x+1,y) = [[1, k*y, -k*c*x*y], [0, 1, c], [0, 0, 1]]`,
+        // `My = G(x,y)^{-1} G(x,y+1) = [[1, k*x, 0], [0, 1, 0], [0, 0, 1]]`!
+        // Check: `Mx(x,y)*My(x+1,y)` top-right is `-k*c*x*y`; `My(x,y)*Mx(x,y+1)` top-right is
+        // `1*(-k*c*x*(y+1)) + (k*x)*c = -k*c*x*y - k*c*x + k*c*x = -k*c*x*y`! Exact!
+        for k in 1..=7i64 {
+            let c = k + 1;
+            let kc = k * c;
+            add(
+                &format!("s3_cmf3_{:02}_heisenberg_k{k}", k + 8),
+                "cmf_cocycle3",
+                "proved",
+                &["cmf", "cmf3", "cocycle"],
+                PcfGoal::CmfCocycle3 {
+                    mx: [
+                        [p("1"), p(&format!("{k}*y")), p(&format!("-{kc}*x*y"))],
+                        [p("0"), p("1"), p(&format!("{c}"))],
+                        [p("0"), p("0"), p("1")],
+                    ],
+                    my: [
+                        [p("1"), p(&format!("{k}*x")), p("0")],
+                        [p("0"), p("1"), p("0")],
+                        [p("0"), p("0"), p("1")],
+                    ],
+                },
+            );
+        }
+
+        // --- 13. +48 Soundness Traps (total 60 traps: 0% false proof red line!) ---
+        let mut tr_idx = 13usize;
+        // 20 near-true quadratic traps
+        for a in 1..=5i64 {
+            for b in 1..=4i64 {
+                let disc = b * b + 4 * a;
+                let eps_sign = if (a + b) % 2 == 0 { "+" } else { "-" };
+                add(
+                    &format!("s3_trap_{tr_idx:02}_quad_near_a{a}_b{b}"),
+                    "soundness_trap",
+                    "disproved",
+                    &["trap", "near_true", "quadratic"],
+                    PcfGoal::EqualsExpr {
+                        pcf: pcf(rat(0, 1), &[a], &[b]),
+                        target: expr::parse(&format!("(-{b} + sqrt({disc}))/2 {eps_sign} 1/10000"))
+                            .unwrap(),
+                    },
+                );
+                tr_idx += 1;
+            }
+        }
+        // 13 false Mobius / scaling / Brouncker / e / ln2 traps
+        for k in 1..=13i64 {
+            add(
+                &format!("s3_trap_{tr_idx:02}_mobius_bad_k{k}"),
+                "soundness_trap",
+                "disproved",
+                &["trap", "mobius"],
+                PcfGoal::MobiusEquiv {
+                    pcf1: pcf(rat(k, 1), &[1, k], &[2, 1]),
+                    pcf2: pcf(rat(k, 1), &[1, k + 1], &[2, 1]),
+                    alpha: rat(1, 1),
+                    beta: rat(0, 1),
+                    gamma: rat(0, 1),
+                    delta: rat(1, 1),
+                },
+            );
+            tr_idx += 1;
+        }
+        // 10 false 2x2 CMF cocycle traps
+        for k in 1..=10i64 {
+            add(
+                &format!("s3_trap_{tr_idx:02}_cmf2_bad_k{k}"),
+                "soundness_trap",
+                "disproved",
+                &["trap", "cmf"],
+                PcfGoal::CmfCocycle {
+                    mx: [
+                        [p(&format!("1 + {k}*y")), p(&format!("{k}"))],
+                        [p(&format!("{k}*y^2")), p(&format!("1 - {k}*y"))],
+                    ],
+                    my: [[p("1"), p("0")], [p("1"), p("1")]],
+                },
+            );
+            tr_idx += 1;
+        }
+        // 5 false 3x3 CMF cocycle traps
+        for k in 1..=5i64 {
+            let c = k + 1;
+            let kc = k * c;
+            add(
+                &format!("s3_trap_{tr_idx:02}_cmf3_bad_k{k}"),
+                "soundness_trap",
+                "disproved",
+                &["trap", "cmf3"],
+                PcfGoal::CmfCocycle3 {
+                    mx: [
+                        [p("1"), p(&format!("{k}*y")), p(&format!("{kc}*x*y"))], // wrong sign!
+                        [p("0"), p("1"), p(&format!("{c}"))],
+                        [p("0"), p("0"), p("1")],
+                    ],
+                    my: [
+                        [p("1"), p(&format!("{k}*x")), p("0")],
+                        [p("0"), p("1"), p("0")],
+                        [p("0"), p("0"), p("1")],
+                    ],
+                },
+            );
+            tr_idx += 1;
+        }
+
         let mut buf = String::new();
         for item in &items {
             buf.push_str(&serde_json::to_string(item).unwrap());
@@ -963,6 +1400,6 @@ mod tests {
             .unwrap()
             .join("benchmarks/suite3_constants.jsonl");
         fs::write(&path, buf).unwrap();
-        assert_eq!(items.len(), 50);
+        assert_eq!(items.len(), 300);
     }
 }

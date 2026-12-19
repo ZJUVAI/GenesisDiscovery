@@ -271,7 +271,6 @@ fn try_titu_candidate(
     max_sos_vars: usize,
     limits: PolyLimits,
 ) -> Option<ProofCert> {
-    let k = cand.len();
     let mut sum_p = Poly::zero();
     let mut sum_q = Poly::zero();
     for (p_i, q_i, _) in cand {
@@ -309,7 +308,6 @@ fn try_titu_candidate(
         return None;
     }
 
-    // Solve the reduced single-denominator inequality via pure-L0 SOS (or prod=1 parametrization)!
     let reduced_cert = prove_inequality_sos(
         &reduced_prob,
         max_mult_deg,
@@ -326,10 +324,30 @@ fn try_titu_candidate(
             limits,
         )
     })?;
-    if reduced_cert.case_split.is_some() {
-        return None;
-    }
 
+    lift_cauchy_case_split(problem, &reduced_cert, limits, &|leaf_prob, leaf_cert| {
+        assemble_titu_leaf(
+            leaf_prob, fracs, cand, other_side, sum_on_lhs, is_strict, leaf_cert, limits,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_titu_leaf(
+    problem: &Problem,
+    fracs: &[(Poly, Poly)],
+    cand: &[(Poly, Poly, Poly)],
+    other_side: &Expr,
+    sum_on_lhs: bool,
+    is_strict: bool,
+    reduced_cert: &ProofCert,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    let k = cand.len();
+    let mut sum_q = Poly::zero();
+    for (_, q_i, _) in cand {
+        sum_q = sum_q.add(q_i, limits).ok()?;
+    }
     // Build the combined 100% pure-L0 DAG certificate!
     let mut builder = CertBuilder::new(limits);
     builder.seed_assumptions(problem);
@@ -1591,13 +1609,27 @@ pub fn prove_via_reverse_am_gm(
         max_sos_vars,
         limits,
     )?;
-    if reduced_cert.case_split.is_some()
-        || reduced_cert.homogenization.is_some()
-        || !reduced_cert.radical_lifts.is_empty()
-    {
+    if reduced_cert.homogenization.is_some() || !reduced_cert.radical_lifts.is_empty() {
         return None;
     }
 
+    lift_cauchy_case_split(problem, &reduced_cert, limits, &|leaf_prob, leaf_cert| {
+        assemble_reverse_amgm_leaf(leaf_prob, &terms, other_side, is_strict, leaf_cert, limits)
+    })
+}
+
+fn assemble_reverse_amgm_leaf(
+    problem: &Problem,
+    terms: &[(Poly, Poly, BigRational, BigRational, String, u32, u32)],
+    other_side: &Expr,
+    is_strict: bool,
+    reduced_cert: &ProofCert,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    if reduced_cert.homogenization.is_some() || !reduced_cert.radical_lifts.is_empty() {
+        return None;
+    }
+    let k = terms.len();
     // Build combined 100% pure-L0 certificate!
     let mut builder = CertBuilder::new(limits);
     builder.seed_assumptions(problem);
@@ -1614,7 +1646,7 @@ pub fn prove_via_reverse_am_gm(
     let mut d_prod = Poly::one();
     let mut d_prod_pos: Option<usize> = None;
 
-    for (n_p, d_p, c, d, var, deg_k, deg_m) in &terms {
+    for (n_p, d_p, c, d, var, deg_k, deg_m) in terms {
         let dp = builder.prove_pos(&d_p.to_expr())?;
         d_pos_steps.push(dp);
         d_prod = d_prod.mul(d_p, limits).ok()?;
@@ -4058,6 +4090,726 @@ pub fn prove_e2_3_recip_quad_sum(problem: &Problem, limits: PolyLimits) -> Optio
         return Some(cert);
     }
     None
+}
+
+// ---------------------------------------------------------------------------
+// StepEnv Composable Subgoal & Pure-L0 Replay Exports
+// ---------------------------------------------------------------------------
+
+type TituStepPlan = (
+    Problem,
+    Problem,
+    Vec<(Poly, Poly)>,
+    Vec<(Poly, Poly, Poly)>,
+    Expr,
+    bool,
+    bool,
+);
+
+pub(crate) fn step_build_titu(
+    problem: &Problem,
+    weights: Option<&[String]>,
+    complement: bool,
+    limits: PolyLimits,
+) -> Option<TituStepPlan> {
+    if !matches!(
+        problem.goal.op,
+        RelOp::Ge | RelOp::Gt | RelOp::Le | RelOp::Lt
+    ) {
+        return None;
+    }
+    if problem.goal.lhs.has_transcendental() || problem.goal.rhs.has_transcendental() {
+        return None;
+    }
+
+    let work_prob = if complement {
+        let is_strict = matches!(problem.goal.op, RelOp::Lt | RelOp::Gt);
+        let (sum_side, other_side) = match problem.goal.op {
+            RelOp::Le | RelOp::Lt => (&problem.goal.lhs, &problem.goal.rhs),
+            RelOp::Ge | RelOp::Gt => (&problem.goal.rhs, &problem.goal.lhs),
+            _ => return None,
+        };
+        if sum_side.has_radicals() {
+            return None;
+        }
+        let mut raw_terms = Vec::new();
+        flatten_add(sum_side, &mut raw_terms);
+        let k = raw_terms.len();
+        if !(2..=6).contains(&k) {
+            return None;
+        }
+        let mut comp_terms: Vec<Expr> = Vec::with_capacity(k);
+        let mut non_unit_dens = 0usize;
+        for t in &raw_terms {
+            let (n_p, d_p) = Poly::rational_from_expr(t, limits).ok()?;
+            if d_p != Poly::one() {
+                non_unit_dens += 1;
+            }
+            let comp_p = d_p.sub(&n_p, limits).ok()?;
+            if comp_p.is_zero() {
+                return None;
+            }
+            comp_terms.push(Expr::mk_div(comp_p.to_expr(), d_p.to_expr()));
+        }
+        if non_unit_dens < 2 {
+            return None;
+        }
+        let comp_lhs = comp_terms.into_iter().reduce(Expr::mk_add)?;
+        let comp_rhs = Expr::mk_sub(Expr::int(k as i64), other_side.clone());
+        Problem {
+            variables: problem.variables.clone(),
+            assumptions: problem.assumptions.clone(),
+            goal: Relation {
+                lhs: comp_lhs,
+                op: if is_strict { RelOp::Gt } else { RelOp::Ge },
+                rhs: comp_rhs,
+            },
+        }
+    } else {
+        problem.clone()
+    };
+
+    let is_strict = matches!(work_prob.goal.op, RelOp::Gt | RelOp::Lt);
+    let (sum_side, other_side, sum_on_lhs) = match work_prob.goal.op {
+        RelOp::Ge | RelOp::Gt => (&work_prob.goal.lhs, &work_prob.goal.rhs, true),
+        RelOp::Le | RelOp::Lt => (&work_prob.goal.rhs, &work_prob.goal.lhs, false),
+        _ => return None,
+    };
+    if sum_side.has_radicals() {
+        return None;
+    }
+
+    let mut raw_terms = Vec::new();
+    flatten_add(sum_side, &mut raw_terms);
+    let k = raw_terms.len();
+    if !(2..=6).contains(&k) {
+        return None;
+    }
+
+    let mut fracs: Vec<(Poly, Poly)> = Vec::with_capacity(k);
+    let mut non_unit_dens = 0usize;
+    for t in &raw_terms {
+        let (n_p, d_p) = Poly::rational_from_expr(t, limits).ok()?;
+        if n_p.is_zero() {
+            return None;
+        }
+        if d_p != Poly::one() {
+            non_unit_dens += 1;
+        }
+        fracs.push((n_p, d_p));
+    }
+    if non_unit_dens < 2 {
+        return None;
+    }
+
+    // Check denominator distinctness requirement (`sum_den == prod_d`) upfront so `compose` never fails on duplicate denoms.
+    let (_, dl) = Poly::rational_from_expr(&work_prob.goal.lhs, limits).ok()?;
+    let (_, dr) = Poly::rational_from_expr(&work_prob.goal.rhs, limits).ok()?;
+    let mut prod_d = Poly::one();
+    for (_, d_i) in &fracs {
+        prod_d = prod_d.mul(d_i, limits).ok()?;
+    }
+    let sum_den = if sum_on_lhs { &dl } else { &dr };
+    if *sum_den != prod_d {
+        return None;
+    }
+
+    let cand: Vec<(Poly, Poly, Poly)> = if let Some(ws) = weights {
+        if ws.len() != k {
+            return None;
+        }
+        let mut custom = Vec::with_capacity(k);
+        for (i, (n_p, d_p)) in fracs.iter().enumerate() {
+            let w_expr = expr::parse(&ws[i]).ok()?;
+            let w_p = Poly::from_expr(&w_expr, limits).ok()?;
+            if w_p.is_zero() {
+                return None;
+            }
+            if let Ok(nw) = n_p.mul(&w_p, limits)
+                && let Some(root_nw) = exact_poly_sqrt(&nw, limits)
+            {
+                let q_p = w_p.mul(d_p, limits).ok()?;
+                custom.push((root_nw, q_p, w_p));
+            } else if let Some(root_n) = exact_poly_sqrt(n_p, limits) {
+                let p_i = root_n.mul(&w_p, limits).ok()?;
+                let w2 = w_p.pow(2, limits).ok()?;
+                let q_p = w2.mul(d_p, limits).ok()?;
+                custom.push((p_i, q_p, w2));
+            } else {
+                let p_i = n_p.mul(&w_p, limits).ok()?;
+                let w2 = w_p.pow(2, limits).ok()?;
+                let extra = n_p.mul(&w2, limits).ok()?;
+                let q_p = extra.mul(d_p, limits).ok()?;
+                custom.push((p_i, q_p, extra));
+            }
+        }
+        custom
+    } else {
+        // Build ordered default Titu candidates and pick the first passing `quick_numeric_check` (or first valid).
+        let mut cands: Vec<Vec<(Poly, Poly, Poly)>> = Vec::new();
+        let mut sq_cand = Vec::with_capacity(k);
+        let mut all_sq = true;
+        for (n_p, d_p) in &fracs {
+            if let Some(root_p) = exact_poly_sqrt(n_p, limits) {
+                sq_cand.push((root_p, d_p.clone(), Poly::one()));
+            } else {
+                all_sq = false;
+                break;
+            }
+        }
+        if all_sq {
+            cands.push(sq_cand);
+        } else {
+            let mut min_sq_cand = Vec::with_capacity(k);
+            let mut ok = true;
+            let mut strictly_smaller = false;
+            for (n_p, d_p) in &fracs {
+                if let Some((p_i, extra_i)) = minimal_monomial_square_factor(n_p, limits)
+                    && let Ok(q_i) = extra_i.mul(d_p, limits)
+                {
+                    if extra_i.degree() < n_p.degree() {
+                        strictly_smaller = true;
+                    }
+                    min_sq_cand.push((p_i, q_i, extra_i));
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && strictly_smaller {
+                cands.push(min_sq_cand);
+            }
+        }
+        if !fracs.iter().all(|(n_p, _)| *n_p == Poly::one()) {
+            let mut engel_cand = Vec::with_capacity(k);
+            let mut ok = true;
+            for (n_p, d_p) in &fracs {
+                if let Ok(q_p) = n_p.mul(d_p, limits) {
+                    engel_cand.push((n_p.clone(), q_p, n_p.clone()));
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                cands.push(engel_cand);
+            }
+        }
+        if all_sq && k == work_prob.variables.len() && k <= 4 {
+            let mut w_cand = Vec::with_capacity(k);
+            let mut ok = true;
+            for (i, (n_p, d_p)) in fracs.iter().enumerate() {
+                if let Some(root_p) = exact_poly_sqrt(n_p, limits)
+                    && let Ok(w_p) = Poly::var(&work_prob.variables[i]).mul(&root_p, limits)
+                    && let Ok(w_sq) = Poly::var(&work_prob.variables[i]).pow(2, limits)
+                    && let Ok(q_p) = d_p.mul(&w_sq, limits)
+                {
+                    w_cand.push((w_p, q_p, w_sq));
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                cands.push(w_cand);
+            }
+        }
+        if cands.is_empty() {
+            return None;
+        }
+        let mut selected = None;
+        for c in &cands {
+            if let Some(rp) =
+                build_titu_reduced_prob(&work_prob, c, other_side, sum_on_lhs, is_strict, limits)
+                && quick_numeric_check(&rp)
+            {
+                selected = Some(c.clone());
+                break;
+            }
+        }
+        match selected {
+            Some(c) => c,
+            None => cands.into_iter().next()?,
+        }
+    };
+
+    let reduced_prob =
+        build_titu_reduced_prob(&work_prob, &cand, other_side, sum_on_lhs, is_strict, limits)?;
+    Some((
+        reduced_prob,
+        work_prob.clone(),
+        fracs,
+        cand,
+        other_side.clone(),
+        sum_on_lhs,
+        is_strict,
+    ))
+}
+
+fn build_titu_reduced_prob(
+    work_prob: &Problem,
+    cand: &[(Poly, Poly, Poly)],
+    other_side: &Expr,
+    sum_on_lhs: bool,
+    is_strict: bool,
+    limits: PolyLimits,
+) -> Option<Problem> {
+    let mut sum_p = Poly::zero();
+    let mut sum_q = Poly::zero();
+    for (p_i, q_i, _) in cand {
+        sum_p = sum_p.add(p_i, limits).ok()?;
+        sum_q = sum_q.add(q_i, limits).ok()?;
+    }
+    if sum_p.is_zero() || sum_q.is_zero() {
+        return None;
+    }
+    let sum_p_sq_expr = Expr::mk_pow(sum_p.to_expr(), Expr::int(2));
+    let reduced_lhs = Expr::mk_div(sum_p_sq_expr, sum_q.to_expr());
+    let reduced_goal = if sum_on_lhs {
+        Relation {
+            lhs: reduced_lhs,
+            op: if is_strict { RelOp::Gt } else { RelOp::Ge },
+            rhs: other_side.clone(),
+        }
+    } else {
+        Relation {
+            lhs: other_side.clone(),
+            op: if is_strict { RelOp::Lt } else { RelOp::Le },
+            rhs: reduced_lhs,
+        }
+    };
+    Some(Problem {
+        variables: work_prob.variables.clone(),
+        assumptions: work_prob.assumptions.clone(),
+        goal: reduced_goal,
+    })
+}
+
+pub(crate) fn step_compose_titu(
+    problem: &Problem,
+    weights: Option<&[String]>,
+    complement: bool,
+    child_cert: &ProofCert,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    let (_, work_prob, fracs, cand, other_side, sum_on_lhs, is_strict) =
+        step_build_titu(problem, weights, complement, limits)?;
+    let cert = lift_cauchy_case_split(&work_prob, child_cert, limits, &|leaf_prob, leaf_cert| {
+        assemble_titu_leaf(
+            leaf_prob,
+            &fracs,
+            &cand,
+            &other_side,
+            sum_on_lhs,
+            is_strict,
+            leaf_cert,
+            limits,
+        )
+    })?;
+    if verify_proof(problem, &cert, limits).is_ok() {
+        return Some(cert);
+    }
+    None
+}
+
+type RadCauchyStepPlan = (
+    Problem,
+    Vec<(Poly, Expr, Poly, Poly)>,
+    Vec<Poly>,
+    Poly,
+    Expr,
+    Expr,
+    Expr,
+    Option<(Poly, Expr, Poly, Poly)>,
+    bool,
+    bool,
+);
+
+pub(crate) fn step_build_radical_cauchy(
+    problem: &Problem,
+    weights: Option<&[String]>,
+    limits: PolyLimits,
+) -> Option<RadCauchyStepPlan> {
+    if !matches!(
+        problem.goal.op,
+        RelOp::Le | RelOp::Lt | RelOp::Ge | RelOp::Gt
+    ) {
+        return None;
+    }
+    if problem.goal.lhs.has_transcendental() || problem.goal.rhs.has_transcendental() {
+        return None;
+    }
+
+    let is_strict = matches!(problem.goal.op, RelOp::Lt | RelOp::Gt);
+    let (rad_side, other_side, rad_on_lhs) = match problem.goal.op {
+        RelOp::Le | RelOp::Lt if problem.goal.lhs.has_radicals() => {
+            (&problem.goal.lhs, &problem.goal.rhs, true)
+        }
+        RelOp::Ge | RelOp::Gt if problem.goal.rhs.has_radicals() => {
+            (&problem.goal.rhs, &problem.goal.lhs, false)
+        }
+        _ => return None,
+    };
+
+    let mut raw_terms = Vec::new();
+    flatten_add(rad_side, &mut raw_terms);
+    let k = raw_terms.len();
+    if !(2..=6).contains(&k) {
+        return None;
+    }
+    let mut rad_terms = Vec::with_capacity(k);
+    for t in &raw_terms {
+        rad_terms.push(extract_poly_sqrt_term(t, limits)?);
+    }
+
+    let (r_sq_expr, rhs_rad): (Expr, Option<(Poly, Expr, Poly, Poly)>) =
+        if !other_side.has_radicals() {
+            (Expr::mk_pow(other_side.clone(), Expr::int(2)), None)
+        } else if let Some((pr, rad_r, nr, dr)) = extract_poly_sqrt_term(other_side, limits) {
+            let pr2 = pr.pow(2, limits).ok()?;
+            let sq_e = if dr == Poly::one() {
+                Expr::mk_mul(pr2.to_expr(), nr.to_expr())
+            } else {
+                Expr::mk_div(Expr::mk_mul(pr2.to_expr(), nr.to_expr()), dr.to_expr())
+            };
+            (sq_e, Some((pr, rad_r, nr, dr)))
+        } else if let Expr::Div(num, den) = other_side
+            && !num.has_radicals()
+            && let Expr::Call(fn_name, args) = den.as_ref()
+            && fn_name == "sqrt"
+            && args.len() == 1
+            && !args[0].has_radicals()
+            && let (Ok(np), Ok(dp)) = (
+                Poly::from_expr(num, limits),
+                Poly::from_expr(&args[0], limits),
+            )
+            && let Some(dc) = dp.as_constant()
+            && dc.is_positive()
+        {
+            let pr = np.scale(&dc.recip());
+            let sq_e = Expr::mk_div(
+                Expr::mk_pow(num.as_ref().clone(), Expr::int(2)),
+                args[0].clone(),
+            );
+            (sq_e, Some((pr, args[0].clone(), dp, Poly::one())))
+        } else {
+            return None;
+        };
+
+    let weight_cands: Vec<Vec<Poly>> = if let Some(ws) = weights {
+        if ws.len() != k {
+            return None;
+        }
+        let mut custom = Vec::with_capacity(k);
+        for w_str in ws {
+            let e = expr::parse(w_str).ok()?;
+            let p = Poly::from_expr(&e, limits).ok()?;
+            if p.is_zero() {
+                return None;
+            }
+            custom.push(p);
+        }
+        vec![custom]
+    } else {
+        let mut cands: Vec<Vec<Poly>> = Vec::new();
+        let all_const_p = rad_terms.iter().all(|(p, _, _, _)| p.degree() == 0);
+        if all_const_p {
+            if let Some(ws) = rad_terms
+                .iter()
+                .map(|(p, _, _, _)| p.pow(2, limits).ok())
+                .collect::<Option<Vec<_>>>()
+            {
+                cands.push(ws);
+            }
+        } else {
+            cands.push(rad_terms.iter().map(|(p, _, _, _)| p.clone()).collect());
+            if let Some(ws) = rad_terms
+                .iter()
+                .map(|(p, _, _, _)| p.pow(2, limits).ok())
+                .collect::<Option<Vec<_>>>()
+            {
+                cands.push(ws);
+            }
+            cands.push(vec![Poly::one(); k]);
+        }
+        if k == 3 && problem.variables.len() == 3 {
+            let v0 = Poly::var(&problem.variables[0]);
+            let v1 = Poly::var(&problem.variables[1]);
+            let v2 = Poly::var(&problem.variables[2]);
+            cands.push(vec![v0.clone(), v1.clone(), v2.clone()]);
+            if let (Ok(s01), Ok(s12), Ok(s20)) = (
+                v0.add(&v1, limits),
+                v1.add(&v2, limits),
+                v2.add(&v0, limits),
+            ) {
+                cands.push(vec![s20.clone(), s01.clone(), s12.clone()]);
+                cands.push(vec![s12.clone(), s20.clone(), s01.clone()]);
+                cands.push(vec![s01, s12, s20]);
+            }
+        }
+        cands
+    };
+
+    if weight_cands.is_empty() {
+        return None;
+    }
+
+    let build_one = |ws: &[Poly]| -> Option<(Problem, Poly, Expr)> {
+        let mut w_sum = Poly::zero();
+        for w in ws {
+            w_sum = w_sum.add(w, limits).ok()?;
+        }
+        if w_sum.is_zero() {
+            return None;
+        }
+        let sum_terms_expr = if k == 3
+            && ws[0] == rad_terms[2].3
+            && ws[1] == rad_terms[0].3
+            && ws[2] == rad_terms[1].3
+            && rad_terms.iter().all(|(_, _, _, b)| *b != Poly::one())
+        {
+            let mut combined_num = Poly::zero();
+            for i in 0..3 {
+                let p_i_sq = rad_terms[i].0.pow(2, limits).ok()?;
+                let term_num = p_i_sq
+                    .mul(&rad_terms[i].2, limits)
+                    .ok()?
+                    .mul(&rad_terms[(i + 1) % 3].3, limits)
+                    .ok()?;
+                combined_num = combined_num.add(&term_num, limits).ok()?;
+            }
+            let b_all = rad_terms[0]
+                .3
+                .mul(&rad_terms[1].3, limits)
+                .ok()?
+                .mul(&rad_terms[2].3, limits)
+                .ok()?;
+            Expr::mk_div(combined_num.to_expr(), b_all.to_expr())
+        } else if k == 3
+            && ws[0] == rad_terms[1].3
+            && ws[1] == rad_terms[2].3
+            && ws[2] == rad_terms[0].3
+            && rad_terms.iter().all(|(_, _, _, b)| *b != Poly::one())
+        {
+            let mut combined_num = Poly::zero();
+            for i in 0..3 {
+                let p_i_sq = rad_terms[i].0.pow(2, limits).ok()?;
+                let term_num = p_i_sq
+                    .mul(&rad_terms[i].2, limits)
+                    .ok()?
+                    .mul(&rad_terms[(i + 2) % 3].3, limits)
+                    .ok()?;
+                combined_num = combined_num.add(&term_num, limits).ok()?;
+            }
+            let b_all = rad_terms[0]
+                .3
+                .mul(&rad_terms[1].3, limits)
+                .ok()?
+                .mul(&rad_terms[2].3, limits)
+                .ok()?;
+            Expr::mk_div(combined_num.to_expr(), b_all.to_expr())
+        } else {
+            let mut term_exprs = Vec::with_capacity(k);
+            for (i, (p_i, raw_rad, a_i, b_i)) in rad_terms.iter().enumerate() {
+                let p_i_sq = p_i.pow(2, limits).ok()?;
+                let (num_p, den_p) = if ws[i] == p_i_sq {
+                    (a_i.clone(), b_i.clone())
+                } else if ws[i] == *p_i {
+                    (p_i.mul(a_i, limits).ok()?, b_i.clone())
+                } else if let Some(a_quot) = exact_mul_quotient(raw_rad, &ws[i], limits)
+                    && b_i == &Poly::one()
+                {
+                    (p_i_sq.mul(&a_quot, limits).ok()?, Poly::one())
+                } else {
+                    (p_i_sq.mul(a_i, limits).ok()?, ws[i].mul(b_i, limits).ok()?)
+                };
+                let term_e = if den_p == Poly::one() {
+                    num_p.to_expr()
+                } else {
+                    Expr::mk_div(num_p.to_expr(), den_p.to_expr())
+                };
+                term_exprs.push(term_e);
+            }
+            term_exprs.into_iter().reduce(Expr::mk_add)?
+        };
+        let lhs_reduced = if w_sum == Poly::one() {
+            sum_terms_expr
+        } else {
+            Expr::mk_mul(w_sum.to_expr(), sum_terms_expr)
+        };
+        let reduced_goal = if rad_on_lhs {
+            Relation {
+                lhs: lhs_reduced.clone(),
+                op: if is_strict { RelOp::Lt } else { RelOp::Le },
+                rhs: r_sq_expr.clone(),
+            }
+        } else {
+            Relation {
+                lhs: r_sq_expr.clone(),
+                op: if is_strict { RelOp::Gt } else { RelOp::Ge },
+                rhs: lhs_reduced.clone(),
+            }
+        };
+        Some((
+            Problem {
+                variables: problem.variables.clone(),
+                assumptions: problem.assumptions.clone(),
+                goal: reduced_goal,
+            },
+            w_sum,
+            lhs_reduced,
+        ))
+    };
+
+    let mut chosen = None;
+    for ws in &weight_cands {
+        if let Some((rp, w_sum, lhs_red)) = build_one(ws)
+            && (weights.is_some() || quick_numeric_check(&rp))
+        {
+            chosen = Some((ws.clone(), rp, w_sum, lhs_red));
+            break;
+        }
+    }
+    let (chosen_ws, reduced_prob, w_sum, lhs_reduced) = match chosen {
+        Some(t) => t,
+        None => {
+            let ws = weight_cands.into_iter().next()?;
+            let (rp, w_sum, lhs_red) = build_one(&ws)?;
+            (ws, rp, w_sum, lhs_red)
+        }
+    };
+
+    Some((
+        reduced_prob,
+        rad_terms,
+        chosen_ws,
+        w_sum,
+        lhs_reduced,
+        other_side.clone(),
+        r_sq_expr,
+        rhs_rad,
+        rad_on_lhs,
+        is_strict,
+    ))
+}
+
+pub(crate) fn step_compose_radical_cauchy(
+    problem: &Problem,
+    weights: Option<&[String]>,
+    child_cert: &ProofCert,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    if !child_cert.radical_lifts.is_empty() {
+        return None;
+    }
+    let (
+        reduced_prob,
+        rad_terms,
+        chosen_ws,
+        w_sum,
+        lhs_reduced,
+        other_side,
+        r_sq_expr,
+        rhs_rad,
+        rad_on_lhs,
+        is_strict,
+    ) = step_build_radical_cauchy(problem, weights, limits)?;
+    lift_cauchy_case_split(problem, child_cert, limits, &|leaf_prob, leaf_cert| {
+        assemble_weighted_radical_cauchy_leaf(
+            leaf_prob,
+            &rad_terms,
+            &chosen_ws,
+            &w_sum,
+            &lhs_reduced,
+            &other_side,
+            &r_sq_expr,
+            rhs_rad.as_ref(),
+            rad_on_lhs,
+            is_strict,
+            &reduced_prob,
+            leaf_cert,
+            limits,
+        )
+    })
+}
+
+type RevAmgmTerm = (Poly, Poly, BigRational, BigRational, String, u32, u32);
+
+pub(crate) fn step_build_reverse_amgm(
+    problem: &Problem,
+    limits: PolyLimits,
+) -> Option<(Problem, Vec<RevAmgmTerm>, Expr, bool)> {
+    if !matches!(
+        problem.goal.op,
+        RelOp::Ge | RelOp::Gt | RelOp::Le | RelOp::Lt
+    ) {
+        return None;
+    }
+    if problem.goal.lhs.has_transcendental()
+        || problem.goal.rhs.has_transcendental()
+        || problem.goal.lhs.has_radicals()
+        || problem.goal.rhs.has_radicals()
+    {
+        return None;
+    }
+    let is_strict = matches!(problem.goal.op, RelOp::Gt | RelOp::Lt);
+    let (sum_side, other_side, sum_on_lhs) = match problem.goal.op {
+        RelOp::Ge | RelOp::Gt => (&problem.goal.lhs, &problem.goal.rhs, true),
+        RelOp::Le | RelOp::Lt => (&problem.goal.rhs, &problem.goal.lhs, false),
+        _ => return None,
+    };
+
+    let mut raw_terms = Vec::new();
+    flatten_add(sum_side, &mut raw_terms);
+    let k = raw_terms.len();
+    if !(2..=6).contains(&k) {
+        return None;
+    }
+
+    let mut terms: Vec<RevAmgmTerm> = Vec::with_capacity(k);
+    let mut lower_poly = Poly::zero();
+    for t in &raw_terms {
+        let (n_p, d_p) = Poly::rational_from_expr(t, limits).ok()?;
+        let (c, d, var, deg_k, deg_m) = detect_amgm_denom(&d_p)?;
+        let sum_cd = &c + &d;
+        let x_rem = Poly::var(&var).pow(deg_k - deg_m, limits).ok()?;
+        let part1 = n_p.scale(&(BigRational::one() / &c));
+        let part2 = n_p.mul(&x_rem, limits).ok()?.scale(&(&d / (&c * &sum_cd)));
+        let lb_i = part1.sub(&part2, limits).ok()?;
+        lower_poly = lower_poly.add(&lb_i, limits).ok()?;
+        terms.push((n_p, d_p, c, d, var, deg_k, deg_m));
+    }
+
+    let reduced_goal = if sum_on_lhs {
+        Relation {
+            lhs: lower_poly.to_expr(),
+            op: problem.goal.op,
+            rhs: other_side.clone(),
+        }
+    } else {
+        Relation {
+            lhs: other_side.clone(),
+            op: problem.goal.op,
+            rhs: lower_poly.to_expr(),
+        }
+    };
+    let reduced_prob = Problem {
+        variables: problem.variables.clone(),
+        assumptions: problem.assumptions.clone(),
+        goal: reduced_goal,
+    };
+    Some((reduced_prob, terms, other_side.clone(), is_strict))
+}
+
+pub(crate) fn step_compose_reverse_amgm(
+    problem: &Problem,
+    child_cert: &ProofCert,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    let (_, terms, other_side, is_strict) = step_build_reverse_amgm(problem, limits)?;
+    lift_cauchy_case_split(problem, child_cert, limits, &|leaf_prob, leaf_cert| {
+        assemble_reverse_amgm_leaf(leaf_prob, &terms, &other_side, is_strict, leaf_cert, limits)
+    })
 }
 
 #[cfg(test)]

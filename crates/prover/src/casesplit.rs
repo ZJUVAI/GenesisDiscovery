@@ -30,7 +30,7 @@ fn replace_abs_in_rel(rel: &Relation, target: &Expr, replacement: &Expr) -> Rela
     }
 }
 
-fn make_split_branches(problem: &Problem, split_expr: &Expr) -> (Problem, Problem) {
+pub(crate) fn make_split_branches(problem: &Problem, split_expr: &Expr) -> (Problem, Problem) {
     let neg_split = Expr::mk_neg(split_expr.clone());
 
     let mut nonneg_assums: Vec<Relation> = problem
@@ -71,7 +71,7 @@ fn make_split_branches(problem: &Problem, split_expr: &Expr) -> (Problem, Proble
 /// Close a vacuous branch where assumptions contain contradicting signs `P > 0` and `-P >= 0`
 /// (or `P >= 0` and `-P > 0`, or `P > 0` and `-P > 0`), deriving `0 > 0` and closing via
 /// `DivPosFactor` (`0 == 0 * Q`). Always verified independently by `verify_proof`.
-fn prove_vacuous_branch(problem: &Problem, limits: PolyLimits) -> Option<ProofCert> {
+pub(crate) fn prove_vacuous_branch(problem: &Problem, limits: PolyLimits) -> Option<ProofCert> {
     if problem.goal.lhs.has_radicals()
         || problem.goal.rhs.has_radicals()
         || problem.goal.lhs.has_abs()

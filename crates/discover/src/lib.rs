@@ -9,6 +9,7 @@
 pub mod evo;
 pub mod l1;
 pub mod parametric;
+pub mod synth_data;
 
 pub use evo::{
     EvoDiscoveryBudget, EvoDiscoveryStats, EvoInequality, discover_evo_inequalities,
@@ -19,6 +20,7 @@ pub use l1::{
     save_l1_lemmas,
 };
 pub use parametric::{ParametricCandidate, ParametricDiscoveryBudget, discover_parametric_bounds};
+pub use synth_data::{SynthStats, SynthTrace, generate_synth_dataset};
 
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")

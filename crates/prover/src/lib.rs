@@ -13,6 +13,7 @@ pub mod multistep;
 pub mod pcf;
 pub mod rad_lower;
 pub mod sos;
+pub mod step_env;
 pub mod strategy;
 pub mod subst;
 pub mod tangent;
@@ -20,6 +21,7 @@ pub mod tangent;
 pub use bound_rel::{solve_bound, solve_relation};
 pub use counterexample::find_counterexample;
 pub use pcf::{DiscoveredPcf, PcfDiscoveryBudget, PcfSolveOutcome, discover_pcfs, solve_pcf};
+pub use step_env::{StepAction, StepProblem, StepRequest, StepResponse, handle_step_request};
 pub use strategy::{BoundOutcome, ProverConfig, RelationOutcome, SolveOutcome, Strategy};
 
 use egraph::prove_equality_cert;
@@ -28,6 +30,50 @@ use verify::Problem;
 
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
+}
+
+/// Minimal pure-L0 leaf strategy (no L1 library, no auto-homogenization, no Cauchy/Tangent/Ravi/Buffalo/multi-step heuristics).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MinimalLeafStrategy;
+
+impl Strategy for MinimalLeafStrategy {
+    fn name(&self) -> &'static str {
+        "minimal_l0_leaf"
+    }
+
+    fn solve(&self, problem: &Problem, config: &ProverConfig) -> SolveOutcome {
+        if problem.goal.lhs.has_transcendental() || problem.goal.rhs.has_transcendental() {
+            return SolveOutcome::Unknown {
+                reason: "transcendental_unsupported".to_string(),
+            };
+        }
+
+        if let Some(ce) = find_counterexample(problem, config.max_counterexample_samples) {
+            return SolveOutcome::Disproved(ce);
+        }
+
+        let limits = PolyLimits::default();
+        if problem.goal.op == RelOp::Eq {
+            if let Some(cert) = prove_equality_cert(problem, limits) {
+                return SolveOutcome::Proved(cert);
+            }
+            return SolveOutcome::Unknown {
+                reason: "equality_not_proved".to_string(),
+            };
+        }
+
+        let max_deg = config.max_sos_degree.min(4);
+        let max_vars = config.max_sos_vars.min(4);
+        if let Some(cert) =
+            sos::prove_inequality_sos_no_homog(problem, 1, max_deg, max_vars, limits)
+        {
+            return SolveOutcome::Proved(cert);
+        }
+
+        SolveOutcome::Unknown {
+            reason: "minimal_leaf_not_proved".to_string(),
+        }
+    }
 }
 
 /// Deterministic POC v0.1 baseline strategy:

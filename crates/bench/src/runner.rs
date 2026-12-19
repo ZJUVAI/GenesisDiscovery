@@ -5,7 +5,10 @@ use expr::{Expr, PolyLimits, Relation};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-use prover::{BaselineStrategy, ProverConfig, SolveOutcome, Strategy, solve_bound, solve_relation};
+use prover::{
+    BaselineStrategy, MinimalLeafStrategy, ProverConfig, SolveOutcome, Strategy, solve_bound,
+    solve_relation,
+};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -187,6 +190,16 @@ fn bound_constants_equal(
 /// Solve a benchmark item using `BaselineStrategy` and independently re-verify every
 /// `Proved` / `Disproved` certificate through `verify`.
 pub fn baseline_solve(item: &BenchItem) -> ItemOutcome {
+    solve_with_strategy(item, &BaselineStrategy)
+}
+
+/// Solve a benchmark item using `MinimalLeafStrategy` and independently re-verify every
+/// `Proved` / `Disproved` certificate through `verify`.
+pub fn minimal_solve(item: &BenchItem) -> ItemOutcome {
+    solve_with_strategy(item, &MinimalLeafStrategy)
+}
+
+pub fn solve_with_strategy<S: Strategy>(item: &BenchItem, strategy: &S) -> ItemOutcome {
     let started = Instant::now();
     let problem = match item.to_problem() {
         Ok(p) => p,
@@ -211,16 +224,15 @@ pub fn baseline_solve(item: &BenchItem) -> ItemOutcome {
 
     let config = ProverConfig::default();
     let limits = PolyLimits::default();
-    let strategy = BaselineStrategy;
 
     match item.task {
         TaskKind::Bound => {
-            let res = solve_bound(&problem, &strategy, &config);
+            let res = solve_bound(&problem, strategy, &config);
             let elapsed_ms = started.elapsed().as_millis() as u64;
             let predicted = res.constant.as_ref().map(|c| c.to_string());
             let expected_expr = expr::parse(&item.expected).ok();
             let matches_expected = match (&res.constant, &expected_expr) {
-                (Some(p), Some(e)) => bound_constants_equal(p, e, &strategy, &config, limits),
+                (Some(p), Some(e)) => bound_constants_equal(p, e, strategy, &config, limits),
                 _ => predicted.as_deref() == Some(item.expected.as_str()),
             };
             let (evidence, false_proof, reason, write_sol) = if res.evidence
@@ -306,7 +318,7 @@ pub fn baseline_solve(item: &BenchItem) -> ItemOutcome {
             }
         }
         TaskKind::Relation => {
-            let res = solve_relation(&problem, &strategy, &config);
+            let res = solve_relation(&problem, strategy, &config);
             let elapsed_ms = started.elapsed().as_millis() as u64;
             let is_weaker_valid = matches!(
                 (res.relation.as_deref(), item.expected.as_str()),

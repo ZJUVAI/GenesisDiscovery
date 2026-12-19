@@ -303,7 +303,7 @@ fn prove_via_sqrt_var_subst(
 }
 
 #[derive(Clone, Copy)]
-enum SqrtAssumpBackMap {
+pub(crate) enum SqrtAssumpBackMap {
     RadNonNeg(usize),               // u_i > 0 -> RadicalNonNeg(i)
     ProdOneFromSq(usize),           // prod(u_i) - 1 = 0 derived from prod(v_i) - 1 = 0
     OrigAssump(usize),              // original assumption index `orig_idx`
@@ -1095,13 +1095,42 @@ fn prove_via_general_recip_subst(
         orig_assump_map.push(Some(orig_i));
     }
 
+    let simplify_rat_expr = |e: &Expr| -> Expr {
+        let Ok((np, dp)) = Poly::rational_from_expr(e, limits) else {
+            return e.clone();
+        };
+        let (ns, ds) = strip_common_monom_pair(&np, &dp, &u_vars, limits);
+        if ds == Poly::one() {
+            ns.to_expr()
+        } else {
+            Expr::mk_div(ns.to_expr(), ds.to_expr())
+        }
+    };
+    let simplify_rat_sum = |e: &Expr| -> Expr {
+        fn flat(x: &Expr, out: &mut Vec<Expr>) {
+            if let Expr::Add(a, b) = x {
+                flat(a, out);
+                flat(b, out);
+            } else {
+                out.push(x.clone());
+            }
+        }
+        let mut terms = Vec::new();
+        flat(e, &mut terms);
+        terms
+            .into_iter()
+            .map(|t| simplify_rat_expr(&t))
+            .reduce(Expr::mk_add)
+            .unwrap_or_else(|| e.clone())
+    };
+
     let sub_prob = Problem {
         variables: u_vars.clone(),
         assumptions: new_assumps,
         goal: Relation {
-            lhs: problem.goal.lhs.substitute(&fwd_sub),
+            lhs: simplify_rat_sum(&problem.goal.lhs.substitute(&fwd_sub)),
             op: problem.goal.op,
-            rhs: problem.goal.rhs.substitute(&fwd_sub),
+            rhs: simplify_rat_sum(&problem.goal.rhs.substitute(&fwd_sub)),
         },
     };
 
@@ -4304,4 +4333,573 @@ fn subst_expr(e: &Expr, map: &BTreeMap<String, Expr>) -> Expr {
             args.iter().map(|a| subst_expr(a, map)).collect(),
         ),
     }
+}
+
+// ---------------------------------------------------------------------------
+// StepEnv Composable Subgoal & Pure-L0 Replay Exports
+// ---------------------------------------------------------------------------
+
+pub(crate) type RootVarStepPlan = (
+    Problem,
+    Vec<String>,
+    BTreeMap<String, String>,
+    Vec<SqrtAssumpBackMap>,
+);
+
+pub(crate) type RecipStepPlan = (Problem, Vec<String>, Vec<Option<usize>>, Vec<usize>);
+
+pub(crate) fn step_build_sqrt_var(
+    problem: &Problem,
+    limits: PolyLimits,
+) -> Option<RootVarStepPlan> {
+    if !matches!(
+        problem.goal.op,
+        RelOp::Ge | RelOp::Gt | RelOp::Le | RelOp::Lt
+    ) {
+        return None;
+    }
+    let has_any_rad = problem.goal.lhs.has_radicals()
+        || problem.goal.rhs.has_radicals()
+        || problem
+            .assumptions
+            .iter()
+            .any(|a| a.lhs.has_radicals() || a.rhs.has_radicals());
+    if !has_any_rad {
+        return None;
+    }
+    let n = problem.variables.len();
+    if !(2..=6).contains(&n) {
+        return None;
+    }
+
+    let mut builder = CertBuilder::new(limits);
+    builder.seed_assumptions(problem);
+    for v in &problem.variables {
+        builder.pos_steps.get(&Poly::var(v))?;
+    }
+
+    let u_vars: Vec<String> = (0..n).map(|i| format!("__sq{i}")).collect();
+    let var_to_u: BTreeMap<String, String> = problem
+        .variables
+        .iter()
+        .cloned()
+        .zip(u_vars.iter().cloned())
+        .collect();
+
+    let new_lhs = rewrite_expr_sqrt_vars(&problem.goal.lhs, &var_to_u);
+    let new_rhs = rewrite_expr_sqrt_vars(&problem.goal.rhs, &var_to_u);
+    if new_lhs.has_radicals() || new_rhs.has_radicals() {
+        return None;
+    }
+
+    let mut prod_v = Poly::one();
+    for v in &problem.variables {
+        prod_v = prod_v.mul(&Poly::var(v), limits).ok()?;
+    }
+    let mut new_assumps: Vec<Relation> = Vec::new();
+    let mut back_maps: Vec<SqrtAssumpBackMap> = Vec::new();
+
+    for (i, u) in u_vars.iter().enumerate() {
+        new_assumps.push(Relation {
+            lhs: Expr::Var(u.clone()),
+            op: RelOp::Gt,
+            rhs: Expr::int(0),
+        });
+        back_maps.push(SqrtAssumpBackMap::RadNonNeg(i));
+    }
+
+    for (orig_i, a) in problem.assumptions.iter().enumerate() {
+        if let (Expr::Var(v), RelOp::Gt | RelOp::Ge, Expr::Num(r)) = (&a.lhs, a.op, &a.rhs)
+            && r.is_zero()
+            && var_to_u.contains_key(v)
+        {
+            continue;
+        }
+        if a.op == RelOp::Eq
+            && !a.lhs.has_radicals()
+            && !a.rhs.has_radicals()
+            && let (Ok(pl), Ok(pr)) = (
+                Poly::from_expr(&a.lhs, limits),
+                Poly::from_expr(&a.rhs, limits),
+            )
+            && let Ok(diff) = pl.sub(&pr, limits)
+            && (diff == prod_v.sub(&Poly::one(), limits).ok()?
+                || diff == Poly::one().sub(&prod_v, limits).ok()?)
+        {
+            let prod_u_expr = u_vars
+                .iter()
+                .map(|u| Expr::Var(u.clone()))
+                .reduce(Expr::mk_mul)?;
+            new_assumps.push(Relation {
+                lhs: prod_u_expr,
+                op: RelOp::Eq,
+                rhs: Expr::int(1),
+            });
+            back_maps.push(SqrtAssumpBackMap::ProdOneFromSq(orig_i));
+            continue;
+        }
+        let al = rewrite_expr_sqrt_vars(&a.lhs, &var_to_u);
+        let ar = rewrite_expr_sqrt_vars(&a.rhs, &var_to_u);
+        if al.has_radicals() || ar.has_radicals() {
+            return None;
+        }
+        new_assumps.push(Relation {
+            lhs: al,
+            op: a.op,
+            rhs: ar,
+        });
+        back_maps.push(SqrtAssumpBackMap::OrigAssump(orig_i));
+    }
+
+    let sub_prob = Problem {
+        variables: u_vars.clone(),
+        assumptions: new_assumps,
+        goal: Relation {
+            lhs: new_lhs,
+            op: problem.goal.op,
+            rhs: new_rhs,
+        },
+    };
+    Some((sub_prob, u_vars, var_to_u, back_maps))
+}
+
+pub(crate) fn step_compose_sqrt_var(
+    problem: &Problem,
+    child_cert: &ProofCert,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    if child_cert.homogenization.is_some() || !child_cert.radical_lifts.is_empty() {
+        return None;
+    }
+    let (sub_prob, u_vars, var_to_u, back_maps) = step_build_sqrt_var(problem, limits)?;
+    replay_sqrt_var_cert(
+        problem, &sub_prob, child_cert, &u_vars, &var_to_u, &back_maps, limits,
+    )
+}
+
+pub(crate) fn step_build_cbrt_var(
+    problem: &Problem,
+    limits: PolyLimits,
+) -> Option<RootVarStepPlan> {
+    if !matches!(
+        problem.goal.op,
+        RelOp::Ge | RelOp::Gt | RelOp::Le | RelOp::Lt
+    ) {
+        return None;
+    }
+    let n = problem.variables.len();
+    if !(2..=6).contains(&n) {
+        return None;
+    }
+    let mut cbrt_rads = Vec::new();
+    collect_cbrt_radicands(&problem.goal.lhs, &mut cbrt_rads);
+    collect_cbrt_radicands(&problem.goal.rhs, &mut cbrt_rads);
+    if cbrt_rads.is_empty() {
+        return None;
+    }
+
+    let u_vars: Vec<String> = (0..n).map(|i| format!("__cb{i}")).collect();
+    let mut var_to_u = BTreeMap::new();
+    for (i, v) in problem.variables.iter().enumerate() {
+        var_to_u.insert(v.clone(), u_vars[i].clone());
+    }
+    for rad in &cbrt_rads {
+        simplify_cbrt_monomial(rad, &var_to_u)?;
+    }
+
+    let new_lhs = rewrite_expr_cbrt_vars(&problem.goal.lhs, &var_to_u);
+    let new_rhs = rewrite_expr_cbrt_vars(&problem.goal.rhs, &var_to_u);
+    if new_lhs.has_radicals() || new_rhs.has_radicals() {
+        return None;
+    }
+
+    let mut check_b = CertBuilder::new(limits);
+    check_b.seed_assumptions(problem);
+    for v in &problem.variables {
+        check_b.pos_steps.get(&Poly::var(v))?;
+    }
+
+    let mut prod_v = Poly::one();
+    for v in &problem.variables {
+        prod_v = prod_v.mul(&Poly::var(v), limits).ok()?;
+    }
+
+    let mut new_assumps = Vec::new();
+    let mut back_maps: Vec<SqrtAssumpBackMap> = Vec::new();
+    for (i, u) in u_vars.iter().enumerate() {
+        new_assumps.push(Relation {
+            lhs: Expr::Var(u.clone()),
+            op: RelOp::Gt,
+            rhs: Expr::int(0),
+        });
+        back_maps.push(SqrtAssumpBackMap::RadNonNeg(i));
+    }
+    for (orig_i, a) in problem.assumptions.iter().enumerate() {
+        if let (Expr::Var(v), RelOp::Gt | RelOp::Ge, Expr::Num(r)) = (&a.lhs, a.op, &a.rhs)
+            && r.is_zero()
+            && var_to_u.contains_key(v)
+        {
+            continue;
+        }
+        if a.op == RelOp::Eq
+            && !a.lhs.has_radicals()
+            && !a.rhs.has_radicals()
+            && let (Ok(pl), Ok(pr)) = (
+                Poly::from_expr(&a.lhs, limits),
+                Poly::from_expr(&a.rhs, limits),
+            )
+            && let Ok(diff) = pl.sub(&pr, limits)
+            && (diff == prod_v.sub(&Poly::one(), limits).ok()?
+                || diff == Poly::one().sub(&prod_v, limits).ok()?)
+        {
+            let prod_u_expr = u_vars
+                .iter()
+                .map(|u| Expr::Var(u.clone()))
+                .reduce(Expr::mk_mul)?;
+            new_assumps.push(Relation {
+                lhs: prod_u_expr,
+                op: RelOp::Eq,
+                rhs: Expr::int(1),
+            });
+            back_maps.push(SqrtAssumpBackMap::ProdOneFromSq(orig_i));
+            continue;
+        }
+        let al = rewrite_expr_cbrt_vars(&a.lhs, &var_to_u);
+        let ar = rewrite_expr_cbrt_vars(&a.rhs, &var_to_u);
+        if al.has_radicals() || ar.has_radicals() {
+            return None;
+        }
+        new_assumps.push(Relation {
+            lhs: al,
+            op: a.op,
+            rhs: ar,
+        });
+        back_maps.push(SqrtAssumpBackMap::OrigAssump(orig_i));
+    }
+
+    let sub_prob = Problem {
+        variables: u_vars.clone(),
+        assumptions: new_assumps,
+        goal: Relation {
+            lhs: new_lhs,
+            op: problem.goal.op,
+            rhs: new_rhs,
+        },
+    };
+    Some((sub_prob, u_vars, var_to_u, back_maps))
+}
+
+pub(crate) fn step_compose_cbrt_var(
+    problem: &Problem,
+    child_cert: &ProofCert,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    if child_cert.homogenization.is_some() || !child_cert.radical_lifts.is_empty() {
+        return None;
+    }
+    let (sub_prob, u_vars, var_to_u, back_maps) = step_build_cbrt_var(problem, limits)?;
+    replay_cbrt_var_cert(
+        problem, &sub_prob, child_cert, &u_vars, &var_to_u, &back_maps, limits,
+    )
+}
+
+pub(crate) fn step_build_recip(problem: &Problem, limits: PolyLimits) -> Option<RecipStepPlan> {
+    if !matches!(
+        problem.goal.op,
+        RelOp::Ge | RelOp::Gt | RelOp::Le | RelOp::Lt
+    ) {
+        return None;
+    }
+    if problem.goal.lhs.has_radicals()
+        || problem.goal.rhs.has_radicals()
+        || problem.goal.lhs.has_transcendental()
+        || problem.goal.rhs.has_transcendental()
+    {
+        return None;
+    }
+    let n = problem.variables.len();
+    if !(2..=6).contains(&n) {
+        return None;
+    }
+
+    let mut builder = CertBuilder::new(limits);
+    builder.seed_assumptions(problem);
+    let mut var_pos: Vec<usize> = Vec::with_capacity(n);
+    for v in &problem.variables {
+        var_pos.push(*builder.pos_steps.get(&Poly::var(v))?);
+    }
+
+    let u_vars: Vec<String> = (0..n).map(|i| format!("__rc{i}")).collect();
+    let mut fwd_sub: BTreeMap<String, Expr> = BTreeMap::new();
+    for (i, v) in problem.variables.iter().enumerate() {
+        fwd_sub.insert(
+            v.clone(),
+            Expr::mk_div(Expr::int(1), Expr::Var(u_vars[i].clone())),
+        );
+    }
+
+    let mut new_assumps: Vec<Relation> = Vec::new();
+    let mut orig_assump_map: Vec<Option<usize>> = Vec::new();
+    for u in &u_vars {
+        new_assumps.push(Relation {
+            lhs: Expr::Var(u.clone()),
+            op: RelOp::Gt,
+            rhs: Expr::int(0),
+        });
+        orig_assump_map.push(None);
+    }
+    for (orig_i, a) in problem.assumptions.iter().enumerate() {
+        if let (Expr::Var(v), RelOp::Gt | RelOp::Ge, Expr::Num(r)) = (&a.lhs, a.op, &a.rhs)
+            && r.is_zero()
+            && fwd_sub.contains_key(v)
+        {
+            continue;
+        }
+        let al = a.lhs.substitute(&fwd_sub);
+        let ar = a.rhs.substitute(&fwd_sub);
+        let (Ok((n1, d1)), Ok((n2, d2))) = (
+            Poly::rational_from_expr(&al, limits),
+            Poly::rational_from_expr(&ar, limits),
+        ) else {
+            return None;
+        };
+        let lhs_c = n1.mul(&d2, limits).ok()?;
+        let rhs_c = n2.mul(&d1, limits).ok()?;
+        let (lhs_s, rhs_s) = strip_common_monom_pair(&lhs_c, &rhs_c, &u_vars, limits);
+        new_assumps.push(Relation {
+            lhs: lhs_s.to_expr(),
+            op: a.op,
+            rhs: rhs_s.to_expr(),
+        });
+        orig_assump_map.push(Some(orig_i));
+    }
+
+    let simplify_rat_expr = |e: &Expr| -> Expr {
+        let Ok((np, dp)) = Poly::rational_from_expr(e, limits) else {
+            return e.clone();
+        };
+        let (ns, ds) = strip_common_monom_pair(&np, &dp, &u_vars, limits);
+        if ds == Poly::one() {
+            ns.to_expr()
+        } else {
+            Expr::mk_div(ns.to_expr(), ds.to_expr())
+        }
+    };
+    let simplify_rat_sum = |e: &Expr| -> Expr {
+        fn flat(x: &Expr, out: &mut Vec<Expr>) {
+            if let Expr::Add(a, b) = x {
+                flat(a, out);
+                flat(b, out);
+            } else {
+                out.push(x.clone());
+            }
+        }
+        let mut terms = Vec::new();
+        flat(e, &mut terms);
+        terms
+            .into_iter()
+            .map(|t| simplify_rat_expr(&t))
+            .reduce(Expr::mk_add)
+            .unwrap_or_else(|| e.clone())
+    };
+
+    let sub_prob = Problem {
+        variables: u_vars.clone(),
+        assumptions: new_assumps,
+        goal: Relation {
+            lhs: simplify_rat_sum(&problem.goal.lhs.substitute(&fwd_sub)),
+            op: problem.goal.op,
+            rhs: simplify_rat_sum(&problem.goal.rhs.substitute(&fwd_sub)),
+        },
+    };
+    Some((sub_prob, u_vars, orig_assump_map, var_pos))
+}
+
+pub(crate) fn step_compose_recip(
+    problem: &Problem,
+    child_cert: &ProofCert,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    if child_cert.homogenization.is_some() || !child_cert.radical_lifts.is_empty() {
+        return None;
+    }
+    let (sub_prob, u_vars, orig_assump_map, var_pos) = step_build_recip(problem, limits)?;
+    replay_recip_cert_in_l0(
+        problem,
+        &sub_prob,
+        child_cert,
+        &u_vars,
+        &orig_assump_map,
+        &var_pos,
+        limits,
+    )
+}
+
+pub(crate) fn step_build_linear_shift(
+    problem: &Problem,
+    limits: PolyLimits,
+) -> Option<(Problem, BTreeMap<String, Expr>, Vec<usize>)> {
+    if !matches!(
+        problem.goal.op,
+        RelOp::Ge | RelOp::Gt | RelOp::Le | RelOp::Lt
+    ) {
+        return None;
+    }
+    if problem.goal.lhs.has_radicals()
+        || problem.goal.rhs.has_radicals()
+        || problem.goal.lhs.has_transcendental()
+        || problem.goal.rhs.has_transcendental()
+    {
+        return None;
+    }
+    if problem.variables.is_empty() || problem.variables.len() > 6 {
+        return None;
+    }
+
+    // Match either `v_k >= E(other_vars)` or `v_k >= c` (`c > 0` constant, e.g. `a >= 1`).
+    let mut shifts: Vec<(usize, String, Expr, RelOp)> = Vec::new();
+    let mut shifted_vars: BTreeSet<String> = BTreeSet::new();
+    for (idx, a) in problem.assumptions.iter().enumerate() {
+        let (cand_v, cand_e, norm_op) = match a.op {
+            RelOp::Ge => {
+                if let Expr::Var(v) = &a.lhs {
+                    (v.clone(), a.rhs.clone(), RelOp::Ge)
+                } else {
+                    continue;
+                }
+            }
+            RelOp::Gt => {
+                if let Expr::Var(v) = &a.lhs {
+                    (v.clone(), a.rhs.clone(), RelOp::Gt)
+                } else {
+                    continue;
+                }
+            }
+            RelOp::Le => {
+                if let Expr::Var(v) = &a.rhs {
+                    (v.clone(), a.lhs.clone(), RelOp::Ge)
+                } else {
+                    continue;
+                }
+            }
+            RelOp::Lt => {
+                if let Expr::Var(v) = &a.rhs {
+                    (v.clone(), a.lhs.clone(), RelOp::Gt)
+                } else {
+                    continue;
+                }
+            }
+            _ => continue,
+        };
+        if !problem.variables.contains(&cand_v)
+            || shifted_vars.contains(&cand_v)
+            || cand_e.has_radicals()
+        {
+            continue;
+        }
+        let Ok(ep) = Poly::from_expr(&cand_e, limits) else {
+            continue;
+        };
+        if ep.is_zero() || ep.degree() > 1 {
+            continue;
+        }
+        if ep.terms().keys().any(|m| {
+            m.powers()
+                .keys()
+                .any(|v| v == &cand_v || shifted_vars.contains(v))
+        }) {
+            continue;
+        }
+        // Only shift linear expressions of other variables synchronously (1 variable) or constant shifts on all matching variables!
+        if ep.degree() == 1 && !shifts.is_empty() {
+            continue;
+        }
+        if shifts
+            .iter()
+            .any(|(_, _, e, _)| Poly::from_expr(e, limits).is_ok_and(|p| p.degree() == 1))
+        {
+            continue;
+        }
+        if ep.terms().values().all(Signed::is_positive) {
+            shifted_vars.insert(cand_v.clone());
+            shifts.push((idx, cand_v, cand_e, norm_op));
+            if ep.degree() == 1 {
+                break;
+            }
+        }
+    }
+    if shifts.is_empty() {
+        return None;
+    }
+
+    let mut fwd_sub = BTreeMap::new();
+    let mut back_sub = BTreeMap::new();
+    let mut var_rename = BTreeMap::new();
+    let mut assump_to_t = BTreeMap::new();
+    for (si, (idx, sv, base_e, op)) in shifts.iter().enumerate() {
+        let tv = format!("__sht{si}");
+        fwd_sub.insert(
+            sv.clone(),
+            Expr::mk_add(base_e.clone(), Expr::Var(tv.clone())),
+        );
+        back_sub.insert(
+            tv.clone(),
+            Expr::mk_sub(Expr::Var(sv.clone()), base_e.clone()),
+        );
+        var_rename.insert(sv.clone(), tv.clone());
+        assump_to_t.insert(*idx, (tv, *op));
+    }
+
+    let new_vars: Vec<String> = problem
+        .variables
+        .iter()
+        .map(|v| var_rename.get(v).cloned().unwrap_or_else(|| v.clone()))
+        .collect();
+    let mut new_assumps = Vec::new();
+    let mut orig_map: Vec<usize> = Vec::new();
+    for (i, a) in problem.assumptions.iter().enumerate() {
+        if let Some((tv, op)) = assump_to_t.get(&i) {
+            new_assumps.push(Relation {
+                lhs: Expr::Var(tv.clone()),
+                op: *op,
+                rhs: Expr::int(0),
+            });
+            orig_map.push(i);
+            continue;
+        }
+        if let (Expr::Var(v), RelOp::Gt | RelOp::Ge, Expr::Num(r)) = (&a.lhs, a.op, &a.rhs)
+            && var_rename.contains_key(v)
+            && r.is_zero()
+        {
+            continue;
+        }
+        new_assumps.push(Relation {
+            lhs: a.lhs.substitute(&fwd_sub),
+            op: a.op,
+            rhs: a.rhs.substitute(&fwd_sub),
+        });
+        orig_map.push(i);
+    }
+    let sub_prob = Problem {
+        variables: new_vars,
+        assumptions: new_assumps,
+        goal: Relation {
+            lhs: problem.goal.lhs.substitute(&fwd_sub),
+            op: problem.goal.op,
+            rhs: problem.goal.rhs.substitute(&fwd_sub),
+        },
+    };
+    Some((sub_prob, back_sub, orig_map))
+}
+
+pub(crate) fn step_compose_linear_shift(
+    problem: &Problem,
+    child_cert: &ProofCert,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    if child_cert.homogenization.is_some() || !child_cert.radical_lifts.is_empty() {
+        return None;
+    }
+    let (_, back_sub, orig_map) = step_build_linear_shift(problem, limits)?;
+    replay_linear_shift_cert(problem, child_cert, &back_sub, &orig_map, limits)
 }

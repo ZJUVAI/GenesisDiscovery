@@ -250,7 +250,8 @@ pub fn prove_via_buffalo_way(
                     rhs: Expr::int(0),
                 },
             };
-            let q_cert = prove_inequality_sos(&q_prob, 1, 10, 3, limits)?;
+            let q_cert = crate::sos::prove_inequality_sos_no_homog(&q_prob, 2, 10, 3, limits)
+                .or_else(|| prove_inequality_sos(&q_prob, 1, 10, 3, limits))?;
             if q_cert.homogenization.is_some()
                 || !q_cert.radical_lifts.is_empty()
                 || q_cert.case_split.is_some()

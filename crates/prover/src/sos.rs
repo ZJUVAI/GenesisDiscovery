@@ -2695,6 +2695,43 @@ pub fn prove_inequality_sos(
     max_sos_vars: usize,
     limits: PolyLimits,
 ) -> Option<ProofCert> {
+    prove_inequality_sos_inner(
+        problem,
+        max_mult_deg,
+        max_sos_deg,
+        max_sos_vars,
+        limits,
+        true,
+    )
+}
+
+/// Same as `prove_inequality_sos`, but disables automatic `HomogUnit` homogenization so that
+/// the resulting `ProofCert` can be inlined into inhomogeneous parent proofs (e.g., `AddLemma` cut).
+pub fn prove_inequality_sos_no_homog(
+    problem: &Problem,
+    max_mult_deg: u32,
+    max_sos_deg: u32,
+    max_sos_vars: usize,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    prove_inequality_sos_inner(
+        problem,
+        max_mult_deg,
+        max_sos_deg,
+        max_sos_vars,
+        limits,
+        false,
+    )
+}
+
+fn prove_inequality_sos_inner(
+    problem: &Problem,
+    max_mult_deg: u32,
+    max_sos_deg: u32,
+    max_sos_vars: usize,
+    limits: PolyLimits,
+    allow_homog: bool,
+) -> Option<ProofCert> {
     if !matches!(
         problem.goal.op,
         RelOp::Ge | RelOp::Gt | RelOp::Le | RelOp::Lt
@@ -2918,7 +2955,8 @@ pub fn prove_inequality_sos(
             .all(|v| !builder.pos_steps.contains_key(&Poly::var(v)))
         && target_poly.is_homogeneous().is_some();
 
-    if all_nonneg_only
+    if allow_homog
+        && all_nonneg_only
         && builder
             .eq_steps
             .values()
@@ -2946,7 +2984,8 @@ pub fn prove_inequality_sos(
         });
         builder.pos_steps.insert(scale_poly, sum_pos);
         homogenization = Some(cand_homog);
-    } else if problem.assumptions.is_empty()
+    } else if allow_homog
+        && problem.assumptions.is_empty()
         && !problem.variables.is_empty()
         && problem.variables.len() <= 3
         && !lifted_any_radical

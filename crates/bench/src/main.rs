@@ -34,6 +34,8 @@ enum Commands {
         /// Write solved items with full replayable certificates to `<dir>/<suite>_solution.jsonl.gz`.
         #[arg(long)]
         solutions_dir: Option<PathBuf>,
+        #[arg(long)]
+        minimal_leaf: bool,
     },
     /// Independently replay every saved certificate in a `<suite>_solution.jsonl[.gz]` file through `verify`.
     Replay { solution_file: PathBuf },
@@ -85,6 +87,23 @@ enum Commands {
         #[arg(long, default_value_t = 16)]
         threads: usize,
         #[arg(long, default_value_t = 20261218)]
+        seed: u64,
+    },
+    /// Run stateless JSON-RPC stdio server for interactive pure-L0 neuro-symbolic search & RL.
+    StepEnv,
+    /// Generate zero-leakage L0-verified synthetic multi-step & counterexample-correction SFT data.
+    SynthData {
+        #[arg(long, default_value = "benchmarks")]
+        bench_dir: PathBuf,
+        #[arg(long, default_value = "data")]
+        out_dir: PathBuf,
+        #[arg(long, default_value_t = 42000)]
+        target: usize,
+        #[arg(long, default_value_t = 1000)]
+        val_size: usize,
+        #[arg(long, default_value_t = 32)]
+        threads: usize,
+        #[arg(long, default_value_t = 20261219)]
         seed: u64,
     },
 }
@@ -160,6 +179,7 @@ fn main() -> ExitCode {
             out,
             traces,
             solutions_dir,
+            minimal_leaf,
         } => {
             let items = match runner::load_items(&path) {
                 Ok(v) => v,
@@ -172,7 +192,12 @@ fn main() -> ExitCode {
                 eprintln!("Validation error: {e}");
                 return ExitCode::FAILURE;
             }
-            let outcomes = match runner::run_benchmark(&items, threads, runner::baseline_solve) {
+            let solver = if minimal_leaf {
+                runner::minimal_solve
+            } else {
+                runner::baseline_solve
+            };
+            let outcomes = match runner::run_benchmark(&items, threads, solver) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("Run error: {e}");
@@ -408,6 +433,93 @@ fn main() -> ExitCode {
                 );
             }
             ExitCode::SUCCESS
+        }
+        Commands::StepEnv => {
+            use std::io::{BufRead, Write};
+            let stdin = std::io::stdin();
+            let stdout = std::io::stdout();
+            let mut out = std::io::BufWriter::new(stdout.lock());
+            for line in stdin.lock().lines() {
+                let line = match line {
+                    Ok(l) => l,
+                    Err(e) => {
+                        eprintln!("StepEnv stdin read error: {e}");
+                        break;
+                    }
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let resp = match serde_json::from_str::<prover::StepRequest>(trimmed) {
+                    Ok(req) => prover::handle_step_request(req),
+                    Err(e) => prover::StepResponse {
+                        ok: false,
+                        status: "invalid".to_string(),
+                        bound_constants: vec![],
+                        subgoals: vec![],
+                        subgoal_solved: vec![],
+                        subgoal_certs: vec![],
+                        counterexample: None,
+                        refuted_subgoal_idx: None,
+                        cert: None,
+                        elapsed_ms: 0,
+                        error: Some(format!("JSON parse error: {e}")),
+                    },
+                };
+                if let Ok(json) = serde_json::to_string(&resp) {
+                    let _ = writeln!(out, "{json}");
+                    let _ = out.flush();
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Commands::SynthData {
+            bench_dir,
+            out_dir,
+            target,
+            val_size,
+            threads,
+            seed,
+        } => {
+            match discover::generate_synth_dataset(
+                &bench_dir, &out_dir, target, val_size, threads, seed,
+            ) {
+                Ok(stats) => {
+                    println!(
+                        "Generated {} zero-leakage L0-verified traces -> {} (train={}, val={}, sft_train={}, sft_val={}, A={}, B={}, min_rej_roots={}, base_rej_roots={}/{}, bench_keys={}, bench_collisions_rejected={}, l0_replay={}/{})",
+                        stats.total_traces,
+                        out_dir.display(),
+                        stats.train_traces,
+                        stats.val_traces,
+                        stats.sft_train_samples,
+                        stats.sft_val_samples,
+                        stats.pipeline_a_traces,
+                        stats.pipeline_b_traces,
+                        stats.minimal_rejected_roots,
+                        stats.baseline_rejected_roots,
+                        stats.baseline_audited_roots,
+                        stats.benchmark_keys_loaded,
+                        stats.benchmark_collisions_rejected,
+                        stats.l0_replay_passed,
+                        stats.l0_replay_checked
+                    );
+                    for (k, v) in &stats.by_family {
+                        println!("  family {k}: {v}");
+                    }
+                    for (k, v) in &stats.by_action {
+                        println!("  action {k}: {v}");
+                    }
+                    for (d, v) in &stats.by_depth {
+                        println!("  depth {d}: {v}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("SynthData error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
         }
     }
 }

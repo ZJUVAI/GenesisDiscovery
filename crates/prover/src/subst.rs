@@ -1331,3 +1331,461 @@ pub fn prove_via_prod_one_recip(
     }
     None
 }
+
+/// Build the degree-halved subgoal for `StepAction::Substitute { kind: "even_power" }`.
+pub(crate) fn step_build_even_power(
+    problem: &Problem,
+    _limits: PolyLimits,
+) -> Option<(Problem, Vec<usize>, Vec<Option<usize>>)> {
+    if !matches!(
+        problem.goal.op,
+        RelOp::Ge | RelOp::Gt | RelOp::Le | RelOp::Lt | RelOp::Eq
+    ) {
+        return None;
+    }
+    if problem.goal.lhs.has_transcendental()
+        || problem.goal.rhs.has_transcendental()
+        || problem.goal.lhs.has_radicals()
+        || problem.goal.rhs.has_radicals()
+    {
+        return None;
+    }
+    let n = problem.variables.len();
+    if n == 0 || n > 6 {
+        return None;
+    }
+    let var_map: BTreeMap<String, String> = problem
+        .variables
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (v.clone(), format!("__ev{i}")))
+        .collect();
+    let new_lhs = replace_even_powers(&problem.goal.lhs, &var_map)?;
+    let new_rhs = replace_even_powers(&problem.goal.rhs, &var_map)?;
+
+    // Check if any original assumption gives strict positivity `v_i > 0`.
+    let mut strict_var_orig: Vec<Option<usize>> = vec![None; n];
+    let mut extra_orig: Vec<usize> = Vec::new();
+    let mut extra_rels: Vec<Relation> = Vec::new();
+
+    for (orig_i, a) in problem.assumptions.iter().enumerate() {
+        if let (Expr::Var(v), RelOp::Gt, Expr::Num(r)) = (&a.lhs, a.op, &a.rhs)
+            && r.is_zero()
+            && let Some(pos) = problem.variables.iter().position(|pv| pv == v)
+        {
+            strict_var_orig[pos] = Some(orig_i);
+            continue;
+        }
+        if let (Expr::Var(v), RelOp::Ge, Expr::Num(r)) = (&a.lhs, a.op, &a.rhs)
+            && r.is_zero()
+            && problem.variables.contains(v)
+        {
+            // Redundant with `v^2 >= 0`.
+            continue;
+        }
+        let al = replace_even_powers(&a.lhs, &var_map)?;
+        let ar = replace_even_powers(&a.rhs, &var_map)?;
+        extra_orig.push(orig_i);
+        extra_rels.push(Relation {
+            lhs: al,
+            op: a.op,
+            rhs: ar,
+        });
+    }
+
+    let new_vars: Vec<String> = (0..n).map(|i| format!("__ev{i}")).collect();
+    let mut new_assumps: Vec<Relation> = Vec::with_capacity(n + extra_rels.len());
+    for (i, ev) in new_vars.iter().enumerate() {
+        new_assumps.push(Relation {
+            lhs: Expr::Var(ev.clone()),
+            op: if strict_var_orig[i].is_some() {
+                RelOp::Gt
+            } else {
+                RelOp::Ge
+            },
+            rhs: Expr::int(0),
+        });
+    }
+    new_assumps.extend(extra_rels);
+
+    let sub_prob = Problem {
+        variables: new_vars,
+        assumptions: new_assumps,
+        goal: Relation {
+            lhs: new_lhs,
+            op: problem.goal.op,
+            rhs: new_rhs,
+        },
+    };
+    Some((sub_prob, extra_orig, strict_var_orig))
+}
+
+/// Replay a child certificate for `step_build_even_power` into a pure-L0 `ProofCert`.
+pub(crate) fn step_compose_even_power(
+    problem: &Problem,
+    child_cert: &ProofCert,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    if !child_cert.radical_lifts.is_empty() {
+        return None;
+    }
+    let (_, extra_orig, strict_var_orig) = step_build_even_power(problem, limits)?;
+    let mut sub_map: BTreeMap<String, Expr> = BTreeMap::new();
+    for (i, v) in problem.variables.iter().enumerate() {
+        sub_map.insert(
+            format!("__ev{i}"),
+            Expr::mk_pow(Expr::Var(v.clone()), Expr::int(2)),
+        );
+    }
+    replay_even_power_with_strict(
+        problem,
+        child_cert,
+        &sub_map,
+        &extra_orig,
+        &strict_var_orig,
+        limits,
+    )
+}
+
+fn replay_even_power_with_strict(
+    problem: &Problem,
+    sub_cert: &ProofCert,
+    sub_map: &BTreeMap<String, Expr>,
+    extra_assump_orig_indices: &[usize],
+    strict_var_orig: &[Option<usize>],
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    let n = problem.variables.len();
+    if let Some(cs) = &sub_cert.case_split {
+        let mapped_split = cs.split_expr.substitute(sub_map);
+        let new_orig_idx = problem.assumptions.len();
+        let mut next_extra = extra_assump_orig_indices.to_vec();
+        next_extra.push(new_orig_idx);
+
+        let mut nonneg_prob = problem.clone();
+        nonneg_prob.assumptions.push(Relation {
+            lhs: mapped_split.clone(),
+            op: RelOp::Ge,
+            rhs: Expr::int(0),
+        });
+        let nonneg_branch = replay_even_power_with_strict(
+            &nonneg_prob,
+            &cs.nonneg_branch,
+            sub_map,
+            &next_extra,
+            strict_var_orig,
+            limits,
+        )?;
+
+        let mut nonpos_prob = problem.clone();
+        nonpos_prob.assumptions.push(Relation {
+            lhs: Expr::mk_neg(mapped_split.clone()),
+            op: RelOp::Ge,
+            rhs: Expr::int(0),
+        });
+        let nonpos_branch = replay_even_power_with_strict(
+            &nonpos_prob,
+            &cs.nonpos_branch,
+            sub_map,
+            &next_extra,
+            strict_var_orig,
+            limits,
+        )?;
+
+        let cert = ProofCert {
+            radical_lifts: vec![],
+            homogenization: None,
+            case_split: Some(Box::new(CaseSplitCert {
+                split_expr: mapped_split,
+                nonneg_branch: Box::new(nonneg_branch),
+                nonpos_branch: Box::new(nonpos_branch),
+            })),
+            steps: vec![],
+            denom_guards: vec![],
+            conclusion: 0,
+        };
+        if verify_proof(problem, &cert, limits).is_ok() {
+            return Some(cert);
+        }
+        return None;
+    }
+
+    let mut builder = CertBuilder::new(limits);
+    let mut sq_steps: Vec<usize> = Vec::with_capacity(n);
+    for (i, v) in problem.variables.iter().enumerate() {
+        if let Some(orig_pos_idx) = strict_var_orig[i] {
+            let vp = builder.push_step(L0Rule::Assume(orig_pos_idx));
+            sq_steps.push(builder.push_step(L0Rule::MulPos(vp, vp)));
+        } else {
+            sq_steps.push(builder.push_step(L0Rule::SquareNonNeg(Expr::Var(v.clone()))));
+        }
+    }
+
+    let mut step_remap: Vec<usize> = Vec::with_capacity(sub_cert.steps.len());
+    for rule in &sub_cert.steps {
+        let mapped = match rule {
+            L0Rule::Assume(idx) => {
+                if *idx < n {
+                    sq_steps[*idx]
+                } else {
+                    let orig_idx = *extra_assump_orig_indices.get(*idx - n)?;
+                    builder.push_step(L0Rule::Assume(orig_idx))
+                }
+            }
+            other => {
+                let r = map_rule_exprs(other, sub_map, &step_remap)?;
+                builder.push_step(r)
+            }
+        };
+        step_remap.push(mapped);
+    }
+    let mut denom_guards = Vec::new();
+    for (g_expr, g_step) in &sub_cert.denom_guards {
+        denom_guards.push((g_expr.substitute(sub_map), step_remap[*g_step]));
+    }
+    let homogenization = sub_cert
+        .homogenization
+        .as_ref()
+        .map(|h| verify::Homogenization {
+            scale_sum: h.scale_sum.substitute(sub_map),
+            pos_sum_step: h.pos_sum_step.map(|s| step_remap[s]),
+            check_origin: h.check_origin,
+        });
+    let concl = step_remap[sub_cert.conclusion];
+    let cert = ProofCert {
+        radical_lifts: vec![],
+        homogenization,
+        case_split: None,
+        steps: builder.steps,
+        denom_guards,
+        conclusion: concl,
+    };
+    if verify_proof(problem, &cert, limits).is_ok() {
+        return Some(cert);
+    }
+    None
+}
+
+/// Build the unconstrained homogeneous subgoal for `prod(a_i) = 1` (`a_i = u_i / u_{i+1}`).
+/// When `poly_mode` is true, returns the cleared minimal-degree polynomial subgoal;
+/// when false, returns the rational subgoal (ideal for chaining with Titu / CauchyHolder).
+pub(crate) type ProdOneStepPlan = (Problem, BTreeMap<String, Expr>, Poly, Option<Poly>);
+
+pub(crate) fn step_build_prod_one(
+    problem: &Problem,
+    poly_mode: bool,
+    limits: PolyLimits,
+) -> Option<ProdOneStepPlan> {
+    if !matches!(
+        problem.goal.op,
+        RelOp::Ge | RelOp::Gt | RelOp::Le | RelOp::Lt
+    ) {
+        return None;
+    }
+    if problem.goal.lhs.has_transcendental()
+        || problem.goal.rhs.has_transcendental()
+        || problem.goal.lhs.has_radicals()
+        || problem.goal.rhs.has_radicals()
+    {
+        return None;
+    }
+    let n = problem.variables.len();
+    if !(2..=6).contains(&n) {
+        return None;
+    }
+
+    let mut builder = CertBuilder::new(limits);
+    builder.seed_assumptions(problem);
+    for v in &problem.variables {
+        builder.pos_steps.get(&Poly::var(v))?;
+    }
+
+    let mut prod_poly = Poly::one();
+    for v in &problem.variables {
+        prod_poly = prod_poly.mul(&Poly::var(v), limits).ok()?;
+    }
+    let eq_p_pos = prod_poly.sub(&Poly::one(), limits).ok()?;
+    let eq_p_neg = Poly::one().sub(&prod_poly, limits).ok()?;
+    let eq_poly = if builder.eq_steps.contains_key(&eq_p_pos) {
+        eq_p_pos
+    } else if builder.eq_steps.contains_key(&eq_p_neg) {
+        eq_p_neg
+    } else {
+        return None;
+    };
+
+    let u_vars: Vec<String> = (0..n).map(|i| format!("__u{i}")).collect();
+    let mut fwd_sub: BTreeMap<String, Expr> = BTreeMap::new();
+    for (i, v) in problem.variables.iter().enumerate() {
+        let next_i = (i + 1) % n;
+        fwd_sub.insert(
+            v.clone(),
+            Expr::mk_div(
+                Expr::Var(u_vars[i].clone()),
+                Expr::Var(u_vars[next_i].clone()),
+            ),
+        );
+    }
+
+    let red_assumps: Vec<Relation> = u_vars
+        .iter()
+        .map(|u| Relation {
+            lhs: Expr::Var(u.clone()),
+            op: RelOp::Gt,
+            rhs: Expr::int(0),
+        })
+        .collect();
+
+    for a in &problem.assumptions {
+        let is_var_pos = matches!(
+            (&a.lhs, a.op, &a.rhs),
+            (Expr::Var(_), RelOp::Gt | RelOp::Ge, Expr::Num(r)) if r.is_zero()
+        );
+        let is_prod_eq = a.op == RelOp::Eq
+            && Poly::from_expr(&a.lhs, limits)
+                .ok()
+                .and_then(|l| Poly::from_expr(&a.rhs, limits).ok().map(|r| (l, r)))
+                .is_some_and(|(l, r)| {
+                    l.sub(&r, limits)
+                        .ok()
+                        .is_some_and(|d| d == eq_poly || d == eq_poly.neg())
+                });
+        if !is_var_pos && !is_prod_eq {
+            return None;
+        }
+    }
+
+    let mut back_sub: BTreeMap<String, Expr> = BTreeMap::new();
+    back_sub.insert(u_vars[n - 1].clone(), Expr::int(1));
+    for k in (0..n - 1).rev() {
+        let expr_k = if k == n - 2 {
+            Expr::Var(problem.variables[k].clone())
+        } else {
+            Expr::mk_mul(
+                Expr::Var(problem.variables[k].clone()),
+                back_sub[&u_vars[k + 1]].clone(),
+            )
+        };
+        back_sub.insert(u_vars[k].clone(), expr_k);
+    }
+
+    if !poly_mode {
+        let reduced_prob = Problem {
+            variables: u_vars,
+            assumptions: red_assumps,
+            goal: Relation {
+                lhs: problem.goal.lhs.substitute(&fwd_sub),
+                op: problem.goal.op,
+                rhs: problem.goal.rhs.substitute(&fwd_sub),
+            },
+        };
+        return Some((reduced_prob, back_sub, eq_poly, None));
+    }
+
+    let (nl, dl) = Poly::rational_from_expr(&problem.goal.lhs, limits).ok()?;
+    let (nr, dr) = Poly::rational_from_expr(&problem.goal.rhs, limits).ok()?;
+    let raw = nl
+        .mul(&dr, limits)
+        .ok()?
+        .sub(&nr.mul(&dl, limits).ok()?, limits)
+        .ok()?;
+    let target_p = match problem.goal.op {
+        RelOp::Ge | RelOp::Gt => raw,
+        RelOp::Le | RelOp::Lt => raw.neg(),
+        _ => return None,
+    };
+    let mut shift = vec![0i32; n];
+    for m in target_p.terms().keys() {
+        for i in 0..n {
+            let prev = (i + n - 1) % n;
+            let ei = m.powers().get(&problem.variables[i]).copied().unwrap_or(0) as i32;
+            let ep = m
+                .powers()
+                .get(&problem.variables[prev])
+                .copied()
+                .unwrap_or(0) as i32;
+            let need = ep - ei;
+            if need > shift[i] {
+                shift[i] = need;
+            }
+        }
+    }
+    let mut cleared_u = Poly::zero();
+    for (m, c) in target_p.terms() {
+        let mut t = Poly::constant(c.clone());
+        for i in 0..n {
+            let prev = (i + n - 1) % n;
+            let ei = m.powers().get(&problem.variables[i]).copied().unwrap_or(0) as i32;
+            let ep = m
+                .powers()
+                .get(&problem.variables[prev])
+                .copied()
+                .unwrap_or(0) as i32;
+            let exp_u = (ei - ep + shift[i]) as u32;
+            if exp_u > 0 {
+                t = t
+                    .mul(&Poly::var(&u_vars[i]).pow(exp_u, limits).ok()?, limits)
+                    .ok()?;
+            }
+        }
+        cleared_u = cleared_u.add(&t, limits).ok()?;
+    }
+    let mut monom_u = Poly::one();
+    for (i, &sh) in shift.iter().enumerate() {
+        if sh > 0 {
+            monom_u = monom_u
+                .mul(&Poly::var(&u_vars[i]).pow(sh as u32, limits).ok()?, limits)
+                .ok()?;
+        }
+    }
+    let p_op = if matches!(problem.goal.op, RelOp::Gt | RelOp::Lt) {
+        RelOp::Gt
+    } else {
+        RelOp::Ge
+    };
+    let p_prob = Problem {
+        variables: u_vars,
+        assumptions: red_assumps,
+        goal: Relation {
+            lhs: cleared_u.to_expr(),
+            op: p_op,
+            rhs: Expr::int(0),
+        },
+    };
+    Some((p_prob, back_sub, eq_poly, Some(monom_u)))
+}
+
+/// Replay a child certificate for `step_build_prod_one` into a pure-L0 `ProofCert`.
+pub(crate) fn step_compose_prod_one(
+    problem: &Problem,
+    poly_mode: bool,
+    child_cert: &ProofCert,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    if child_cert.homogenization.is_some() || !child_cert.radical_lifts.is_empty() {
+        return None;
+    }
+    let (sub_prob, back_sub, eq_poly, monom_opt) = step_build_prod_one(problem, poly_mode, limits)?;
+    if let Some(monom_u) = monom_opt {
+        replay_prod_one_poly_cert(
+            problem,
+            &sub_prob,
+            child_cert,
+            &back_sub,
+            &monom_u,
+            &eq_poly,
+            &[],
+            limits,
+        )
+    } else {
+        replay_prod_one_cert(
+            problem,
+            &sub_prob,
+            child_cert,
+            &back_sub,
+            &eq_poly,
+            &[],
+            limits,
+        )
+    }
+}

@@ -1906,3 +1906,372 @@ fn assemble_sixth_power_leaf(
     }
     None
 }
+
+// ---------------------------------------------------------------------------
+// StepEnv Composable Subgoal & Pure-L0 Replay Exports
+// ---------------------------------------------------------------------------
+
+fn parse_optional_weights(
+    weights: Option<&[String]>,
+    k: usize,
+    limits: PolyLimits,
+) -> Option<Option<Vec<Poly>>> {
+    match weights {
+        None => Some(None),
+        Some(ws) => {
+            if ws.len() != k {
+                return None;
+            }
+            let mut out = Vec::with_capacity(k);
+            for w_str in ws {
+                let e = expr::parse(w_str).ok()?;
+                let p = Poly::from_expr(&e, limits).ok()?;
+                if p.is_zero() {
+                    return None;
+                }
+                out.push(p);
+            }
+            Some(Some(out))
+        }
+    }
+}
+
+pub(crate) type RecipRadHolderPlan = (
+    Problem,
+    Vec<(Poly, Expr)>,
+    Vec<Poly>,
+    Expr,
+    Poly,
+    Poly,
+    bool,
+);
+
+pub(crate) fn step_build_recip_radical_holder(
+    problem: &Problem,
+    weights: Option<&[String]>,
+    limits: PolyLimits,
+) -> Option<RecipRadHolderPlan> {
+    if !matches!(
+        problem.goal.op,
+        RelOp::Ge | RelOp::Gt | RelOp::Le | RelOp::Lt
+    ) {
+        return None;
+    }
+    if problem.goal.lhs.has_transcendental() || problem.goal.rhs.has_transcendental() {
+        return None;
+    }
+    let is_strict = matches!(problem.goal.op, RelOp::Gt | RelOp::Lt);
+    let (sum_side, other_side) = match problem.goal.op {
+        RelOp::Ge | RelOp::Gt => (&problem.goal.lhs, &problem.goal.rhs),
+        RelOp::Le | RelOp::Lt => (&problem.goal.rhs, &problem.goal.lhs),
+        _ => return None,
+    };
+
+    let mut raw_terms = Vec::new();
+    flatten_add(sum_side, &mut raw_terms);
+    let k = raw_terms.len();
+    if !(2..=6).contains(&k) {
+        return None;
+    }
+
+    let mut terms: Vec<(Poly, Expr)> = Vec::with_capacity(k);
+    for t in raw_terms {
+        let (p, d) = extract_recip_sqrt_term(t, limits)?;
+        if p.is_zero() || Poly::from_expr(&d, limits).is_err() {
+            return None;
+        }
+        terms.push((p, d));
+    }
+
+    let (r_sq_expr, _) = extract_rhs_sq(other_side)?;
+    let chosen_weights = match parse_optional_weights(weights, k, limits)? {
+        Some(ws) => ws,
+        None => vec![Poly::one(); k],
+    };
+
+    let mut s_poly = Poly::zero();
+    let mut m_poly = Poly::zero();
+    for (i, (p_i, d_expr)) in terms.iter().enumerate() {
+        let d_poly = Poly::from_expr(d_expr, limits).ok()?;
+        let w_i = &chosen_weights[i];
+        let pw = p_i.mul(w_i, limits).ok()?;
+        let w2 = w_i.pow(2, limits).ok()?;
+        let pw3d = pw
+            .mul(&w2, limits)
+            .and_then(|x| x.mul(&d_poly, limits))
+            .ok()?;
+        s_poly = s_poly.add(&pw, limits).ok()?;
+        m_poly = m_poly.add(&pw3d, limits).ok()?;
+    }
+    if s_poly.is_zero() || m_poly.is_zero() {
+        return None;
+    }
+
+    let reduced_prob = Problem {
+        variables: problem.variables.clone(),
+        assumptions: problem.assumptions.clone(),
+        goal: Relation {
+            lhs: Expr::mk_pow(s_poly.to_expr(), Expr::int(3)),
+            op: if is_strict { RelOp::Gt } else { RelOp::Ge },
+            rhs: Expr::mk_mul(r_sq_expr, m_poly.to_expr()),
+        },
+    };
+    Some((
+        reduced_prob,
+        terms,
+        chosen_weights,
+        other_side.clone(),
+        s_poly,
+        m_poly,
+        is_strict,
+    ))
+}
+
+pub(crate) fn step_compose_recip_radical_holder(
+    problem: &Problem,
+    weights: Option<&[String]>,
+    child_cert: &ProofCert,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    if !child_cert.radical_lifts.is_empty() {
+        return None;
+    }
+    let (_, terms, chosen_weights, other_side, s_poly, m_poly, is_strict) =
+        step_build_recip_radical_holder(problem, weights, limits)?;
+    lift_case_split_cert(problem, child_cert, limits, &|leaf_prob, leaf_cert| {
+        assemble_holder_cert(
+            leaf_prob,
+            &terms,
+            &chosen_weights,
+            &other_side,
+            &s_poly,
+            &m_poly,
+            is_strict,
+            leaf_cert,
+            limits,
+        )
+    })
+}
+
+pub(crate) type RecipRadCauchyPlan = (
+    Problem,
+    Vec<(Poly, Expr)>,
+    Vec<Poly>,
+    Expr,
+    Expr,
+    Poly,
+    bool,
+);
+
+pub(crate) fn step_build_recip_radical_cauchy(
+    problem: &Problem,
+    weights: Option<&[String]>,
+    limits: PolyLimits,
+) -> Option<RecipRadCauchyPlan> {
+    if !matches!(
+        problem.goal.op,
+        RelOp::Le | RelOp::Lt | RelOp::Ge | RelOp::Gt
+    ) {
+        return None;
+    }
+    if problem.goal.lhs.has_transcendental() || problem.goal.rhs.has_transcendental() {
+        return None;
+    }
+    let is_strict = matches!(problem.goal.op, RelOp::Lt | RelOp::Gt);
+    let (sum_side, other_side) = match problem.goal.op {
+        RelOp::Le | RelOp::Lt => (&problem.goal.lhs, &problem.goal.rhs),
+        RelOp::Ge | RelOp::Gt => (&problem.goal.rhs, &problem.goal.lhs),
+        _ => return None,
+    };
+
+    let mut raw_terms = Vec::new();
+    flatten_add(sum_side, &mut raw_terms);
+    let k = raw_terms.len();
+    if !(2..=6).contains(&k) {
+        return None;
+    }
+
+    let mut terms: Vec<(Poly, Expr)> = Vec::with_capacity(k);
+    for t in raw_terms {
+        let (p, d) = extract_recip_sqrt_term(t, limits)?;
+        if p.is_zero() || Poly::from_expr(&d, limits).is_err() {
+            return None;
+        }
+        terms.push((p, d));
+    }
+
+    let (r_sq_expr, _) = extract_rhs_sq(other_side)?;
+    let chosen_weights = match parse_optional_weights(weights, k, limits)? {
+        Some(ws) => ws,
+        None => {
+            if terms.iter().any(|(p, _)| p.degree() >= 1) {
+                terms.iter().map(|(p, _)| p.clone()).collect()
+            } else {
+                vec![Poly::one(); k]
+            }
+        }
+    };
+
+    let mut w_sum_poly = Poly::zero();
+    for w in &chosen_weights {
+        w_sum_poly = w_sum_poly.add(w, limits).ok()?;
+    }
+    let mut frac_terms: Vec<Expr> = Vec::with_capacity(k);
+    for i in 0..k {
+        let (p_i, d_expr) = &terms[i];
+        let w_i = &chosen_weights[i];
+        let term_expr = if w_i == p_i {
+            Expr::mk_div(p_i.to_expr(), d_expr.clone())
+        } else if *w_i == Poly::one() {
+            Expr::mk_div(Expr::mk_pow(p_i.to_expr(), Expr::int(2)), d_expr.clone())
+        } else {
+            Expr::mk_div(
+                Expr::mk_pow(p_i.to_expr(), Expr::int(2)),
+                Expr::mk_mul(w_i.to_expr(), d_expr.clone()),
+            )
+        };
+        frac_terms.push(term_expr);
+    }
+    let rat_sum = frac_terms.into_iter().reduce(Expr::mk_add)?;
+    let reduced_lhs = Expr::mk_mul(w_sum_poly.to_expr(), rat_sum);
+    let reduced_prob = Problem {
+        variables: problem.variables.clone(),
+        assumptions: problem.assumptions.clone(),
+        goal: Relation {
+            lhs: reduced_lhs,
+            op: if is_strict { RelOp::Lt } else { RelOp::Le },
+            rhs: r_sq_expr.clone(),
+        },
+    };
+    Some((
+        reduced_prob,
+        terms,
+        chosen_weights,
+        other_side.clone(),
+        r_sq_expr,
+        w_sum_poly,
+        is_strict,
+    ))
+}
+
+pub(crate) fn step_compose_recip_radical_cauchy(
+    problem: &Problem,
+    weights: Option<&[String]>,
+    child_cert: &ProofCert,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    if !child_cert.radical_lifts.is_empty() {
+        return None;
+    }
+    let (_, terms, chosen_weights, other_side, r_sq_expr, w_sum_poly, is_strict) =
+        step_build_recip_radical_cauchy(problem, weights, limits)?;
+    lift_case_split_cert(problem, child_cert, limits, &|leaf_prob, leaf_cert| {
+        assemble_cauchy_upper_cert(
+            leaf_prob,
+            &terms,
+            &chosen_weights,
+            &other_side,
+            &r_sq_expr,
+            &w_sum_poly,
+            is_strict,
+            leaf_cert,
+            limits,
+        )
+    })
+}
+
+pub(crate) fn step_build_square_lift(problem: &Problem) -> Option<Problem> {
+    if !matches!(
+        problem.goal.op,
+        RelOp::Ge | RelOp::Gt | RelOp::Le | RelOp::Lt
+    ) {
+        return None;
+    }
+    if problem.goal.lhs.has_transcendental() || problem.goal.rhs.has_transcendental() {
+        return None;
+    }
+    let (lhs_sq, _) = extract_rhs_sq(&problem.goal.lhs)?;
+    let (rhs_sq, _) = extract_rhs_sq(&problem.goal.rhs)?;
+    if lhs_sq.has_radicals() || rhs_sq.has_radicals() {
+        return None;
+    }
+    Some(Problem {
+        variables: problem.variables.clone(),
+        assumptions: problem.assumptions.clone(),
+        goal: Relation {
+            lhs: lhs_sq,
+            op: problem.goal.op,
+            rhs: rhs_sq,
+        },
+    })
+}
+
+pub(crate) fn step_compose_square_lift(
+    problem: &Problem,
+    child_cert: &ProofCert,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    if !child_cert.radical_lifts.is_empty() {
+        return None;
+    }
+    let sq_prob = step_build_square_lift(problem)?;
+    let min_cfg = ProverConfig {
+        max_counterexample_samples: 0,
+        max_multiplier_degree: 1,
+        max_sos_degree: 4,
+        max_sos_vars: 4,
+        max_multistep_depth: 0,
+    };
+    lift_case_split_cert(problem, child_cert, limits, &|leaf_prob, leaf_cert| {
+        assemble_square_lift_cert(
+            leaf_prob,
+            &sq_prob,
+            leaf_cert,
+            &crate::MinimalLeafStrategy,
+            &min_cfg,
+            limits,
+        )
+    })
+}
+
+pub(crate) fn step_build_sixth_power_lift(
+    problem: &Problem,
+) -> Option<(Problem, Expr, u32, Expr, u32)> {
+    if !matches!(problem.goal.op, RelOp::Ge | RelOp::Le) {
+        return None;
+    }
+    let (a_expr, d_l) = extract_pure_root(&problem.goal.lhs)?;
+    let (b_expr, d_r) = extract_pure_root(&problem.goal.rhs)?;
+    if !((d_l == 2 && d_r == 3) || (d_l == 3 && d_r == 2)) {
+        return None;
+    }
+    if a_expr.has_radicals() || b_expr.has_radicals() {
+        return None;
+    }
+    let lhs6 = Expr::mk_pow(a_expr.clone(), Expr::int(if d_l == 2 { 3 } else { 2 }));
+    let rhs6 = Expr::mk_pow(b_expr.clone(), Expr::int(if d_r == 2 { 3 } else { 2 }));
+    let sixth_prob = Problem {
+        variables: problem.variables.clone(),
+        assumptions: problem.assumptions.clone(),
+        goal: Relation {
+            lhs: lhs6,
+            op: problem.goal.op,
+            rhs: rhs6,
+        },
+    };
+    Some((sixth_prob, a_expr, d_l, b_expr, d_r))
+}
+
+pub(crate) fn step_compose_sixth_power_lift(
+    problem: &Problem,
+    child_cert: &ProofCert,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    if !child_cert.radical_lifts.is_empty() {
+        return None;
+    }
+    let (_, a_expr, d_l, b_expr, d_r) = step_build_sixth_power_lift(problem)?;
+    lift_case_split_cert(problem, child_cert, limits, &|leaf_prob, leaf_cert| {
+        assemble_sixth_power_leaf(leaf_prob, leaf_cert, &a_expr, d_l, &b_expr, d_r, limits)
+    })
+}

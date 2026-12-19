@@ -709,6 +709,148 @@ pub fn solve_bound(
     }
 }
 
+/// Propose up to 2 canonicalized candidate sharp constants `C*` for a `bound` task
+/// using feasible witnesses + multi-start numerical optimization + algebraic snapping
+/// (never trusted without an independent L0 `ProofCert`!).
+pub fn propose_bound_candidates(problem: &Problem) -> Vec<String> {
+    if problem.goal.lhs.has_transcendental() || problem.goal.rhs.has_transcendental() {
+        return vec![];
+    }
+    let is_ge = matches!(problem.goal.op, RelOp::Ge | RelOp::Gt);
+    let n = problem.variables.len();
+    let mut trial_points: Vec<Vec<BigRational>> = Vec::new();
+    let r = |num: i64, den: i64| BigRational::new(BigInt::from(num), BigInt::from(den));
+    let n_i = n.max(1) as i64;
+    for k in [1i64, 2, 3, 4, n_i, 2 * n_i] {
+        trial_points.push(vec![r(k, n_i); n]);
+    }
+    for (num, den) in [(1i64, 2i64), (3, 2), (2, 3), (3, 4), (1, 4)] {
+        trial_points.push(vec![r(num, den); n]);
+    }
+    for k in [0i64, -1, 1, 2, 3] {
+        trial_points.push(vec![r(k, 1); n]);
+    }
+    if n == 3 {
+        trial_points.push(vec![r(2, 1), r(1, 1), r(1, 1)]);
+        trial_points.push(vec![r(1, 1), r(2, 1), r(1, 1)]);
+        trial_points.push(vec![r(1, 1), r(1, 1), r(2, 1)]);
+    }
+    for c in [1i64, 2, 3, 4] {
+        if n >= 1 {
+            let mut p1 = vec![r(0, 1); n];
+            p1[0] = r(c, 1);
+            trial_points.push(p1);
+        }
+        if n >= 2 {
+            let mut p2 = vec![r(0, 1); n];
+            p2[0] = r(c, 2);
+            p2[1] = r(c, 2);
+            trial_points.push(p2);
+            let mut p3 = vec![r(0, 1); n];
+            p3[0] = r(c, 1);
+            p3[1] = r(c, 1);
+            trial_points.push(p3);
+        }
+    }
+
+    type BoundCand = (Expr, f64, bool);
+    let mut candidates: Vec<BoundCand> = Vec::new();
+    let push_cand = |cands: &mut Vec<BoundCand>, expr: Expr, val: f64, has_witness: bool| {
+        if !val.is_finite() {
+            return;
+        }
+        if let Some(existing) = cands.iter_mut().find(|(_, ev, _)| (*ev - val).abs() < 1e-7) {
+            if !existing.2 && has_witness {
+                existing.2 = true;
+            }
+            if !matches!(existing.0, Expr::Num(_)) && matches!(expr, Expr::Num(_)) {
+                existing.0 = expr;
+            }
+            return;
+        }
+        cands.push((expr, val, has_witness));
+    };
+
+    for raw in trial_points {
+        let pt: BTreeMap<String, BigRational> =
+            problem.variables.iter().cloned().zip(raw).collect();
+        let feasible = problem.assumptions.iter().all(|a| {
+            let (Ok(lv), Ok(rv)) = (a.lhs.eval_rational(&pt), a.rhs.eval_rational(&pt)) else {
+                return false;
+            };
+            match a.op {
+                RelOp::Eq => lv == rv,
+                RelOp::Ge => lv >= rv,
+                RelOp::Gt => lv > rv,
+                RelOp::Le => lv <= rv,
+                RelOp::Lt => lv < rv,
+                RelOp::Ne => lv != rv,
+            }
+        });
+        if !feasible {
+            continue;
+        }
+        if let Ok(c_val) = problem.goal.lhs.eval_rational(&pt)
+            && let Some(cf) = c_val.to_f64()
+        {
+            push_cand(&mut candidates, Expr::Num(c_val), cf, true);
+        } else {
+            let pt_f64: Option<BTreeMap<String, f64>> = pt
+                .iter()
+                .map(|(k, v)| v.to_f64().map(|vf| (k.clone(), vf)))
+                .collect();
+            if let Some(env_f64) = pt_f64
+                && let Some(val_f64) = problem.goal.lhs.eval_f64(&env_f64)
+            {
+                for expr_c in snap_algebraic_constants(val_f64) {
+                    if let Some(cf) = expr_c.eval_f64(&BTreeMap::new()) {
+                        push_cand(&mut candidates, expr_c, cf, true);
+                    }
+                }
+            }
+        }
+    }
+
+    let num_opt = numerical_opt_bound(problem, is_ge);
+    if let Some(opt_v) = num_opt {
+        for expr_c in snap_algebraic_constants(opt_v) {
+            if let Some(cf) = expr_c.eval_f64(&BTreeMap::new()) {
+                push_cand(&mut candidates, expr_c, cf, false);
+            }
+        }
+    }
+    if is_ge {
+        candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+    } else {
+        candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+    }
+    candidates.truncate(2);
+
+    let mut out = Vec::new();
+    for (cand_expr, cf, has_witness) in candidates {
+        if !has_witness && let Some(opt_v) = num_opt {
+            let is_loose = if is_ge {
+                cf < opt_v - 1e-3
+            } else {
+                cf > opt_v + 1e-3
+            };
+            if is_loose {
+                continue;
+            }
+        }
+        let canon = expr::parse(&cand_expr.to_string())
+            .ok()
+            .map(|e| {
+                e.eval_rational(&BTreeMap::new())
+                    .map(Expr::Num)
+                    .unwrap_or(e)
+            })
+            .unwrap_or(cand_expr);
+        out.push(canon.to_string());
+    }
+    out
+}
+
 /// Fast numerical check for whether equality `lhs == rhs` is attained (or nearly attained,
 /// including at irrational points like `1/sqrt(3)`) on the feasible domain, so `solve_relation`
 /// does not waste seconds trying to prove an impossible strict `>` or `<`!

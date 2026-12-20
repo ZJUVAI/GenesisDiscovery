@@ -118,8 +118,10 @@ All results below are measured on local hardware with zero external APIs. Every 
 | `Qwen3.5-27B` + Minimal `StepEnv` | 187/200 | 200 (100.0%) | 453 (34.85%, +13) | 206 (41.2%, +2) | 174 (34.8%, +2) | 20.39s / 34.10s / 35.17s | **0%** | 100% |
 | **Ours (`Qwen3.5-2B` SFT v2 + Minimal `StepEnv`)** | 6/200 | 200 (100.0%) | 452 (34.77%, +12) | 213 (42.6%, +9) | 175 (35.0%, +3) | 1.83s / 2.93s / 3.65s | **0%** | 100% |
 | Ablation: `Qwen3.5-2B` SFT v2 (No CE) | 6/200 | 200 (100.0%) | 454 (34.92%, +14) | 210 (42.0%, +6) | 174 (34.8%, +2) | 1.76s / 2.73s / 3.49s | **0%** | 100% |
-| **Ours (`Qwen3.5-2B` SFT v3 + Minimal `StepEnv`)** | 72/200 | 200 (100.0%) | 449 (34.54%, +9) | **218 (43.6%, +14)** | 175 (35.0%, +3) | 3.64s / 5.65s / 6.52s | **0%** | 100% |
+| **Ours (`Qwen3.5-2B` SFT v3 + Minimal `StepEnv`)** | 72/200 | 200 (100.0%) | 449 (34.54%, +9) | 218 (43.6%, +14) | 175 (35.0%, +3) | 3.64s / 5.65s / 6.52s | **0%** | 100% |
 | Ablation: `Qwen3.5-2B` SFT v3 (No CE) | 7/200 | 200 (100.0%) | 447 (34.38%, +7) | 216 (43.2%, +12) | 174 (34.8%, +2) | 2.91s / 4.95s / 5.94s | **0%** | 100% |
+| Heuristic Search (8-action) + Minimal `StepEnv` | — | — | 882 (67.85%, +442) | — | — | — | **0%** | 100% |
+| **Ours (`Qwen3.5-2B` SFT v4, 8-act + v5 Wrap, Minimal)** | 73/200 | 200 (100.0%) | **587 (45.15%, +147)** | **239 (47.8%, +35)** | **225 (45.0%, +53)** | 6.59s / 6.04s / 7.86s | **0%** | 100% |
 
 ### Table 1B: Full Symbolic Engine (`BaselineStrategy` Leaf)
 
@@ -132,6 +134,7 @@ All results below are measured on local hardware with zero external APIs. Every 
 | `Qwen3.5-2B` SFT v1 + Full `StepEnv` | 7/200 | 200 (100.0%) | 1,047 (80.54%, +0) | 301 (60.2%, +3) | 249 (49.8%, +1) | 3.99s / 4.38s / 3.51s | **0%** | 100% |
 | Ablation: `Qwen3.5-2B` SFT v1 (No CE) | 8/200 | 200 (100.0%) | 1,047 (80.54%, +0) | 301 (60.2%, +3) | 248 (49.6%, +0) | 3.88s / 3.83s / 3.87s | **0%** | 100% |
 | **Ours (`Qwen3.5-2B` SFT v2 + Full `StepEnv`)** | 6/200 | 200 (100.0%) | 1,049 (80.69%, +2) | 301 (60.2%, +3) | 248 (49.6%, +0) | 4.83s / 5.01s / 4.06s | **0%** | 100% |
-| **Ours (`Qwen3.5-2B` SFT v3 + Full `StepEnv`)** | 74/200 | 200 (100.0%) | 1,049 (80.69%, +2) | **302 (60.4%, +4)** | 249 (49.8%, +1) | 8.12s / 8.05s / 7.48s | **0%** | 100% |
+| **Ours (`Qwen3.5-2B` SFT v3 + Full `StepEnv`)** | 74/200 | 200 (100.0%) | 1,049 (80.69%, +2) | 302 (60.4%, +4) | 249 (49.8%, +1) | 8.12s / 8.05s / 7.48s | **0%** | 100% |
+| **Ours (`Qwen3.5-2B` SFT v4, 8-act + v5 Wrap, Full)** | 71/200 | 200 (100.0%) | 1,049 (80.69%, +2) | **302 (60.4%, +4)** | **250 (50.0%, +2)** | 8.08s / 6.74s / 8.67s | **0%** | 100% |
 
 *\*Note: `benchmarks/suite4_olympiad_solution.jsonl.gz` contains 298 proved + 2 disproved items (300 total verified records; `eval_all.py` counts proved items separately).*

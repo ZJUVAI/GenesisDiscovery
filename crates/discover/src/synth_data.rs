@@ -1,33 +1,30 @@
-//! Leak-free pure-correct-trajectory synthetic data generator (`bench synth-data`).
+//! AlphaGeometry-style Forward Algebraic Wrapping + Traceback data generator (`bench synth-data`, v5).
 //!
-//! Architecture (v4 — Zero CoT, Zero Error Demonstrations, Two-Gate Hard Filtering):
-//! - **Pipeline A (~55%, Reverse Construction — Parameterized Actions)**:
-//!   1. `term_bound`: `SumBound { kind: "term_bound", bound: Some(...) }` via exact expanded-polynomial
-//!      construction (`N = B*D + SOS`, 3-var & 4-var constrained & homogeneous).
-//!   2. `cauchy_weighted`: `CauchyHolder { kind: "titu" | "recip_radical_holder", weights: Some([...]) }`
-//!      with non-uniform polynomial weights (3-var & 4-var).
-//!   3. `case_split`: `CaseSplit { expr }` covering 3-var & 4-var `abs(E)` elimination (incl. quadratic
-//!      `abs(p*a*b - q*c*d)`) and pigeonhole sign splits.
-//!   4. `insert_bridge`: `InsertBridge { expr }` crossing mixed radical+polynomial (stumps Baseline!)
-//!      and 3-var/4-var rational-to-symmetric barriers.
-//!   5. `add_lemma`: `AddLemma { lemma }` proving auxiliary structural inequalities first.
-//!   6. `homogenize_select`: `Homogenize { expr: Some(...) }` with multi-constraint selection.
-//!
-//! - **Pipeline B (~45%, Multi-Step Parameterless Expert Search — Depth 1..3)**:
-//!   Generates diverse tight random inequalities across 8 algebraic archetypes (triangle Ravi,
-//!   reciprocal-sum, product-one, radicals/cube-roots, even-power, linear-shift, cyclic-rational,
-//!   multiplicative/symmetric), then runs bounded pure-L0 multi-step search (`minimal_leaf: true`)
-//!   to extract shortest verified proof chains `(state_0 -> act_0), ..., (state_{d-1} -> act_{d-1})`.
-//!
-//! Hard Filters & Guarantees:
-//! - **Gate 1 (100% enforced)**: every root problem MUST fail `MinimalLeafStrategy` (0-step).
-//! - **Gate 2 (measured & audited)**: independent parallel `BaselineStrategy` audit on sampled
-//!   root problems reports exact `baseline_rejected_roots / baseline_audited_roots`.
-//! - **Zero leakage**: canonical AST dedup against all `benchmarks/suite*.jsonl` (0 collisions).
-//! - **0% false proofs**: 100% `verify::verify_proof` audit on sampled root `ProofCert`s.
+//! Architecture:
+//! 1. **Random Compositional Seeds (Layer 0)**: dynamically assemble tight 2..4-variable base
+//!    inequalities (random SOS sums, Motzkin/AM-GM/Schur kernels, random Titu/Cauchy fractions,
+//!    weighted radical/Holder kernels, constrained convex/product kernels) with zero benchmark access.
+//! 2. **Multi-Layer Forward Algebraic Wrapping (Layers 1..3)**: randomly stack 1..3 composable
+//!    algebraic disguises onto the seed while recording each exact inverse `StepAction`:
+//!    - `WrapBridge` (`InsertBridge`): add random auxiliary `A >= B`, erase intermediate `M`
+//!    - `WrapTermBound` (`SumBound(term_bound)`): replace cyclic sum `sum B_i` with expanded `sum (B_i*D_i + SOS_i)/D_i`
+//!    - `WrapCaseSplitAbs` (`CaseSplit`): inject `W*abs(E)` against `W*E` for random sign-changing `E`
+//!    - `WrapEvenPower` (`Substitute(even_power)`): substitute `x_i <- x_i^2` (doubling degree -> non-SOS!)
+//!    - `WrapLinearShift` (`Substitute(linear_shift)`): substitute `x_i <- x_i - k` under `x_i >= k`
+//!    - `WrapRavi` (`Substitute(ravi)`): substitute `a <- b+c-a, ...` under triangle constraints
+//!    - `WrapRecip` (`Substitute(recip)`): substitute `x_i <- 1/x_i` under reciprocal-sum constraints
+//!    - `WrapDeHomogenize` (`Homogenize(expr)`): disguise homogeneous goal via equality constraint
+//! 3. **Traceback & Pure-L0 Replay**: reverse the wrapper stack, replay every step through `StepEnv`
+//!    (`minimal_leaf: true`), compose and independently verify the full root `ProofCert` via `verify::verify_proof`.
+//! 4. **Hard Quality Guarantees**:
+//!    - Gate 1 (100% enforced): every root problem MUST fail `MinimalLeafStrategy` (0-step).
+//!    - Gate 2 (audited): independent parallel `BaselineStrategy` audit on sampled roots.
+//!    - AST-cleaned formatting (zero `1*(`, zero `0*(`), randomized `>=`/`<=` directions & assumption order.
+//!    - Zero leakage (canonical AST dedup against `benchmarks/suite*.jsonl`, 0 collisions).
 
 use expr::{Expr, Poly, PolyLimits, RelOp, Relation, parse, parse_relation};
 use num_rational::BigRational;
+use num_traits::{One, Zero};
 use prover::step_env::{StepAction, StepProblem, StepRequest, handle_step_request};
 use prover::{BaselineStrategy, MinimalLeafStrategy, ProverConfig, SolveOutcome, Strategy};
 use rayon::prelude::*;
@@ -94,12 +91,13 @@ pub struct SynthStats {
     pub minimal_rejected_roots: usize,
     pub baseline_audited_roots: usize,
     pub baseline_rejected_roots: usize,
+    pub unique_skeletons: usize,
     pub by_action: BTreeMap<String, usize>,
     pub by_family: BTreeMap<String, usize>,
     pub by_depth: BTreeMap<usize, usize>,
 }
 
-/// Deterministic xorshift64* PRNG (zero external crate dependency).
+/// Deterministic xorshift64* PRNG.
 #[derive(Clone)]
 struct Rng(u64);
 
@@ -133,11 +131,134 @@ impl Rng {
     fn chance(&mut self, num: u64, den: u64) -> bool {
         (self.next_u64() % den) < num
     }
+    fn shuffle<T>(&mut self, slice: &mut [T]) {
+        for i in (1..slice.len()).rev() {
+            let j = (self.next_u64() as usize) % (i + 1);
+            slice.swap(i, j);
+        }
+    }
+}
+
+fn clean_ast(e: &Expr) -> Expr {
+    match e {
+        Expr::Add(a, b) => {
+            let ca = clean_ast(a);
+            let cb = clean_ast(b);
+            if matches!(&ca, Expr::Num(r) if r.is_zero()) {
+                cb
+            } else if matches!(&cb, Expr::Num(r) if r.is_zero()) {
+                ca
+            } else {
+                Expr::mk_add(ca, cb)
+            }
+        }
+        Expr::Sub(a, b) => {
+            let ca = clean_ast(a);
+            let cb = clean_ast(b);
+            if matches!(&cb, Expr::Num(r) if r.is_zero()) {
+                ca
+            } else {
+                Expr::mk_sub(ca, cb)
+            }
+        }
+        Expr::Mul(a, b) => {
+            let ca = clean_ast(a);
+            let cb = clean_ast(b);
+            if matches!(&ca, Expr::Num(r) if r.is_zero())
+                || matches!(&cb, Expr::Num(r) if r.is_zero())
+            {
+                Expr::int(0)
+            } else if matches!(&ca, Expr::Num(r) if r.is_one()) {
+                cb
+            } else if matches!(&cb, Expr::Num(r) if r.is_one()) {
+                ca
+            } else {
+                Expr::mk_mul(ca, cb)
+            }
+        }
+        Expr::Div(a, b) => {
+            let ca = clean_ast(a);
+            let cb = clean_ast(b);
+            if matches!(&cb, Expr::Num(r) if r.is_one()) {
+                ca
+            } else {
+                Expr::mk_div(ca, cb)
+            }
+        }
+        Expr::Neg(a) => {
+            let ca = clean_ast(a);
+            if matches!(&ca, Expr::Num(r) if r.is_zero()) {
+                Expr::int(0)
+            } else {
+                Expr::mk_neg(ca)
+            }
+        }
+        Expr::Pow(a, k) => {
+            let ca = clean_ast(a);
+            let ck = clean_ast(k);
+            if matches!(&ck, Expr::Num(r) if r.is_one()) {
+                ca
+            } else if matches!(&ck, Expr::Num(r) if r.is_zero()) {
+                Expr::int(1)
+            } else if let (Expr::Pow(inner, m), Expr::Num(n)) = (&ca, &ck)
+                && let Expr::Num(mv) = m.as_ref()
+            {
+                Expr::mk_pow((**inner).clone(), Expr::Num(mv * n))
+            } else {
+                Expr::mk_pow(ca, ck)
+            }
+        }
+        Expr::Call(name, args) => Expr::Call(name.clone(), args.iter().map(clean_ast).collect()),
+        Expr::Var(_) | Expr::Num(_) => e.clone(),
+    }
+}
+
+fn clean_goal_str(goal: &str) -> Option<String> {
+    let rel = parse_relation(goal).ok()?;
+    Some(
+        Relation {
+            lhs: clean_ast(&rel.lhs),
+            op: rel.op,
+            rhs: clean_ast(&rel.rhs),
+        }
+        .to_string(),
+    )
+}
+
+fn clean_problem(rng: &mut Rng, sp: StepProblem, allow_flip: bool) -> Option<StepProblem> {
+    let mut assums: Vec<String> = sp
+        .assumptions
+        .iter()
+        .map(|a| clean_goal_str(a).unwrap_or_else(|| a.clone()))
+        .collect();
+    if rng.chance(1, 2) {
+        rng.shuffle(&mut assums);
+    }
+    let rel = parse_relation(&sp.goal).ok()?;
+    let lhs = clean_ast(&rel.lhs);
+    let rhs = clean_ast(&rel.rhs);
+    let (op, l, r) = if allow_flip && rng.chance(1, 3) {
+        match rel.op {
+            RelOp::Ge => (RelOp::Le, rhs, lhs),
+            RelOp::Le => (RelOp::Ge, rhs, lhs),
+            RelOp::Gt => (RelOp::Lt, rhs, lhs),
+            RelOp::Lt => (RelOp::Gt, rhs, lhs),
+            other => (other, lhs, rhs),
+        }
+    } else {
+        (rel.op, lhs, rhs)
+    };
+    Some(StepProblem {
+        variables: sp.variables,
+        assumptions: assums,
+        goal: Relation { lhs: l, op, rhs: r }.to_string(),
+        bound_constant: sp.bound_constant,
+    })
 }
 
 fn normalize_rel_str(rel: &Relation, rename: &BTreeMap<String, Expr>) -> String {
-    let lhs = rel.lhs.substitute(rename);
-    let rhs = rel.rhs.substitute(rename);
+    let lhs = clean_ast(&rel.lhs.substitute(rename));
+    let rhs = clean_ast(&rel.rhs.substitute(rename));
     let (op, l, r) = match rel.op {
         RelOp::Le => (RelOp::Ge, rhs, lhs),
         RelOp::Lt => (RelOp::Gt, rhs, lhs),
@@ -146,7 +267,7 @@ fn normalize_rel_str(rel: &Relation, rename: &BTreeMap<String, Expr>) -> String 
     format!("{l} {op} {r}")
 }
 
-/// Compute an alpha-renamed, assumption-sorted canonical AST fingerprint for zero-leakage dedup.
+/// Alpha-renamed, assumption-sorted canonical AST fingerprint for zero-leakage dedup.
 pub fn canonical_problem_key(vars: &[String], assumptions: &[String], goal: &str) -> String {
     let mut rename = BTreeMap::new();
     for (i, v) in vars.iter().enumerate() {
@@ -170,6 +291,31 @@ pub fn canonical_problem_key(vars: &[String], assumptions: &[String], goal: &str
         norm_assums.join(";"),
         norm_goal
     )
+}
+
+fn skeleton_key(vars: &[String], goal: &str) -> String {
+    let mut rename = BTreeMap::new();
+    for (i, v) in vars.iter().enumerate() {
+        rename.insert(v.clone(), Expr::var(format!("v{i}")));
+    }
+    let norm = match parse_relation(goal) {
+        Ok(r) => normalize_rel_str(&r, &rename),
+        Err(_) => goal.to_string(),
+    };
+    let mut out = String::with_capacity(norm.len());
+    let mut in_digits = false;
+    for ch in norm.chars() {
+        if ch.is_ascii_digit() {
+            if !in_digits {
+                out.push('N');
+                in_digits = true;
+            }
+        } else {
+            in_digits = false;
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Load canonical fingerprints of all benchmark inequality suites (`suite0..5`, excluding `suite3`).
@@ -241,7 +387,6 @@ fn format_problem_prompt(p: &StepProblem) -> String {
     )
 }
 
-/// Convert one verified `SynthTrace` into exactly one clean single-turn `SftSample` (zero CoT, zero error demos).
 pub fn trace_to_sft_sample(t: &SynthTrace) -> SftSample {
     let act_json = serde_json::to_string(&t.action).unwrap_or_default();
     SftSample {
@@ -358,9 +503,14 @@ fn compose_step(
 }
 
 fn pick_vars(rng: &mut Rng, n: usize) -> Vec<String> {
-    const SETS3: [&[&str]; 3] = [&["a", "b", "c"], &["x", "y", "z"], &["p", "q", "r"]];
-    const SETS4: [&[&str]; 2] = [&["a", "b", "c", "d"], &["x", "y", "z", "w"]];
     const SETS2: [&[&str]; 3] = [&["a", "b"], &["x", "y"], &["u", "v"]];
+    const SETS3: [&[&str]; 4] = [
+        &["a", "b", "c"],
+        &["x", "y", "z"],
+        &["p", "q", "r"],
+        &["u", "v", "w"],
+    ];
+    const SETS4: [&[&str]; 2] = [&["a", "b", "c", "d"], &["x", "y", "z", "w"]];
     match n {
         2 => rng.pick(&SETS2).iter().map(|s| (*s).to_string()).collect(),
         3 => rng.pick(&SETS3).iter().map(|s| (*s).to_string()).collect(),
@@ -377,27 +527,47 @@ fn fmt_rat(r: &BigRational) -> String {
     if r.denom() == &1.into() {
         format!("{}", r.numer())
     } else {
-        format!("({})/({})", r.numer(), r.denom())
+        format!("{}/{}", r.numer(), r.denom())
     }
 }
 
-fn cyclic_sum_str(term_expr: &Expr, vars: &[String]) -> String {
+fn cyclic_sum_expr(term: &Expr, vars: &[String]) -> Expr {
     let n = vars.len();
-    let mut parts = Vec::with_capacity(n);
+    let mut acc: Option<Expr> = None;
     for shift in 0..n {
         let mut sub = BTreeMap::new();
         for i in 0..n {
             sub.insert(vars[i].clone(), Expr::var(&vars[(i + shift) % n]));
         }
-        parts.push(format!("({})", term_expr.substitute(&sub)));
+        let t = clean_ast(&term.substitute(&sub));
+        acc = Some(match acc {
+            None => t,
+            Some(prev) => Expr::mk_add(prev, t),
+        });
     }
-    parts.join(" + ")
+    acc.unwrap_or_else(|| Expr::int(0))
 }
 
-fn close_subgoal_in_one_step(
-    sp: &StepProblem,
-    limits: PolyLimits,
-) -> Option<(Option<(StepAction, ProofCert)>, ProofCert)> {
+fn subst_vars_expr(e: &Expr, map: &BTreeMap<String, Expr>) -> Expr {
+    clean_ast(&e.substitute(map))
+}
+
+/// Algebraically expand a pure polynomial expression (if <= 24 monomials) so wrapper
+/// disguises (`(x - k)^2`, `L + A`, `R + W*E`) merge naturally with zero syntactic giveaways.
+fn expand_if_poly(e: &Expr, limits: PolyLimits) -> Expr {
+    let s = e.to_string();
+    if e.has_radicals() || s.contains('/') || s.contains("abs(") {
+        return clean_ast(e);
+    }
+    if let Ok(p) = Poly::from_expr(e, limits)
+        && p.terms().len() <= 36
+    {
+        return clean_ast(&p.to_expr());
+    }
+    clean_ast(e)
+}
+
+fn try_close_leaf(sp: &StepProblem, limits: PolyLimits) -> Option<(Option<StepAction>, ProofCert)> {
     if let Ok(prob) = sp.to_problem()
         && let SolveOutcome::Proved(cert) = MinimalLeafStrategy.solve(&prob, &minimal_cfg())
         && verify_proof(&prob, &cert, limits).is_ok()
@@ -420,13 +590,25 @@ fn close_subgoal_in_one_step(
             kind: "radical_cauchy".to_string(),
             weights: None,
         });
+        cands.push(StepAction::CauchyHolder {
+            kind: "recip_radical_holder".to_string(),
+            weights: None,
+        });
     }
     if has_eq {
         cands.push(StepAction::Homogenize { expr: None });
+        cands.push(StepAction::SumBound {
+            kind: "tangent".to_string(),
+            bound: None,
+        });
     }
     if goal.contains('/') && !goal.contains("sqrt(") {
         cands.push(StepAction::CauchyHolder {
             kind: "titu".to_string(),
+            weights: None,
+        });
+        cands.push(StepAction::CauchyHolder {
+            kind: "complement_titu".to_string(),
             weights: None,
         });
     }
@@ -448,10 +630,67 @@ fn close_subgoal_in_one_step(
             && resp.status == "solved"
             && let Some(cert) = resp.cert
         {
-            return Some((Some((act, cert.clone())), cert));
+            return Some((Some(act), cert));
         }
     }
     None
+}
+
+/// Replay a planned inverse action stack `[act_0, act_1, ...]` top-down through `StepEnv`
+/// (`minimal_leaf: true`), closing any auxiliary branches in <= 1 step, and returning the
+/// composed L0-verified `ProofCert` plus every `(state, action)` step along the proof tree!
+fn replay_action_stack(
+    sp: &StepProblem,
+    stack: &[StepAction],
+    limits: PolyLimits,
+) -> Option<(ProofCert, Vec<(StepProblem, StepAction)>)> {
+    if stack.is_empty() {
+        let (opt_act, cert) = try_close_leaf(sp, limits)?;
+        let steps = opt_act.map(|a| vec![(sp.clone(), a)]).unwrap_or_default();
+        return Some((cert, steps));
+    }
+    let act = &stack[0];
+    let rest = &stack[1..];
+    let resp = step_minimal(sp, act.clone(), 64);
+    if !resp.ok {
+        return None;
+    }
+    if resp.status == "solved" {
+        return Some((resp.cert?, vec![(sp.clone(), act.clone())]));
+    }
+    if resp.status != "subgoals" || resp.subgoals.is_empty() {
+        return None;
+    }
+
+    let mut child_certs = Vec::with_capacity(resp.subgoals.len());
+    let mut all_steps = vec![(sp.clone(), act.clone())];
+
+    for (i, sg) in resp.subgoals.iter().enumerate() {
+        if resp.subgoal_solved.get(i).copied().unwrap_or(false)
+            && let Some(Some(c)) = resp.subgoal_certs.get(i)
+        {
+            child_certs.push(c.clone());
+            continue;
+        }
+        // Try continuing the planned inverse stack on this subgoal first; if it doesn't apply
+        // (e.g., the auxiliary branch of InsertBridge or CaseSplit), close it directly as a leaf!
+        if !rest.is_empty()
+            && let Some((c, mut sub_steps)) = replay_action_stack(sg, rest, limits)
+        {
+            child_certs.push(c);
+            all_steps.append(&mut sub_steps);
+        } else if let Some((opt_a, c)) = try_close_leaf(sg, limits) {
+            child_certs.push(c);
+            if let Some(a2) = opt_a {
+                all_steps.push((sg.clone(), a2));
+            }
+        } else {
+            return None;
+        }
+    }
+
+    let composed = compose_step(sp, act.clone(), child_certs)?;
+    Some((composed, all_steps))
 }
 
 struct GeneratedChain {
@@ -463,1069 +702,1174 @@ struct GeneratedChain {
 }
 
 // ===========================================================================
-// Pipeline A: Reverse Construction — Parameterized Actions (~55%)
+// AlphaGeometry-style Layer 0: Compositional Random Seeds
 // ===========================================================================
 
-/// A1: `SumBound(term_bound, bound=...)` via EXACT expanded-polynomial construction:
-/// `N = B * D + c1*(x0 - x1)^2 + c2*(x0 - s)^2` (expanded so no factoring hint leaks!).
-fn gen_a1_term_bound(rng: &mut Rng, limits: PolyLimits) -> Option<GeneratedChain> {
-    let variant = rng.range(0, 3);
-    let n = if variant == 0 || rng.chance(1, 2) {
-        4
+#[derive(Clone)]
+struct SeedState {
+    vars: Vec<String>,
+    assumptions: Vec<String>,
+    lhs: Expr,
+    rhs: Expr,
+    /// True if all assumptions are pure positivity (`v > 0` or `v >= 0`) with no equality constraint.
+    unconstrained_pos: bool,
+    /// True if `lhs >= rhs` is homogeneous.
+    is_homogeneous: bool,
+    /// True once an `abs(...)` wrapper has been applied (cap at 1 per problem -> no fake depth=8!).
+    has_abs: bool,
+    /// Optional equality constraint `S(x) = C` if present.
+    eq_constraint: Option<String>,
+    /// Optional base hint action if the seed itself needs 1 step (e.g. `titu`, `buffalo`, `radical_cauchy`).
+    base_actions: Vec<StepAction>,
+}
+
+/// Build a random positive polynomial in `vars` of degree 1 or 2.
+fn random_pos_poly(rng: &mut Rng, vars: &[String], deg: u32) -> Expr {
+    let n = vars.len();
+    let mut terms: Vec<Expr> = Vec::new();
+    if deg == 1 {
+        for v in vars {
+            if rng.chance(2, 3) || terms.is_empty() {
+                let c = rng.range(1, 7);
+                terms.push(clean_ast(&Expr::mk_mul(Expr::int(c), Expr::var(v))));
+            }
+        }
     } else {
-        3
-    };
-    let vars = pick_vars(rng, n);
+        for i in 0..n {
+            if rng.chance(2, 3) || terms.is_empty() {
+                let c = rng.range(1, 6);
+                let sq = Expr::mk_pow(Expr::var(&vars[i]), Expr::int(2));
+                terms.push(clean_ast(&Expr::mk_mul(Expr::int(c), sq)));
+            }
+            if rng.chance(1, 2) {
+                let c = rng.range(1, 5);
+                let prod = Expr::mk_mul(Expr::var(&vars[i]), Expr::var(&vars[(i + 1) % n]));
+                terms.push(clean_ast(&Expr::mk_mul(Expr::int(c), prod)));
+            }
+        }
+    }
+    terms
+        .into_iter()
+        .reduce(Expr::mk_add)
+        .unwrap_or_else(|| Expr::var(&vars[0]))
+}
+
+/// Build a random auxiliary true inequality `A >= B` (used by `WrapBridge`) in `vars`!
+fn random_aux_inequality(rng: &mut Rng, vars: &[String]) -> Option<(Expr, Expr)> {
+    let n = vars.len();
     let x0 = &vars[0];
     let x1 = &vars[1];
     let x2 = &vars[2 % n];
-
-    let p = rng.range(1, 10);
-    let q = rng.range(1, 10);
-    let r = rng.range(1, 9);
-    let c1 = rng.range(1, 9);
-    let c2 = rng.range(0, 7);
-
-    let (assums, term_expr, bound_str, rhs_str) = if variant == 0 {
-        // 4-var constrained quadratic term bound (`N/D >= p*a^2` under `sum x_i = n*s`)
-        let s = rng.range(1, 5);
-        let mut asms = pos_assums(&vars, true);
-        asms.push(format!("{} = {}", vars.join(" + "), (n as i64) * s));
-        let b_expr = parse(&format!("{p}*{x0}^2")).ok()?;
-        let d_expr = parse(&format!("{x0}^2 + {q}*{x1} + {r}")).ok()?;
-        let margin = parse(&format!("{c1}*({x0} - {x1})^2 + {c2}*({x0} - {s})^2")).ok()?;
-        let n_poly = Poly::from_expr(
-            &Expr::mk_add(Expr::mk_mul(b_expr, d_expr.clone()), margin),
-            limits,
-        )
-        .ok()?;
-        let term = Expr::mk_div(n_poly.to_expr(), d_expr);
-        let rhs = format!("{}", (n as i64) * p * s * s);
-        (asms, term, format!("{p}*{x0}^2"), rhs)
-    } else if variant == 1 {
-        // 3-var / 4-var homogeneous quadratic term bound (`N/D >= p*a^2`, RHS = `p*sum x_i*x_{i+1}`)
-        let asms = pos_assums(&vars, true);
-        let b_expr = parse(&format!("{p}*{x0}^2")).ok()?;
-        let d_expr = parse(&format!("{x0}^2 + {q}*{x1}^2 + {r}*{x1}*{x2}")).ok()?;
-        let margin = parse(&format!("{c1}*({x0}^2 - {x1}*{x2})^2")).ok()?;
-        let n_poly = Poly::from_expr(
-            &Expr::mk_add(Expr::mk_mul(b_expr, d_expr.clone()), margin),
-            limits,
-        )
-        .ok()?;
-        let term = Expr::mk_div(n_poly.to_expr(), d_expr);
-        let cyc_pairs: Vec<String> = (0..n)
-            .map(|i| format!("{}*{}", vars[i], vars[(i + 1) % n]))
-            .collect();
-        let rhs = format!("{p}*({})", cyc_pairs.join(" + "));
-        (asms, term, format!("{p}*{x0}^2"), rhs)
-    } else {
-        // 3-var / 4-var constrained linear-shifted term bound (`N/D >= p*a + q`)
-        let s = rng.range(1, 5);
-        let mut asms = pos_assums(&vars, true);
-        asms.push(format!("{} = {}", vars.join(" + "), (n as i64) * s));
-        let b_expr = parse(&format!("{p}*{x0} + {q}")).ok()?;
-        let d_expr = parse(&format!("{x0}^2 + {r}*{x1} + {}", rng.range(1, 8))).ok()?;
-        let margin = parse(&format!("{c1}*({x0} - {x1})^2 + {c2}*({x0} - {s})^2")).ok()?;
-        let n_poly = Poly::from_expr(
-            &Expr::mk_add(Expr::mk_mul(b_expr, d_expr.clone()), margin),
-            limits,
-        )
-        .ok()?;
-        let term = Expr::mk_div(n_poly.to_expr(), d_expr);
-        let rhs = format!("{}", (n as i64) * (p * s + q));
-        (asms, term, format!("{p}*{x0} + {q}"), rhs)
-    };
-
-    let lhs_str = cyclic_sum_str(&term_expr, &vars);
-    let sp = StepProblem {
-        variables: vars,
-        assumptions: assums,
-        goal: format!("{lhs_str} >= {rhs_str}"),
-        bound_constant: None,
-    };
-    if is_solved_by_minimal_leaf(&sp, limits) {
-        return None;
-    }
-    let act = StepAction::SumBound {
-        kind: "term_bound".to_string(),
-        bound: Some(bound_str),
-    };
-    let resp = step_minimal(&sp, act.clone(), 64);
-    if !resp.ok {
-        return None;
-    }
-    let (root_cert, extra_steps) = if resp.status == "solved" {
-        (resp.cert?, vec![])
-    } else if resp.status == "subgoals" && resp.subgoals.len() == 1 {
-        let sg = &resp.subgoals[0];
-        let (opt_step, child_cert) = close_subgoal_in_one_step(sg, limits)?;
-        let composed = compose_step(&sp, act.clone(), vec![child_cert])?;
-        let extra = opt_step
-            .map(|(a2, _)| vec![(sg.clone(), a2)])
-            .unwrap_or_default();
-        (composed, extra)
-    } else {
-        return None;
-    };
-    let mut steps = vec![(sp.clone(), act)];
-    steps.extend(extra_steps);
-    Some(GeneratedChain {
-        pipeline: "A_reverse",
-        family: "term_bound",
-        root_problem: sp,
-        root_cert,
-        steps,
-    })
-}
-
-/// A2: `CauchyHolder` with custom polynomial `weights` (3-var & 4-var weighted `titu`
-/// and 3-var weighted `recip_radical_holder`).
-fn gen_a2_cauchy_weighted(rng: &mut Rng, limits: PolyLimits) -> Option<GeneratedChain> {
-    if rng.chance(1, 2) {
-        let n = if rng.chance(1, 2) { 4 } else { 3 };
-        let vars = pick_vars(rng, n);
-        let p = rng.range(1, 12);
-        let q = rng.range(1, 12);
-        let rhs = BigRational::new(1.into(), (p + q).into());
-        let (a, b, c) = (&vars[0], &vars[1], &vars[2]);
-        let term = if rng.chance(1, 2) {
-            parse(&format!("{a}^3 / ({p}*{a}^2 + {q}*{b}*{c})")).ok()?
-        } else {
-            parse(&format!("{a}^3 / ({p}*{a}*{b} + {q}*{b}*{c})")).ok()?
-        };
-        let lhs_str = cyclic_sum_str(&term, &vars);
-        let sum_v = vars.join(" + ");
-        let sp = StepProblem {
-            variables: vars.clone(),
-            assumptions: pos_assums(&vars, true),
-            goal: format!("{lhs_str} >= ({sum_v}) * ({})", fmt_rat(&rhs)),
-            bound_constant: None,
-        };
-        if is_solved_by_minimal_leaf(&sp, limits) {
-            return None;
-        }
-        let act = StepAction::CauchyHolder {
-            kind: "titu".to_string(),
-            weights: Some(vars),
-        };
-        let resp = step_minimal(&sp, act.clone(), 64);
-        if !resp.ok {
-            return None;
-        }
-        let (root_cert, extra_steps) = if resp.status == "solved" {
-            (resp.cert?, vec![])
-        } else if resp.status == "subgoals" && resp.subgoals.len() == 1 {
-            let sg = &resp.subgoals[0];
-            let (opt_step, child_cert) = close_subgoal_in_one_step(sg, limits)?;
-            let composed = compose_step(&sp, act.clone(), vec![child_cert])?;
-            let extra = opt_step
-                .map(|(a2, _)| vec![(sg.clone(), a2)])
-                .unwrap_or_default();
-            (composed, extra)
-        } else {
-            return None;
-        };
-        let mut steps = vec![(sp.clone(), act)];
-        steps.extend(extra_steps);
-        Some(GeneratedChain {
-            pipeline: "A_reverse",
-            family: "cauchy_weighted",
-            root_problem: sp,
-            root_cert,
-            steps,
-        })
-    } else {
-        let vars = pick_vars(rng, 3);
-        let (a, b, c) = (&vars[0], &vars[1], &vars[2]);
-        let target = *rng.pick(&[4i64, 9, 16, 25, 36]);
-        let p = rng.range(1, (target - 1).min(12));
-        let r = rng.range(0, 4);
-        let q = target - p - 2 * r;
-        if q <= 0 {
-            return None;
-        }
-        let rhs_root = match target {
-            4 => "3/2",
-            9 => "1",
-            16 => "3/4",
-            25 => "3/5",
-            _ => "1/2",
-        };
-        let term = if r == 0 {
-            format!("{a} / sqrt({p}*{a}^2 + {q}*{b}*{c})")
-        } else {
-            format!("{a} / sqrt({p}*{a}^2 + {q}*{b}*{c} + {r}*({b}^2 + {c}^2))")
-        };
-        let term_e = parse(&term).ok()?;
-        let lhs_str = cyclic_sum_str(&term_e, &vars);
-        let sp = StepProblem {
-            variables: vars.clone(),
-            assumptions: pos_assums(&vars, true),
-            goal: format!("{lhs_str} >= {rhs_root}"),
-            bound_constant: None,
-        };
-        if is_solved_by_minimal_leaf(&sp, limits) {
-            return None;
-        }
-        let k = rng.range(1, 6);
-        let w_choices = vec![
-            vec![
-                format!("{a} + {b} + {c}"),
-                format!("{b} + {c} + {a}"),
-                format!("{c} + {a} + {b}"),
-            ],
-            vec![
-                format!("{k}*{a} + {b} + {c}"),
-                format!("{k}*{b} + {c} + {a}"),
-                format!("{k}*{c} + {a} + {b}"),
-            ],
-            vec![
-                format!("{a} + {k}*{b}"),
-                format!("{b} + {k}*{c}"),
-                format!("{c} + {k}*{a}"),
-            ],
-        ];
-        let weights = rng.pick(&w_choices).clone();
-        let act = StepAction::CauchyHolder {
-            kind: "recip_radical_holder".to_string(),
-            weights: Some(weights),
-        };
-        let resp = step_minimal(&sp, act.clone(), 64);
-        if !resp.ok {
-            return None;
-        }
-        let (root_cert, extra_steps) = if resp.status == "solved" {
-            (resp.cert?, vec![])
-        } else if resp.status == "subgoals" && resp.subgoals.len() == 1 {
-            let sg = &resp.subgoals[0];
-            let (opt_step, child_cert) = close_subgoal_in_one_step(sg, limits)?;
-            let composed = compose_step(&sp, act.clone(), vec![child_cert])?;
-            let extra = opt_step
-                .map(|(a2, _)| vec![(sg.clone(), a2)])
-                .unwrap_or_default();
-            (composed, extra)
-        } else {
-            return None;
-        };
-        let mut steps = vec![(sp.clone(), act)];
-        steps.extend(extra_steps);
-        Some(GeneratedChain {
-            pipeline: "A_reverse",
-            family: "cauchy_weighted",
-            root_problem: sp,
-            root_cert,
-            steps,
-        })
-    }
-}
-
-/// A3: `CaseSplit { expr }` — Motzkin + `abs(E)` (100% beyond Baseline, depth 3!),
-/// 3-var & 4-var `abs(E)` elimination, and pigeonhole sign splits.
-fn gen_a3_case_split(rng: &mut Rng, limits: PolyLimits) -> Option<GeneratedChain> {
-    let variant = rng.range(0, 4);
-    let (vars, assums, goal, split_expr) = if variant == 0 {
-        let vars = pick_vars(rng, 3);
-        let (a, b, c) = (&vars[0], &vars[1], &vars[2]);
-        let p = rng.range(1, 7);
-        let q = rng.range(1, 7);
-        let r = rng.range(1, 6);
-        let k = rng.range(1, 7);
-        let e = format!("{p}*{a} - {q}*{b}");
-        let goal = format!(
-            "{r}*({a}^4*{b}^2 + {a}^2*{b}^4 + {c}^6) + {k}*abs({e}) >= {}*{a}^2*{b}^2*{c}^2 + {k}*({e})",
-            3 * r
-        );
-        let asms = pos_assums(&vars, false);
-        (vars, asms, goal, e)
-    } else if variant == 1 {
-        let vars = pick_vars(rng, 4);
-        let (a, b, c, d) = (&vars[0], &vars[1], &vars[2], &vars[3]);
-        let p = rng.range(1, 9);
-        let q = rng.range(1, 9);
-        let k = rng.range(1, 7);
-        let e = format!("{p}*{a}*{b} - {q}*{c}*{d}");
-        let goal = format!(
-            "({a}^2 + {b}^2 + {c}^2 + {d}^2)^2 + {k}*({a} + {b})*abs({e}) >= 4*({a}*{b} + {c}*{d})^2 + {k}*({a} + {b})*({e})"
-        );
-        let asms = pos_assums(&vars, true);
-        (vars, asms, goal, e)
-    } else if variant == 2 {
-        let vars = pick_vars(rng, 3);
-        let (a, b, c) = (&vars[0], &vars[1], &vars[2]);
-        let p = rng.range(1, 12);
-        let q = rng.range(1, 12);
-        let k = rng.range(1, 9);
-        let e = format!("{p}*{a} - {q}*{b}");
-        let goal = format!(
-            "({p}*{a} + {q}*{b})^2 + {k}*{c}*abs({e}) >= 4*{p}*{q}*{a}*{b} + {k}*{c}*({e})"
-        );
-        let mut asms = pos_assums(&vars, true);
-        if rng.chance(1, 2) {
-            asms.push(format!("{a} + {b} + {c} = {}", rng.range(2, 9)));
-        }
-        (vars, asms, goal, e)
-    } else {
-        let vars = pick_vars(rng, 3);
-        let (a, b, c) = (&vars[0], &vars[1], &vars[2]);
-        let k = rng.range(1, 8);
-        let m = rng.range(1, 9);
-        let e = format!("({a} - {k})*({b} - {k})");
-        let goal = format!(
-            "({a} - {k})^2*({a} + {b}) + ({b} - {k})^2*({b} + {c}) + {m}*abs({e}) >= {m}*({e})"
-        );
-        let asms = pos_assums(&vars, true);
-        (vars, asms, goal, e)
-    };
-
-    let sp = StepProblem {
-        variables: vars,
-        assumptions: assums,
-        goal,
-        bound_constant: None,
-    };
-    if is_solved_by_minimal_leaf(&sp, limits) {
-        return None;
-    }
-    let act = StepAction::CaseSplit { expr: split_expr };
-    let resp = step_minimal(&sp, act.clone(), 64);
-    if !resp.ok {
-        return None;
-    }
-    let (root_cert, extra_steps) = if resp.status == "solved" {
-        (resp.cert?, vec![])
-    } else if resp.status == "subgoals" && resp.subgoals.len() == 2 {
-        let mut child_certs = Vec::with_capacity(2);
-        let mut extra = Vec::new();
-        for (i, sg) in resp.subgoals.iter().enumerate() {
-            if resp.subgoal_solved.get(i).copied().unwrap_or(false)
-                && let Some(Some(c)) = resp.subgoal_certs.get(i)
-            {
-                child_certs.push(c.clone());
-            } else if let Some((opt_step, c)) = close_subgoal_in_one_step(sg, limits) {
-                if let Some((a2, _)) = opt_step {
-                    extra.push((sg.clone(), a2));
-                }
-                child_certs.push(c);
-            } else {
-                let (c, stps) = search_multistep_minimal(sg, 2)?;
-                for pair in stps {
-                    extra.push(pair);
-                }
-                child_certs.push(c);
-            }
-        }
-        let composed = compose_step(&sp, act.clone(), child_certs)?;
-        (composed, extra)
-    } else {
-        return None;
-    };
-    let mut steps = vec![(sp.clone(), act)];
-    steps.extend(extra_steps);
-    Some(GeneratedChain {
-        pipeline: "A_reverse",
-        family: "case_split",
-        root_problem: sp,
-        root_cert,
-        steps,
-    })
-}
-
-/// A4: `InsertBridge { expr }` — non-SOS Motzkin + polynomial bridges
-/// (100% beyond `BaselineStrategy`, depth 3: `InsertBridge -> even_power -> buffalo`!).
-fn gen_a4_insert_bridge(rng: &mut Rng, limits: PolyLimits) -> Option<GeneratedChain> {
-    let vars = pick_vars(rng, 3);
-    let (a, b, c) = (&vars[0], &vars[1], &vars[2]);
-    let p = rng.range(1, 9);
-    let q = rng.range(1, 9);
-    let r = rng.range(1, 7);
-    let variant = rng.range(0, 3);
-
-    let (assums, goal, bridge) = if variant == 0 {
-        let l = format!("{p}*({a}^4*{b}^2 + {a}^2*{b}^4 + {c}^6) + {q}*({a}^2 + {b}^2 + {c}^2)");
-        let m = format!("{}*{a}^2*{b}^2*{c}^2 + {q}*({a}^2 + {b}^2 + {c}^2)", 3 * p);
-        let rhs = format!(
-            "{}*{a}^2*{b}^2*{c}^2 + {q}*({a}*{b} + {b}*{c} + {c}*{a})",
-            3 * p
-        );
-        (pos_assums(&vars, false), format!("{l} >= {rhs}"), m)
-    } else if variant == 1 {
-        let l = format!(
-            "{p}*({b}^4*{c}^2 + {b}^2*{c}^4 + {a}^6) + {q}*({a}^2 + {r}*{b}^2) + {r}*({b}^2 + {c}^2)"
-        );
-        let m = format!(
-            "{}*{a}^2*{b}^2*{c}^2 + {q}*({a}^2 + {r}*{b}^2) + {r}*({b}^2 + {c}^2)",
-            3 * p
-        );
-        let rhs = format!(
-            "{}*{a}^2*{b}^2*{c}^2 + {q}*(2*{a}*{b} + {}*{b}^2) + 2*{r}*{b}*{c}",
-            3 * p,
-            r - 1
-        );
-        (pos_assums(&vars, false), format!("{l} >= {rhs}"), m)
-    } else {
-        let s = rng.range(1, 5);
-        let mut asms = pos_assums(&vars, true);
-        asms.push(format!("{a} + {b} + {c} = {}", 3 * s));
-        let l = format!("{p}*({c}^4*{a}^2 + {c}^2*{a}^4 + {b}^6) + {q}*({a}^2 + {b}^2 + {c}^2)");
-        let m = format!("{}*{a}^2*{b}^2*{c}^2 + {q}*({a}^2 + {b}^2 + {c}^2)", 3 * p);
-        let rhs = format!("{}*{a}^2*{b}^2*{c}^2 + {}", 3 * p, 3 * q * s * s);
-        (asms, format!("{l} >= {rhs}"), m)
-    };
-
-    let sp = StepProblem {
-        variables: vars,
-        assumptions: assums,
-        goal,
-        bound_constant: None,
-    };
-    if is_solved_by_minimal_leaf(&sp, limits) {
-        return None;
-    }
-    let act = StepAction::InsertBridge { expr: bridge };
-    let resp = step_minimal(&sp, act.clone(), 64);
-    if !resp.ok {
-        return None;
-    }
-    let (root_cert, extra_steps) = if resp.status == "solved" {
-        (resp.cert?, vec![])
-    } else if resp.status == "subgoals" && resp.subgoals.len() == 2 {
-        let mut child_certs = Vec::with_capacity(2);
-        let mut extra = Vec::new();
-        for (i, sg) in resp.subgoals.iter().enumerate() {
-            if resp.subgoal_solved.get(i).copied().unwrap_or(false)
-                && let Some(Some(c)) = resp.subgoal_certs.get(i)
-            {
-                child_certs.push(c.clone());
-            } else if let Some((opt_step, c)) = close_subgoal_in_one_step(sg, limits) {
-                if let Some((a2, _)) = opt_step {
-                    extra.push((sg.clone(), a2));
-                }
-                child_certs.push(c);
-            } else {
-                let (c, stps) = search_multistep_minimal(sg, 2)?;
-                for pair in stps {
-                    extra.push(pair);
-                }
-                child_certs.push(c);
-            }
-        }
-        let composed = compose_step(&sp, act.clone(), child_certs)?;
-        (composed, extra)
-    } else {
-        return None;
-    };
-    let mut steps = vec![(sp.clone(), act)];
-    steps.extend(extra_steps);
-    Some(GeneratedChain {
-        pipeline: "A_reverse",
-        family: "insert_bridge",
-        root_problem: sp,
-        root_cert,
-        steps,
-    })
-}
-
-/// A5: `AddLemma { lemma }` — prove a degree-2 auxiliary inequality so a higher-degree
-/// polynomial goal closes in L0.
-fn gen_a5_add_lemma(rng: &mut Rng, limits: PolyLimits) -> Option<GeneratedChain> {
-    let vars = pick_vars(rng, 3);
-    let (a, b, c) = (&vars[0], &vars[1], &vars[2]);
-    let p = rng.range(1, 9);
-    let q = rng.range(1, 9);
-    let k = rng.range(1, 6);
-    let s = rng.range(1, 5);
-
-    let mut asms = pos_assums(&vars, true);
-    asms.push(format!("{a} + {b} + {c} = {}", 3 * s));
-    let lemma = format!("{a}^2 + {b}^2 + {c}^2 >= {}", 3 * s * s);
-    let goal = format!(
-        "{p}*({a}^2 + {b}^2 + {c}^2)^2 + {q}*({a}^2 + {b}^2 + {c}^2)*({a}*{b} + {b}*{c} + {c}*{a}) + {k}*({a} - {b})^2*({b} - {c})^2 >= {}*{p} + {}*{q}*({a}*{b} + {b}*{c} + {c}*{a})",
-        9 * s * s * s * s,
-        3 * s * s
-    );
-
-    let sp = StepProblem {
-        variables: vars,
-        assumptions: asms,
-        goal,
-        bound_constant: None,
-    };
-    if is_solved_by_minimal_leaf(&sp, limits) {
-        return None;
-    }
-    let act = StepAction::AddLemma { lemma };
-    let resp = step_minimal(&sp, act.clone(), 64);
-    if !resp.ok {
-        return None;
-    }
-    let (root_cert, extra_steps) = if resp.status == "solved" {
-        (resp.cert?, vec![])
-    } else if resp.status == "subgoals" && resp.subgoals.len() == 2 {
-        let mut child_certs = Vec::with_capacity(2);
-        let mut extra = Vec::new();
-        for (i, sg) in resp.subgoals.iter().enumerate() {
-            if resp.subgoal_solved.get(i).copied().unwrap_or(false)
-                && let Some(Some(c)) = resp.subgoal_certs.get(i)
-            {
-                child_certs.push(c.clone());
-            } else if let Some((opt_step, c)) = close_subgoal_in_one_step(sg, limits) {
-                if let Some((a2, _)) = opt_step {
-                    extra.push((sg.clone(), a2));
-                }
-                child_certs.push(c);
-            } else {
-                let (c, stps) = search_multistep_minimal(sg, 2)?;
-                for pair in stps {
-                    extra.push(pair);
-                }
-                child_certs.push(c);
-            }
-        }
-        let composed = compose_step(&sp, act.clone(), child_certs)?;
-        (composed, extra)
-    } else {
-        return None;
-    };
-    let mut steps = vec![(sp.clone(), act)];
-    steps.extend(extra_steps);
-    Some(GeneratedChain {
-        pipeline: "A_reverse",
-        family: "add_lemma",
-        root_problem: sp,
-        root_cert,
-        steps,
-    })
-}
-
-/// A6: `Homogenize { expr: Some(...) }` — multi-constraint selection on degree-5 constrained
-/// rationals (`Homogenize(expr) -> titu/buffalo`, depth 2!).
-fn gen_a6_homogenize_select(rng: &mut Rng, limits: PolyLimits) -> Option<GeneratedChain> {
-    let vars = pick_vars(rng, 3);
-    let (a, b, c) = (&vars[0], &vars[1], &vars[2]);
-    let s = rng.range(1, 6);
-    let p = rng.range(1, 9);
-    let q = rng.range(1, 9);
-    let r = rng.range(1, 9);
-
-    let eq_str = format!("{a} + {b} + {c} = {}", 3 * s);
-    let mut asms = pos_assums(&vars, true);
-    asms.push(format!("{a} + {b} + {c} > 0"));
-    asms.push(eq_str.clone());
-
-    let rhs = BigRational::new((3 * p * s).into(), (q + r).into());
-    let goal = format!(
-        "{p}*({a}^3/({q}*{b}^2 + {r}*{c}^2) + {b}^3/({q}*{c}^2 + {r}*{a}^2) + {c}^3/({q}*{a}^2 + {r}*{b}^2)) >= {}",
-        fmt_rat(&rhs)
-    );
-
-    let sp = StepProblem {
-        variables: vars,
-        assumptions: asms,
-        goal,
-        bound_constant: None,
-    };
-    if is_solved_by_minimal_leaf(&sp, limits) {
-        return None;
-    }
-    let act = StepAction::Homogenize { expr: Some(eq_str) };
-    let resp = step_minimal(&sp, act.clone(), 64);
-    if !resp.ok {
-        return None;
-    }
-    let (root_cert, extra_steps) = if resp.status == "solved" {
-        (resp.cert?, vec![])
-    } else if resp.status == "subgoals" && resp.subgoals.len() == 1 {
-        let sg = &resp.subgoals[0];
-        let (c, stps) = search_multistep_minimal(sg, 2)?;
-        let composed = compose_step(&sp, act.clone(), vec![c])?;
-        (composed, stps)
-    } else {
-        return None;
-    };
-    let mut steps = vec![(sp.clone(), act)];
-    steps.extend(extra_steps);
-    Some(GeneratedChain {
-        pipeline: "A_reverse",
-        family: "homogenize_select",
-        root_problem: sp,
-        root_cert,
-        steps,
-    })
-}
-
-// ===========================================================================
-// Pipeline B: Multi-Step Parameterless Expert Search (~45%, Gate 1 enforced)
-// ===========================================================================
-
-fn parameterless_candidates(sp: &StepProblem) -> Vec<StepAction> {
-    let vs = &sp.variables;
-    let n = vs.len();
-    let goal = &sp.goal;
-    let all = format!("{} |- {}", sp.assumptions.join(" ; "), goal);
-    let has_eq = sp
-        .assumptions
-        .iter()
-        .any(|a| a.contains('=') && !a.contains(">=") && !a.contains("<=") && !a.contains("!="));
-    let prod_str = vs.join("*");
-    let has_prod_one = !prod_str.is_empty()
-        && sp.assumptions.iter().any(|a| {
-            let s = a.replace(' ', "");
-            s.contains(&prod_str) && s.contains("=1")
-        });
-    let has_recip = sp
-        .assumptions
-        .iter()
-        .any(|a| a.contains('/') && a.contains('=') && !a.contains(">=") && !a.contains("<="));
-    let has_sqrt = all.contains("sqrt(");
-    let has_cbrt = all.contains("^(1/3)") || all.contains("^(1 / 3)");
-    let has_frac = goal.contains('/');
-
-    let mut out = Vec::new();
-    if n == 3 {
-        let (a, b, c) = (&vs[0], &vs[1], &vs[2]);
-        let tri = format!("{a}+{b}>{c}");
-        let tri_ge = format!("{a}+{b}>={c}");
-        if sp.assumptions.iter().any(|x| {
-            let s = x.replace(' ', "");
-            s.contains(&tri) || s.contains(&tri_ge)
-        }) {
-            out.push(StepAction::Substitute {
-                kind: "ravi".to_string(),
-                order: None,
-                scales: None,
-            });
-        }
-    }
-    if has_cbrt {
-        if has_sqrt {
-            out.push(StepAction::PowerLift { degree: 6 });
-        }
-        out.push(StepAction::Substitute {
-            kind: "cbrt_var".to_string(),
-            order: None,
-            scales: None,
-        });
-    }
-    if has_sqrt {
-        if goal.replace(' ', "").contains("/sqrt(") {
-            out.push(StepAction::CauchyHolder {
-                kind: "recip_radical_holder".to_string(),
-                weights: None,
-            });
-            out.push(StepAction::CauchyHolder {
-                kind: "recip_radical_cauchy".to_string(),
-                weights: None,
-            });
-        }
-        out.push(StepAction::CauchyHolder {
-            kind: "radical_cauchy".to_string(),
-            weights: None,
-        });
-        out.push(StepAction::SumBound {
-            kind: "radical_linear".to_string(),
-            bound: None,
-        });
-        out.push(StepAction::Substitute {
-            kind: "sqrt_var".to_string(),
-            order: None,
-            scales: None,
-        });
-        out.push(StepAction::PowerLift { degree: 2 });
-    }
-    if has_eq {
-        if has_recip {
-            out.push(StepAction::Substitute {
-                kind: "recip".to_string(),
-                order: None,
-                scales: None,
-            });
-        }
-        if has_prod_one {
-            out.push(StepAction::Substitute {
-                kind: "prod_one_poly".to_string(),
-                order: None,
-                scales: None,
-            });
-            out.push(StepAction::Substitute {
-                kind: "prod_one_param".to_string(),
-                order: None,
-                scales: None,
-            });
-        }
-        out.push(StepAction::Homogenize { expr: None });
-        out.push(StepAction::SumBound {
-            kind: "tangent".to_string(),
-            bound: None,
-        });
-    }
-    if has_frac && !has_sqrt {
-        out.push(StepAction::CauchyHolder {
-            kind: "titu".to_string(),
-            weights: None,
-        });
-        out.push(StepAction::CauchyHolder {
-            kind: "complement_titu".to_string(),
-            weights: None,
-        });
-        out.push(StepAction::SumBound {
-            kind: "reverse_amgm".to_string(),
-            bound: None,
-        });
-        out.push(StepAction::SumBound {
-            kind: "cyclic_linear".to_string(),
-            bound: None,
-        });
-        out.push(StepAction::SumBound {
-            kind: "denom_amgm".to_string(),
-            bound: None,
-        });
-    }
-    if goal.contains('*') && goal.contains('(') {
-        out.push(StepAction::ProdBound {
-            kind: "factor_amgm".to_string(),
-        });
-    }
-    if goal.contains("^4") || goal.contains("^6") {
-        out.push(StepAction::Substitute {
-            kind: "even_power".to_string(),
-            order: None,
-            scales: None,
-        });
-    }
-    if sp.assumptions.iter().any(|x| {
-        let s = x.replace(' ', "");
-        (s.contains(">=") || s.contains('>')) && !s.ends_with("0")
-    }) {
-        out.push(StepAction::Substitute {
-            kind: "linear_shift".to_string(),
-            order: None,
-            scales: None,
-        });
-    }
-    if (2..=4).contains(&n) && !has_sqrt && !has_cbrt {
-        out.push(StepAction::Substitute {
-            kind: "buffalo".to_string(),
-            order: None,
-            scales: None,
-        });
-    }
-    let sos_deg = if n <= 3 { 6 } else { 4 };
-    out.push(StepAction::CallLeafSolver {
-        max_sos_degree: sos_deg,
-        max_multistep_depth: 0,
-    });
-    out
-}
-
-fn search_multistep_minimal(
-    sp: &StepProblem,
-    max_depth: usize,
-) -> Option<(ProofCert, Vec<(StepProblem, StepAction)>)> {
-    let cands = parameterless_candidates(sp);
-    let mut pending: Vec<(StepAction, StepProblem)> = Vec::new();
-    for act in cands {
-        let resp = step_minimal(sp, act.clone(), 64);
-        if !resp.ok {
-            continue;
-        }
-        if resp.status == "refuted" && resp.refuted_subgoal_idx.is_none() {
-            return None;
-        }
-        if resp.status == "solved"
-            && let Some(cert) = resp.cert
-        {
-            return Some((cert, vec![(sp.clone(), act)]));
-        }
-        if max_depth > 1
-            && resp.status == "subgoals"
-            && resp.subgoals.len() == 1
-            && !matches!(act, StepAction::CallLeafSolver { .. })
-        {
-            let sg = resp.subgoals[0].clone();
-            if sg != *sp {
-                pending.push((act, sg));
-            }
-        }
-    }
-    if max_depth > 1 {
-        for (act, sg) in pending.into_iter().take(4) {
-            if let Some((child_cert, mut child_steps)) =
-                search_multistep_minimal(&sg, max_depth - 1)
-                && let Some(composed) = compose_step(sp, act.clone(), vec![child_cert])
-            {
-                let mut steps = Vec::with_capacity(1 + child_steps.len());
-                steps.push((sp.clone(), act));
-                steps.append(&mut child_steps);
-                return Some((composed, steps));
-            }
-        }
-    }
-    None
-}
-
-fn sample_pipeline_b_problem(rng: &mut Rng) -> (&'static str, StepProblem) {
-    let arch = rng.range(0, 8);
-    let vars = pick_vars(rng, 3);
-    let (a, b, c) = (&vars[0], &vars[1], &vars[2]);
-
-    match arch {
+    let p = rng.range(1, 7);
+    let q = rng.range(1, 7);
+    match rng.range(0, 6) {
         0 => {
-            // Degree-5/6 triangle rational -> `ravi -> buffalo/titu` (depth 2!)
+            // Cyclic sum of squares: `p*sum x_i^2 >= p*sum x_i*x_{i+1}`
+            let l = cyclic_sum_expr(&parse(&format!("{p}*{x0}^2")).ok()?, vars);
+            let r = cyclic_sum_expr(&parse(&format!("{p}*{x0}*{x1}")).ok()?, vars);
+            Some((l, r))
+        }
+        1 => {
+            // Asymmetric weighted AM-GM: `p*x0^2 + q*x1^2 >= 2*...` (use `p*(x0^2 + x1^2) >= 2*p*x0*x1`)
+            let l = parse(&format!("{p}*({x0}^2 + {x1}^2) + {q}*({x1}^2 + {x2}^2)")).ok()?;
+            let r = parse(&format!("{}*{x0}*{x1} + {}*{x1}*{x2}", 2 * p, 2 * q)).ok()?;
+            Some((clean_ast(&l), clean_ast(&r)))
+        }
+        2 => {
+            // Degree-3/4 SOS: `p*(x0^2*x1^2 + x1^2*x2^2 + ...) >= p*x0*x1*x2*(x0 + x1 + x2)` (for n=3)
+            if n == 3 {
+                let l = parse(&format!(
+                    "{p}*({x0}^2*{x1}^2 + {x1}^2*{x2}^2 + {x2}^2*{x0}^2)"
+                ))
+                .ok()?;
+                let r = parse(&format!("{p}*{x0}*{x1}*{x2}*({x0} + {x1} + {x2})")).ok()?;
+                Some((clean_ast(&l), clean_ast(&r)))
+            } else {
+                let l = parse(&format!("{p}*({x0} + {x1})^2")).ok()?;
+                let r = parse(&format!("{}*{x0}*{x1}", 4 * p)).ok()?;
+                Some((clean_ast(&l), clean_ast(&r)))
+            }
+        }
+        3 => {
+            // Pairwise square: `p*(x0 + q*x1)^2 >= 4*p*q*x0*x1`
+            let l = parse(&format!("{p}*({x0} + {q}*{x1})^2")).ok()?;
+            let r = parse(&format!("{}*{x0}*{x1}", 4 * p * q)).ok()?;
+            Some((clean_ast(&l), clean_ast(&r)))
+        }
+        4 => {
+            // Polynomial degree-4 square-sum auxiliary (always merges cleanly under `expand_if_poly`!)
+            let l = cyclic_sum_expr(&parse(&format!("{p}*{x0}^4")).ok()?, vars);
+            let r = cyclic_sum_expr(&parse(&format!("{p}*{x0}^2*{x1}^2")).ok()?, vars);
+            Some((l, r))
+        }
+        _ => {
+            // Cubic AM-GM: `p*(x0^3 + x1^3 + x2^3) >= 3*p*x0*x1*x2`
+            if n == 3 {
+                let l = parse(&format!("{p}*({x0}^3 + {x1}^3 + {x2}^3)")).ok()?;
+                let r = parse(&format!("{}*{x0}*{x1}*{x2}", 3 * p)).ok()?;
+                Some((clean_ast(&l), clean_ast(&r)))
+            } else {
+                let l = parse(&format!(
+                    "{p}*({x0}^2 + {x1}^2) + {q}*({x2}^2 + {}^2)",
+                    vars[3 % n]
+                ))
+                .ok()?;
+                let r = parse(&format!(
+                    "{}*{x0}*{x1} + {}*{x2}*{}",
+                    2 * p,
+                    2 * q,
+                    vars[3 % n]
+                ))
+                .ok()?;
+                Some((clean_ast(&l), clean_ast(&r)))
+            }
+        }
+    }
+}
+
+/// Layer 0: Sample a random compositional mathematical seed (no fixed benchmark templates).
+fn sample_seed(rng: &mut Rng, limits: PolyLimits) -> Option<SeedState> {
+    let kind = rng.range(0, 6);
+    match kind {
+        0 => {
+            // Seed 0: Generalized Motzkin / AM-GM cubic core `p*(u^2*v + u*v^2 + w^3) + q*(u-v)^2*w >= 3*p*u*v*w`
+            let vars = pick_vars(rng, 3);
+            let (a, b, c) = (&vars[0], &vars[1], &vars[2]);
             let p = rng.range(1, 9);
+            let q = rng.range(1, 7);
+            let r = rng.range(1, 7);
+            let perm = rng.range(0, 3);
+            let (u, v, w) = match perm {
+                0 => (a, b, c),
+                1 => (b, c, a),
+                _ => (c, a, b),
+            };
+            let lhs = clean_ast(
+                &parse(&format!(
+                    "{p}*({u}^2*{v} + {u}*{v}^2 + {w}^3) + {q}*({u} - {v})^2*{w} + {r}*({v} - {w})^2*{u}"
+                ))
+                .ok()?,
+            );
+            let rhs = clean_ast(&parse(&format!("{}*{u}*{v}*{w}", 3 * p)).ok()?);
+            Some(SeedState {
+                assumptions: pos_assums(&vars, true),
+                vars,
+                lhs,
+                rhs,
+                unconstrained_pos: true,
+                is_homogeneous: true,
+                has_abs: false,
+                eq_constraint: None,
+                base_actions: vec![StepAction::Substitute {
+                    kind: "buffalo".to_string(),
+                    order: None,
+                    scales: None,
+                }],
+            })
+        }
+        1 => {
+            // Seed 1: Random Titu rational seed `sum_cyc P_i^2 / Q_i >= (sum P_i)^2 / (sum Q_i)` (3 or 4 vars!)
+            let n = if rng.chance(2, 3) { 3 } else { 4 };
+            let vars = pick_vars(rng, n);
+            let (x0, x1, x2) = (&vars[0], &vars[1], &vars[2]);
+            let p = rng.range(1, 6);
             let q = rng.range(1, 6);
+            let r = rng.range(1, 6);
+            let num_term = match rng.range(0, 3) {
+                0 => parse(&format!("{p}*{x0}")).ok()?,
+                1 => parse(&format!("{p}*{x0} + {q}*{x1}")).ok()?,
+                _ => parse(&format!("{x0}^2")).ok()?,
+            };
+            let den_term = match rng.range(0, 3) {
+                0 => parse(&format!("{q}*{x1} + {r}*{x2}")).ok()?,
+                1 => parse(&format!("{p}*{x0} + {q}*{x1} + {r}*{x2}")).ok()?,
+                _ => parse(&format!("{q}*{x0}*{x1} + {r}*{x1}*{x2}")).ok()?,
+            };
+            let sq_term = Expr::mk_div(
+                Expr::mk_pow(num_term.clone(), Expr::int(2)),
+                den_term.clone(),
+            );
+            let lhs = cyclic_sum_expr(&sq_term, &vars);
+            let sum_num = cyclic_sum_expr(&num_term, &vars);
+            let sum_den = cyclic_sum_expr(&den_term, &vars);
+            let rhs = clean_ast(&Expr::mk_div(Expr::mk_pow(sum_num, Expr::int(2)), sum_den));
+            Some(SeedState {
+                assumptions: pos_assums(&vars, true),
+                vars,
+                lhs,
+                rhs,
+                unconstrained_pos: true,
+                is_homogeneous: true,
+                has_abs: false,
+                eq_constraint: None,
+                base_actions: vec![StepAction::CauchyHolder {
+                    kind: "titu".to_string(),
+                    weights: None,
+                }],
+            })
+        }
+        2 => {
+            // Seed 2: Random expanded SOS seed in 3 or 4 variables (`L - R = sum c_i f_i^2`)
+            let n = if rng.chance(2, 3) { 3 } else { 4 };
+            let vars = pick_vars(rng, n);
+            let k_terms = rng.range(2, 5) as usize;
+            let mut total = Poly::zero();
+            for _ in 0..k_terms {
+                let c = rng.range(1, 6);
+                let i = (rng.next_u64() as usize) % n;
+                let j = (i + 1 + ((rng.next_u64() as usize) % (n - 1))) % n;
+                let vi = &vars[i];
+                let vj = &vars[j];
+                let f_str = if rng.chance(1, 2) {
+                    format!("{vi} - {vj}")
+                } else {
+                    let vk = &vars[(j + 1) % n];
+                    format!("{vi}*{vj} - {vj}*{vk}")
+                };
+                let f = Poly::from_expr(&parse(&f_str).ok()?, limits).ok()?;
+                let f2 = f.mul(&f, limits).ok()?;
+                total = total
+                    .add(&f2.scale(&BigRational::from_integer(c.into())), limits)
+                    .ok()?;
+            }
+            // Split positive terms to LHS and negative terms to RHS!
+            let mut lhs_terms = Vec::new();
+            let mut rhs_terms = Vec::new();
+            for (m, coeff) in total.terms() {
+                let mut e = Expr::Num(if coeff < &BigRational::zero() {
+                    -coeff
+                } else {
+                    coeff.clone()
+                });
+                for (v, &exp) in m.powers() {
+                    let factor = if exp == 1 {
+                        Expr::var(v)
+                    } else {
+                        Expr::mk_pow(Expr::var(v), Expr::int(exp as i64))
+                    };
+                    e = clean_ast(&Expr::mk_mul(e, factor));
+                }
+                if coeff < &BigRational::zero() {
+                    rhs_terms.push(e);
+                } else {
+                    lhs_terms.push(e);
+                }
+            }
+            if lhs_terms.is_empty() || rhs_terms.is_empty() {
+                return None;
+            }
+            let lhs = lhs_terms.into_iter().reduce(Expr::mk_add)?;
+            let rhs = rhs_terms.into_iter().reduce(Expr::mk_add)?;
+            Some(SeedState {
+                assumptions: pos_assums(&vars, true),
+                vars,
+                lhs,
+                rhs,
+                unconstrained_pos: true,
+                is_homogeneous: true,
+                has_abs: false,
+                eq_constraint: None,
+                base_actions: vec![],
+            })
+        }
+        3 => {
+            // Seed 3: Constrained sum-of-squares / linear-sum seed (`sum x_i = n*s`)
+            let n = if rng.chance(1, 2) { 3 } else { 4 };
+            let vars = pick_vars(rng, n);
+            let s = rng.range(1, 5);
+            let p = rng.range(1, 8);
+            let eq = format!("{} = {}", vars.join(" + "), (n as i64) * s);
             let mut asms = pos_assums(&vars, true);
+            asms.push(eq.clone());
+            let lhs = cyclic_sum_expr(&parse(&format!("{p}*{}^2", vars[0])).ok()?, &vars);
+            let rhs = Expr::int((n as i64) * p * s * s);
+            Some(SeedState {
+                vars,
+                assumptions: asms,
+                lhs,
+                rhs,
+                unconstrained_pos: false,
+                is_homogeneous: false,
+                has_abs: false,
+                eq_constraint: Some(eq),
+                base_actions: vec![StepAction::Homogenize { expr: None }],
+            })
+        }
+        4 => {
+            // Seed 4: Schur / degree-4 symmetric polynomial seed (`p*sum a^2*(a-b)*(a-c) + ... >= 0`)
+            let vars = pick_vars(rng, 3);
+            let (a, b, c) = (&vars[0], &vars[1], &vars[2]);
+            let p = rng.range(1, 7);
+            let q = rng.range(0, 6);
+            let lhs = clean_ast(
+                &parse(&format!(
+                    "{p}*({a}^4 + {b}^4 + {c}^4) + {p}*{a}*{b}*{c}*({a} + {b} + {c}) + {q}*({a}^2*{b}^2 + {b}^2*{c}^2 + {c}^2*{a}^2)"
+                ))
+                .ok()?,
+            );
+            let rhs = clean_ast(
+                &parse(&format!(
+                    "{p}*({a}^3*{b} + {a}*{b}^3 + {b}^3*{c} + {b}*{c}^3 + {c}^3*{a} + {c}*{a}^3) + {q}*{a}*{b}*{c}*({a} + {b} + {c})"
+                ))
+                .ok()?,
+            );
+            Some(SeedState {
+                assumptions: pos_assums(&vars, true),
+                vars,
+                lhs,
+                rhs,
+                unconstrained_pos: true,
+                is_homogeneous: true,
+                has_abs: false,
+                eq_constraint: None,
+                base_actions: vec![StepAction::Substitute {
+                    kind: "buffalo".to_string(),
+                    order: None,
+                    scales: None,
+                }],
+            })
+        }
+        _ => {
+            // Seed 5: Weighted Titu cubic fraction seed (`sum x_i^3 / (p*x_i^2 + q*x_{i+1}*x_{i+2}) >= ...`)
+            let n = if rng.chance(1, 2) { 3 } else { 4 };
+            let vars = pick_vars(rng, n);
+            let (x0, x1, x2) = (&vars[0], &vars[1], &vars[2]);
+            let p = rng.range(1, 9);
+            let q = rng.range(1, 9);
+            let term = if rng.chance(1, 2) {
+                parse(&format!("{x0}^3 / ({p}*{x0}^2 + {q}*{x1}*{x2})")).ok()?
+            } else {
+                parse(&format!("{x0}^3 / ({p}*{x0}*{x1} + {q}*{x1}*{x2})")).ok()?
+            };
+            let lhs = cyclic_sum_expr(&term, &vars);
+            let sum_v = vars.iter().map(Expr::var).reduce(Expr::mk_add)?;
+            let rhs = clean_ast(&Expr::mk_div(sum_v, Expr::int(p + q)));
+            Some(SeedState {
+                assumptions: pos_assums(&vars, true),
+                base_actions: vec![StepAction::CauchyHolder {
+                    kind: "titu".to_string(),
+                    weights: Some(vars.clone()),
+                }],
+                vars,
+                lhs,
+                rhs,
+                unconstrained_pos: true,
+                is_homogeneous: true,
+                has_abs: false,
+                eq_constraint: None,
+            })
+        }
+    }
+}
+
+// ===========================================================================
+// AlphaGeometry-style Layers 1..3: Composable Forward Algebraic Wrappers
+// ===========================================================================
+
+/// Apply one random mathematically-valid forward wrapper to `state`, returning
+/// `(new_state, inverse_action, wrapper_tag)`!
+fn apply_one_wrapper(
+    rng: &mut Rng,
+    state: &SeedState,
+    limits: PolyLimits,
+) -> Option<(SeedState, StepAction, &'static str)> {
+    let n = state.vars.len();
+    let lhs_s = state.lhs.to_string();
+    let rhs_s = state.rhs.to_string();
+    let high_deg = lhs_s.contains("^4")
+        || lhs_s.contains("^5")
+        || lhs_s.contains("^6")
+        || rhs_s.contains("^4");
+    let has_frac = lhs_s.contains('/') || rhs_s.contains('/');
+    let mut allowed: Vec<u8> = vec![0]; // 0=Bridge always valid!
+    if !state.has_abs {
+        allowed.push(2); // CaseSplitAbs: AT MOST ONCE per problem (eliminates fake depth=8!)
+    }
+    if state.unconstrained_pos
+        && !state.lhs.has_radicals()
+        && !state.rhs.has_radicals()
+        && !high_deg
+    {
+        allowed.push(3); // EvenPower (only on degree <= 3 -> max degree 6!)
+        allowed.push(4); // LinearShift
+        if n == 3 && !has_frac {
+            allowed.push(5); // Ravi (keep fast polynomial/low-deg Ravi!)
+        }
+    }
+    if state.eq_constraint.is_some()
+        && n == 3
+        && state
+            .eq_constraint
+            .as_deref()
+            .is_some_and(|e| e.contains(" + ") && !e.contains('^') && !e.contains('/'))
+    {
+        allowed.push(6); // Recip
+    }
+    // TermBound wrapper only on fresh polynomial seeds without Motzkin/Schur base actions
+    if !has_frac
+        && !state.lhs.has_radicals()
+        && state.base_actions.is_empty()
+        && (3..=4).contains(&n)
+    {
+        allowed.push(1); // TermBound
+    }
+
+    let choice = *rng.pick(&allowed);
+    match choice {
+        0 => {
+            // WrapBridge: either a TRUE transitive bridge `L >= M >= R` (M completely absent from L & R!)
+            // or an algebraically expanded merged bridge `expand(L + A) >= expand(R + B)`!
+            if !has_frac && !state.lhs.has_radicals() && rng.chance(1, 2) && n == 3 {
+                let (a, b, c) = (&state.vars[0], &state.vars[1], &state.vars[2]);
+                let k = rng.range(1, 9);
+                let p = rng.range(1, 8);
+                // Keep 3 separate additive fraction terms (no outer `p*(...)` wrapper) so weighted Titu matches!
+                let l_e = parse(&format!(
+                    "{p}*{a}^3/({a} + {k}*{b}) + {p}*{b}^3/({b} + {k}*{c}) + {p}*{c}^3/({c} + {k}*{a})"
+                ))
+                .ok()?;
+                let m_e = parse(&format!("{p}*({a}^2 + {b}^2 + {c}^2) / {}", 1 + k)).ok()?;
+                let r_e = if rng.chance(1, 2) {
+                    parse(&format!("{p}*({a} + {b} + {c})^2 / {}", 3 * (1 + k))).ok()?
+                } else {
+                    parse(&format!("{p}*({a}*{b} + {b}*{c} + {c}*{a}) / {}", 1 + k)).ok()?
+                };
+                let next = SeedState {
+                    vars: state.vars.clone(),
+                    assumptions: pos_assums(&state.vars, true),
+                    lhs: clean_ast(&l_e),
+                    rhs: clean_ast(&r_e),
+                    unconstrained_pos: true,
+                    is_homogeneous: true,
+                    has_abs: false,
+                    eq_constraint: None,
+                    base_actions: vec![StepAction::CauchyHolder {
+                        kind: "titu".to_string(),
+                        weights: Some(state.vars.clone()),
+                    }],
+                };
+                Some((
+                    next,
+                    StepAction::InsertBridge {
+                        expr: clean_ast(&m_e).to_string(),
+                    },
+                    "bridge_trans",
+                ))
+            } else {
+                let (aux_a, aux_b) = random_aux_inequality(rng, &state.vars)?;
+                let new_lhs =
+                    expand_if_poly(&Expr::mk_add(state.lhs.clone(), aux_a.clone()), limits);
+                let new_rhs = expand_if_poly(&Expr::mk_add(state.rhs.clone(), aux_b), limits);
+                let bridge =
+                    expand_if_poly(&Expr::mk_add(state.rhs.clone(), aux_a), limits).to_string();
+                let mut next = state.clone();
+                next.lhs = new_lhs;
+                next.rhs = new_rhs;
+                next.is_homogeneous = false;
+                Some((next, StepAction::InsertBridge { expr: bridge }, "bridge"))
+            }
+        }
+        1 => {
+            // WrapTermBound: wrap cyclic polynomial `sum_cyc B_i >= R` into expanded rational sum!
+            // Construct a random bound `B(x0, x1)` matching the LHS structure by replacing `state.lhs`
+            // ONLY when `state` is Seed 3 (constrained sum of squares) or cyclic quadratic; otherwise build
+            // an exact cyclic rational wrapper directly on `B = p*x0^2` or `p*x0 + q`!
+            let x0 = &state.vars[0];
+            let x1 = &state.vars[1];
+            let x2 = &state.vars[2 % n];
+            let p = rng.range(1, 8);
+            let q = rng.range(1, 8);
+            let r = rng.range(1, 7);
+            let c1 = rng.range(1, 7);
+            if rng.chance(1, 2) {
+                // Constrained linear / fractional-linear / quadratic term_bound!
+                let s = rng.range(1, 5);
+                let new_eq = format!("{} = {}", state.vars.join(" + "), (n as i64) * s);
+                let mut asms = pos_assums(&state.vars, true);
+                asms.push(new_eq.clone());
+                let (b_expr, rhs_expr) = match rng.range(0, 3) {
+                    0 => (
+                        parse(&format!("{p}*{x0}^2")).ok()?,
+                        Expr::int((n as i64) * p * s * s),
+                    ),
+                    1 => (
+                        parse(&format!("{p}*{x0} + {q}")).ok()?,
+                        Expr::int((n as i64) * (p * s + q)),
+                    ),
+                    _ => {
+                        let d = rng.range(2, 6);
+                        let rhs_r = BigRational::new(((n as i64) * (p * s + q)).into(), d.into());
+                        (
+                            parse(&format!("({p}*{x0} + {q}) / {d}")).ok()?,
+                            Expr::Num(rhs_r),
+                        )
+                    }
+                };
+                let d_expr = match rng.range(0, 3) {
+                    0 => parse(&format!("{x0}^2 + {q}*{x1} + {r}")).ok()?,
+                    1 => parse(&format!("{x0}^2 + {q}*{x1}^2 + {r}*{x2}")).ok()?,
+                    _ => parse(&format!("({x0} + {q})*({x1} + {r})")).ok()?,
+                };
+                let margin = parse(&format!("{c1}*({x0} - {x1})^2")).ok()?;
+                let n_poly = Poly::from_expr(
+                    &Expr::mk_add(Expr::mk_mul(b_expr.clone(), d_expr.clone()), margin),
+                    limits,
+                )
+                .ok()?;
+                let term = Expr::mk_div(n_poly.to_expr(), d_expr);
+                let next = SeedState {
+                    vars: state.vars.clone(),
+                    assumptions: asms,
+                    lhs: cyclic_sum_expr(&term, &state.vars),
+                    rhs: rhs_expr,
+                    unconstrained_pos: false,
+                    is_homogeneous: false,
+                    has_abs: false,
+                    eq_constraint: Some(new_eq),
+                    base_actions: vec![],
+                };
+                let bound_str = clean_ast(&b_expr).to_string();
+                Some((
+                    next,
+                    StepAction::SumBound {
+                        kind: "term_bound".to_string(),
+                        bound: Some(bound_str),
+                    },
+                    "term_bound",
+                ))
+            } else {
+                // Homogeneous cyclic rational wrapper: `N/D >= p*x0^2`, `R = p*sum x_i*x_{i+1}`
+                let b_expr = parse(&format!("{p}*{x0}^2")).ok()?;
+                let d_expr = match rng.range(0, 3) {
+                    0 => parse(&format!("{x0}^2 + {q}*{x1}^2 + {r}*{x1}*{x2}")).ok()?,
+                    1 => parse(&format!("({x0} + {q}*{x1})*({x0} + {r}*{x2})")).ok()?,
+                    _ => parse(&format!("{x0}^2 + {q}*{x0}*{x1} + {r}*{x2}^2")).ok()?,
+                };
+                let margin = parse(&format!("{c1}*({x0}^2 - {x1}*{x2})^2")).ok()?;
+                let n_poly = Poly::from_expr(
+                    &Expr::mk_add(Expr::mk_mul(b_expr.clone(), d_expr.clone()), margin),
+                    limits,
+                )
+                .ok()?;
+                let term = Expr::mk_div(n_poly.to_expr(), d_expr);
+                let cyc_rhs = cyclic_sum_expr(&parse(&format!("{p}*{x0}*{x1}")).ok()?, &state.vars);
+                let next = SeedState {
+                    vars: state.vars.clone(),
+                    assumptions: pos_assums(&state.vars, true),
+                    lhs: cyclic_sum_expr(&term, &state.vars),
+                    rhs: cyc_rhs,
+                    unconstrained_pos: true,
+                    is_homogeneous: true,
+                    has_abs: false,
+                    eq_constraint: None,
+                    base_actions: vec![],
+                };
+                let bound_str = clean_ast(&b_expr).to_string();
+                Some((
+                    next,
+                    StepAction::SumBound {
+                        kind: "term_bound".to_string(),
+                        bound: Some(bound_str),
+                    },
+                    "term_bound",
+                ))
+            }
+        }
+        2 => {
+            // WrapCaseSplitAbs: inject `W*abs(E)` vs `W*E` on ANY inner problem!
+            let x0 = &state.vars[0];
+            let x1 = &state.vars[1];
+            let x2 = &state.vars[2 % n];
+            let p = rng.range(1, 8);
+            let q = rng.range(1, 8);
+            let k = rng.range(1, 7);
+            let split_e = match rng.range(0, 4) {
+                0 => parse(&format!("{p}*{x0} - {q}*{x1}")).ok()?,
+                1 if n >= 4 => {
+                    parse(&format!("{p}*{x0}*{x1} - {q}*{x2}*{}", state.vars[3])).ok()?
+                }
+                2 => parse(&format!("({x0} - {p})*({x1} - {p})")).ok()?,
+                _ => parse(&format!("{p}*{x0}^2 - {q}*{x1}*{x2}")).ok()?,
+            };
+            let split_clean = clean_ast(&split_e);
+            let weight = if rng.chance(1, 2) {
+                Expr::int(k)
+            } else {
+                random_pos_poly(rng, &state.vars, 1)
+            };
+            let abs_e = Expr::Call("abs".to_string(), vec![split_clean.clone()]);
+            let new_lhs = clean_ast(&Expr::mk_add(
+                state.lhs.clone(),
+                Expr::mk_mul(weight.clone(), abs_e),
+            ));
+            let new_rhs = expand_if_poly(
+                &Expr::mk_add(state.rhs.clone(), Expr::mk_mul(weight, split_clean.clone())),
+                limits,
+            );
+            let mut next = state.clone();
+            next.lhs = new_lhs;
+            next.rhs = new_rhs;
+            next.unconstrained_pos = false;
+            next.has_abs = true;
+            Some((
+                next,
+                StepAction::CaseSplit {
+                    expr: split_clean.to_string(),
+                },
+                "case_split",
+            ))
+        }
+        3 => {
+            // WrapEvenPower: substitute `x_i <- x_i^2` (doubles degree -> non-SOS!)
+            let mut map = BTreeMap::new();
+            for v in &state.vars {
+                map.insert(v.clone(), Expr::mk_pow(Expr::var(v), Expr::int(2)));
+            }
+            let next = SeedState {
+                vars: state.vars.clone(),
+                assumptions: pos_assums(&state.vars, false),
+                lhs: expand_if_poly(&subst_vars_expr(&state.lhs, &map), limits),
+                rhs: expand_if_poly(&subst_vars_expr(&state.rhs, &map), limits),
+                unconstrained_pos: true,
+                is_homogeneous: state.is_homogeneous,
+                has_abs: state.has_abs,
+                eq_constraint: None,
+                base_actions: state.base_actions.clone(),
+            };
+            Some((
+                next,
+                StepAction::Substitute {
+                    kind: "even_power".to_string(),
+                    order: None,
+                    scales: None,
+                },
+                "even_power",
+            ))
+        }
+        4 => {
+            // WrapLinearShift: substitute `x_i <- x_i - k` under `x_i >= k`!
+            let k = rng.range(1, 7);
+            let mut map = BTreeMap::new();
+            let mut asms = Vec::with_capacity(n);
+            for v in &state.vars {
+                map.insert(v.clone(), Expr::mk_sub(Expr::var(v), Expr::int(k)));
+                asms.push(format!("{v} >= {k}"));
+            }
+            let next = SeedState {
+                vars: state.vars.clone(),
+                assumptions: asms,
+                lhs: expand_if_poly(&subst_vars_expr(&state.lhs, &map), limits),
+                rhs: expand_if_poly(&subst_vars_expr(&state.rhs, &map), limits),
+                unconstrained_pos: false,
+                is_homogeneous: false,
+                has_abs: state.has_abs,
+                eq_constraint: None,
+                base_actions: state.base_actions.clone(),
+            };
+            Some((
+                next,
+                StepAction::Substitute {
+                    kind: "linear_shift".to_string(),
+                    order: None,
+                    scales: None,
+                },
+                "linear_shift",
+            ))
+        }
+        5 => {
+            // WrapRavi: substitute `a <- b+c-a, b <- c+a-b, c <- a+b-c` under triangle assumptions!
+            let (a, b, c) = (&state.vars[0], &state.vars[1], &state.vars[2]);
+            let mut map = BTreeMap::new();
+            map.insert(a.clone(), parse(&format!("{b} + {c} - {a}")).ok()?);
+            map.insert(b.clone(), parse(&format!("{c} + {a} - {b}")).ok()?);
+            map.insert(c.clone(), parse(&format!("{a} + {b} - {c}")).ok()?);
+            let mut asms = pos_assums(&state.vars, true);
             asms.push(format!("{a} + {b} > {c}"));
             asms.push(format!("{b} + {c} > {a}"));
             asms.push(format!("{c} + {a} > {b}"));
-            let goal = format!(
-                "{p}*({a}^3/({b} + {c} - {a}) + {b}^3/({c} + {a} - {b}) + {c}^3/({a} + {b} - {c})) + {q}*({a}^2 + {b}^2 + {c}^2) >= {}*({a}^2 + {b}^2 + {c}^2)",
-                p + q
-            );
-            (
-                "multi_ravi",
-                StepProblem {
-                    variables: vars,
-                    assumptions: asms,
-                    goal,
-                    bound_constant: None,
+            let next = SeedState {
+                vars: state.vars.clone(),
+                assumptions: asms,
+                lhs: expand_if_poly(&subst_vars_expr(&state.lhs, &map), limits),
+                rhs: expand_if_poly(&subst_vars_expr(&state.rhs, &map), limits),
+                unconstrained_pos: false,
+                is_homogeneous: state.is_homogeneous,
+                has_abs: state.has_abs,
+                eq_constraint: None,
+                base_actions: state.base_actions.clone(),
+            };
+            Some((
+                next,
+                StepAction::Substitute {
+                    kind: "ravi".to_string(),
+                    order: None,
+                    scales: None,
                 },
-            )
-        }
-        1 => {
-            let k = rng.range(1, 8);
-            let p = rng.range(1, 12);
-            let q = rng.range(1, 12);
-            let mut asms = pos_assums(&vars, true);
-            asms.push(format!("1/{a} + 1/{b} + 1/{c} = {}", 3 * k));
-            let rhs = BigRational::new((3 * p).into(), (q + k).into());
-            let goal = if rng.chance(1, 2) {
-                format!(
-                    "{p}*(1/({q}*{a} + 1) + 1/({q}*{b} + 1) + 1/({q}*{c} + 1)) >= {}",
-                    fmt_rat(&rhs)
-                )
-            } else {
-                let rhs2 = BigRational::new((3 * p).into(), (k * k).into());
-                format!("{p}*({a}^2 + {b}^2 + {c}^2) >= {}", fmt_rat(&rhs2))
-            };
-            (
-                "multi_recip",
-                StepProblem {
-                    variables: vars,
-                    assumptions: asms,
-                    goal,
-                    bound_constant: None,
-                },
-            )
-        }
-        2 => {
-            let p = rng.range(1, 14);
-            let q = rng.range(1, 14);
-            let r = rng.range(1, 8);
-            let mut asms = pos_assums(&vars, true);
-            asms.push(format!("{a}*{b}*{c} = 1"));
-            let goal = if rng.chance(1, 2) {
-                let rhs = BigRational::new((3 * r).into(), (p + q).into());
-                format!(
-                    "{r}*({a}/({p}*{a} + {q}*{b}) + {b}/({p}*{b} + {q}*{c}) + {c}/({p}*{c} + {q}*{a})) >= {}",
-                    fmt_rat(&rhs)
-                )
-            } else {
-                format!(
-                    "{p}*({a}^3 + {b}^3 + {c}^3) + {q}*({a}*{b} + {b}*{c} + {c}*{a}) >= {}",
-                    3 * (p + q)
-                )
-            };
-            (
-                "multi_prod_one",
-                StepProblem {
-                    variables: vars,
-                    assumptions: asms,
-                    goal,
-                    bound_constant: None,
-                },
-            )
-        }
-        3 => {
-            let p = rng.range(1, 14);
-            let q = rng.range(1, 14);
-            let s = rng.range(1, 6);
-            let mut asms = pos_assums(&vars, true);
-            let goal = if rng.chance(1, 2) {
-                asms.push(format!("{a} + {b} + {c} = {}", 3 * s));
-                format!(
-                    "sqrt({p}*{a} + {q}) + sqrt({p}*{b} + {q}) + sqrt({p}*{c} + {q}) <= sqrt({})",
-                    9 * (p * s + q)
-                )
-            } else {
-                let r = p + q;
-                format!(
-                    "{a}/sqrt({p}*{a}^2 + {q}*{b}*{c}) + {b}/sqrt({p}*{b}^2 + {q}*{c}*{a}) + {c}/sqrt({p}*{c}^2 + {q}*{a}*{b}) >= 3/sqrt({r})"
-                )
-            };
-            (
-                "multi_radical",
-                StepProblem {
-                    variables: vars,
-                    assumptions: asms,
-                    goal,
-                    bound_constant: None,
-                },
-            )
-        }
-        4 => {
-            // Generalized Motzkin even-power family (100% BEYOND BASELINE, depth 2: `even_power -> buffalo`!)
-            let p = rng.range(1, 12);
-            let q = rng.range(0, 9);
-            let r = rng.range(0, 9);
-            let asms = pos_assums(&vars, false);
-            let goal = match rng.range(0, 3) {
-                0 => format!(
-                    "{p}*({a}^4*{b}^2 + {a}^2*{b}^4 + {c}^6) + {q}*({a}^2 - {b}^2)^2*{c}^2 + {r}*({b}^2 - {c}^2)^2*{a}^2 >= {}*{a}^2*{b}^2*{c}^2",
-                    3 * p
-                ),
-                1 => format!(
-                    "{p}*({b}^4*{c}^2 + {b}^2*{c}^4 + {a}^6) + {q}*({b}^2 - {c}^2)^2*{a}^2 + {r}*({c}^2 - {a}^2)^2*{b}^2 >= {}*{a}^2*{b}^2*{c}^2",
-                    3 * p
-                ),
-                _ => format!(
-                    "{p}*({c}^4*{a}^2 + {c}^2*{a}^4 + {b}^6) + {q}*({c}^2 - {a}^2)^2*{b}^2 + {r}*({a}^2 - {b}^2)^2*{c}^2 >= {}*{a}^2*{b}^2*{c}^2",
-                    3 * p
-                ),
-            };
-            (
-                "multi_even_power",
-                StepProblem {
-                    variables: vars,
-                    assumptions: asms,
-                    goal,
-                    bound_constant: None,
-                },
-            )
-        }
-        5 => {
-            // Shifted Titu family (100% BEYOND BASELINE, depth 3: `linear_shift -> titu -> call_leaf_solver`!)
-            let k = rng.range(1, 7);
-            let m = rng.range(1, 6);
-            let p = rng.range(1, 5);
-            let q = rng.range(1, 5);
-            let shift_const = (p + q) * k - m;
-            let asms = vec![
-                format!("{a} >= {k}"),
-                format!("{b} >= {k}"),
-                format!("{c} >= {k}"),
-            ];
-            let den_a = if shift_const >= 0 {
-                format!("{p}*{b} + {q}*{c} - {shift_const}")
-            } else {
-                format!("{p}*{b} + {q}*{c} + {}", -shift_const)
-            };
-            let den_b = if shift_const >= 0 {
-                format!("{p}*{c} + {q}*{a} - {shift_const}")
-            } else {
-                format!("{p}*{c} + {q}*{a} + {}", -shift_const)
-            };
-            let den_c = if shift_const >= 0 {
-                format!("{p}*{a} + {q}*{b} - {shift_const}")
-            } else {
-                format!("{p}*{a} + {q}*{b} + {}", -shift_const)
-            };
-            let total_c = 3 * shift_const;
-            let rhs_den = if total_c >= 0 {
-                format!("{}*({a} + {b} + {c}) - {total_c}", p + q)
-            } else {
-                format!("{}*({a} + {b} + {c}) + {}", p + q, -total_c)
-            };
-            let goal = format!(
-                "({a} - {k})^2/({den_a}) + ({b} - {k})^2/({den_b}) + ({c} - {k})^2/({den_c}) >= ({a} + {b} + {c} - {})^2 / ({rhs_den})",
-                3 * k
-            );
-            (
-                "multi_linear_shift",
-                StepProblem {
-                    variables: vars,
-                    assumptions: asms,
-                    goal,
-                    bound_constant: None,
-                },
-            )
-        }
-        6 => {
-            let p = rng.range(1, 14);
-            let q = rng.range(1, 14);
-            let s = rng.range(1, 6);
-            let variant = rng.range(0, 3);
-            let mut asms = pos_assums(&vars, true);
-            let goal = if variant == 0 {
-                asms.push(format!("{a} + {b} + {c} = {}", 3 * s));
-                let rhs = BigRational::new((3 * s).into(), (p + q).into());
-                format!(
-                    "{a}^2/({p}*{b} + {q}*{c}) + {b}^2/({p}*{c} + {q}*{a}) + {c}^2/({p}*{a} + {q}*{b}) >= {}",
-                    fmt_rat(&rhs)
-                )
-            } else if variant == 1 {
-                let rhs = BigRational::new(3.into(), (p + 2 * q).into());
-                format!(
-                    "{a}/({p}*{a} + {q}*({b} + {c})) + {b}/({p}*{b} + {q}*({c} + {a})) + {c}/({p}*{c} + {q}*({a} + {b})) <= {}",
-                    fmt_rat(&rhs)
-                )
-            } else {
-                let rhs = BigRational::new(3.into(), (p + q).into());
-                format!(
-                    "{a}^2/({p}*{a}^2 + {q}*{b}*{c}) + {b}^2/({p}*{b}^2 + {q}*{c}*{a}) + {c}^2/({p}*{c}^2 + {q}*{a}*{b}) >= {}",
-                    fmt_rat(&rhs)
-                )
-            };
-            (
-                "multi_cyclic_frac",
-                StepProblem {
-                    variables: vars,
-                    assumptions: asms,
-                    goal,
-                    bound_constant: None,
-                },
-            )
+                "ravi",
+            ))
         }
         _ => {
-            let p = rng.range(1, 14);
-            let q = rng.range(1, 14);
-            let s = rng.range(1, 5);
-            let mut asms = pos_assums(&vars, true);
-            let goal = if rng.chance(1, 2) {
-                asms.push(format!("{a} + {b} + {c} = {}", 3 * s));
-                format!(
-                    "({p}*{a} + {q})*({p}*{b} + {q})*({p}*{c} + {q}) <= {}",
-                    (p * s + q).pow(3)
-                )
-            } else {
-                format!(
-                    "{p}*({a}^4*({a}-{b})*({a}-{c}) + {b}^4*({b}-{c})*({b}-{a}) + {c}^4*({c}-{a})*({c}-{b})) + {q}*({a}-{b})^2*({b}-{c})^2*({c}-{a})^2 >= 0"
-                )
+            // WrapRecip: substitute `x_i <- 1/x_i` under `sum 1/x_i = C`!
+            let mut map = BTreeMap::new();
+            for v in &state.vars {
+                map.insert(v.clone(), Expr::mk_div(Expr::int(1), Expr::var(v)));
+            }
+            let eq_raw = state.eq_constraint.as_ref()?;
+            let eq_rel = parse_relation(eq_raw).ok()?;
+            let new_eq = Relation {
+                lhs: subst_vars_expr(&eq_rel.lhs, &map),
+                op: eq_rel.op,
+                rhs: eq_rel.rhs,
+            }
+            .to_string();
+            let mut asms = pos_assums(&state.vars, true);
+            asms.push(new_eq.clone());
+            let next = SeedState {
+                vars: state.vars.clone(),
+                assumptions: asms,
+                lhs: subst_vars_expr(&state.lhs, &map),
+                rhs: subst_vars_expr(&state.rhs, &map),
+                unconstrained_pos: false,
+                is_homogeneous: false,
+                has_abs: state.has_abs,
+                eq_constraint: Some(new_eq),
+                base_actions: state.base_actions.clone(),
             };
-            (
-                "multi_poly_prod",
-                StepProblem {
-                    variables: vars,
-                    assumptions: asms,
-                    goal,
-                    bound_constant: None,
+            Some((
+                next,
+                StepAction::Substitute {
+                    kind: "recip".to_string(),
+                    order: None,
+                    scales: None,
                 },
-            )
+                "recip",
+            ))
         }
     }
 }
 
-fn gen_pipeline_b(rng: &mut Rng, limits: PolyLimits) -> Option<GeneratedChain> {
-    let (family, sp) = sample_pipeline_b_problem(rng);
+/// Forward-Wrapping Pipeline (~75% of slots):
+/// Sample a random seed -> apply 1..3 random forward wrappers -> reverse stack -> replay & verify L0!
+fn gen_forward_wrapped(rng: &mut Rng, limits: PolyLimits) -> Option<GeneratedChain> {
+    let mut state = sample_seed(rng, limits)?;
+    let num_layers = rng.range(1, 4) as usize; // 1, 2, or 3 layers!
+    let mut inv_stack: Vec<StepAction> = Vec::with_capacity(num_layers + state.base_actions.len());
+    let mut top_tag = "wrapped";
+
+    for _ in 0..num_layers {
+        let Some((next_state, inv_act, tag)) = apply_one_wrapper(rng, &state, limits) else {
+            break;
+        };
+        state = next_state;
+        inv_stack.push(inv_act);
+        top_tag = tag;
+    }
+    if inv_stack.is_empty() {
+        return None;
+    }
+    // Reverse wrapper stack so outermost wrapper is undone FIRST, then append inner seed's base_actions!
+    inv_stack.reverse();
+    inv_stack.extend(state.base_actions);
+
+    let sp = clean_problem(
+        rng,
+        StepProblem {
+            variables: state.vars,
+            assumptions: state.assumptions,
+            goal: Relation {
+                lhs: state.lhs,
+                op: RelOp::Ge,
+                rhs: state.rhs,
+            }
+            .to_string(),
+            bound_constant: None,
+        },
+        true,
+    )?;
+
+    // Gate 1: MUST fail MinimalLeafStrategy (0-step)!
     if is_solved_by_minimal_leaf(&sp, limits) {
         return None;
     }
-    let (root_cert, steps) = search_multistep_minimal(&sp, 3)?;
+
+    let (root_cert, steps) = replay_action_stack(&sp, &inv_stack, limits)?;
     if steps.is_empty() {
         return None;
     }
     Some(GeneratedChain {
-        pipeline: "B_multistep",
+        pipeline: "A_forward_wrap",
+        family: top_tag,
+        root_problem: sp,
+        root_cert,
+        steps,
+    })
+}
+
+/// Specialist Pipeline (~25% of slots): covers radical/Holder, tangent, complement-Titu,
+/// prod_one, cbrt_var, factor_amgm, and multi-constraint `Homogenize(expr)` + `AddLemma`.
+fn gen_specialist(rng: &mut Rng, limits: PolyLimits) -> Option<GeneratedChain> {
+    let vars = pick_vars(rng, 3);
+    let (a, b, c) = (&vars[0], &vars[1], &vars[2]);
+    let p = rng.range(1, 10);
+    let q = rng.range(1, 10);
+    let s = rng.range(1, 5);
+
+    let (family, sp, stack) = match rng.range(0, 11) {
+        0 => {
+            // Weighted `recip_radical_holder` (generalized IMO 2001 P2)
+            let target = *rng.pick(&[4i64, 9, 16, 25]);
+            let p2 = rng.range(1, (target - 1).min(10));
+            let r2 = rng.range(0, 3);
+            let q2 = target - p2 - 2 * r2;
+            if q2 <= 0 {
+                return None;
+            }
+            let rhs = match target {
+                4 => "3/2",
+                9 => "1",
+                16 => "3/4",
+                _ => "3/5",
+            };
+            let term = if r2 == 0 {
+                parse(&format!("{a} / sqrt({p2}*{a}^2 + {q2}*{b}*{c})")).ok()?
+            } else {
+                parse(&format!(
+                    "{a} / sqrt({p2}*{a}^2 + {q2}*{b}*{c} + {r2}*({b}^2 + {c}^2))"
+                ))
+                .ok()?
+            };
+            let lhs = cyclic_sum_expr(&term, &vars);
+            let sp = clean_problem(
+                rng,
+                StepProblem {
+                    variables: vars.clone(),
+                    assumptions: pos_assums(&vars, true),
+                    goal: format!("{lhs} >= {rhs}"),
+                    bound_constant: None,
+                },
+                true,
+            )?;
+            let weights = if rng.chance(1, 2) {
+                Some(vec![
+                    format!("{a} + {b} + {c}"),
+                    format!("{b} + {c} + {a}"),
+                    format!("{c} + {a} + {b}"),
+                ])
+            } else {
+                None
+            };
+            (
+                "spec_holder",
+                sp,
+                vec![StepAction::CauchyHolder {
+                    kind: "recip_radical_holder".to_string(),
+                    weights,
+                }],
+            )
+        }
+        1 => {
+            // `radical_cauchy` / `radical_linear` under `a + b + c = 3*s`
+            let mut asms = pos_assums(&vars, true);
+            asms.push(format!("{a} + {b} + {c} = {}", 3 * s));
+            let (goal, act) = if rng.chance(1, 2) {
+                (
+                    format!(
+                        "sqrt({p}*{a} + {q}) + sqrt({p}*{b} + {q}) + sqrt({p}*{c} + {q}) <= sqrt({})",
+                        9 * (p * s + q)
+                    ),
+                    StepAction::CauchyHolder {
+                        kind: "radical_cauchy".to_string(),
+                        weights: None,
+                    },
+                )
+            } else {
+                let m = 3 * s * s;
+                (
+                    format!(
+                        "sqrt({a}^2 + {m}) + sqrt({b}^2 + {m}) + sqrt({c}^2 + {m}) >= {}",
+                        6 * s
+                    ),
+                    StepAction::SumBound {
+                        kind: "radical_linear".to_string(),
+                        bound: None,
+                    },
+                )
+            };
+            let sp = clean_problem(
+                rng,
+                StepProblem {
+                    variables: vars,
+                    assumptions: asms,
+                    goal,
+                    bound_constant: None,
+                },
+                true,
+            )?;
+            ("spec_radical", sp, vec![act])
+        }
+        2 => {
+            // `tangent` under `a + b + c = 3*s`
+            let mut asms = pos_assums(&vars, true);
+            asms.push(format!("{a} + {b} + {c} = {}", 3 * s));
+            let rhs = BigRational::new((3 * p * s * s).into(), (s * s + q).into());
+            let goal = format!(
+                "{p}*{a}^2/({a}^2 + {q}) + {p}*{b}^2/({b}^2 + {q}) + {p}*{c}^2/({c}^2 + {q}) <= {}",
+                fmt_rat(&rhs)
+            );
+            let sp = clean_problem(
+                rng,
+                StepProblem {
+                    variables: vars,
+                    assumptions: asms,
+                    goal,
+                    bound_constant: None,
+                },
+                true,
+            )?;
+            (
+                "spec_tangent",
+                sp,
+                vec![StepAction::SumBound {
+                    kind: "tangent".to_string(),
+                    bound: None,
+                }],
+            )
+        }
+        3 => {
+            // `complement_titu`
+            let rhs = BigRational::new(3.into(), (p + 2 * q).into());
+            let goal = format!(
+                "{a}/({p}*{a} + {q}*({b} + {c})) + {b}/({p}*{b} + {q}*({c} + {a})) + {c}/({p}*{c} + {q}*({a} + {b})) <= {}",
+                fmt_rat(&rhs)
+            );
+            let sp = clean_problem(
+                rng,
+                StepProblem {
+                    variables: vars.clone(),
+                    assumptions: pos_assums(&vars, true),
+                    goal,
+                    bound_constant: None,
+                },
+                true,
+            )?;
+            (
+                "spec_comp_titu",
+                sp,
+                vec![StepAction::CauchyHolder {
+                    kind: "complement_titu".to_string(),
+                    weights: None,
+                }],
+            )
+        }
+        4 => {
+            // `prod_one_poly` under `a*b*c = 1`
+            let mut asms = pos_assums(&vars, true);
+            asms.push(format!("{a}*{b}*{c} = 1"));
+            let goal = format!(
+                "{p}*({a}^3 + {b}^3 + {c}^3) + {q}*({a}*{b} + {b}*{c} + {c}*{a}) >= {}",
+                3 * (p + q)
+            );
+            let sp = clean_problem(
+                rng,
+                StepProblem {
+                    variables: vars,
+                    assumptions: asms,
+                    goal,
+                    bound_constant: None,
+                },
+                true,
+            )?;
+            (
+                "spec_prod_one",
+                sp,
+                vec![StepAction::Substitute {
+                    kind: "prod_one_poly".to_string(),
+                    order: None,
+                    scales: None,
+                }],
+            )
+        }
+        5 => {
+            // `cbrt_var` under `a + b + c = 3*s^3`
+            let mut asms = pos_assums(&vars, true);
+            asms.push(format!("{a} + {b} + {c} = {}", 3 * s * s * s));
+            let goal = format!("{a}^(1/3) + {b}^(1/3) + {c}^(1/3) <= {}", 3 * s);
+            let sp = clean_problem(
+                rng,
+                StepProblem {
+                    variables: vars,
+                    assumptions: asms,
+                    goal,
+                    bound_constant: None,
+                },
+                true,
+            )?;
+            (
+                "spec_cbrt",
+                sp,
+                vec![StepAction::Substitute {
+                    kind: "cbrt_var".to_string(),
+                    order: None,
+                    scales: None,
+                }],
+            )
+        }
+        6 => {
+            // Genuine NON-`abs` CaseSplit: degree-5 Schur / symmetric ordered split `CaseSplit(a - b) -> buffalo`
+            let goal = format!(
+                "{p}*({a}^3*({a} - {b})*({a} - {c}) + {b}^3*({b} - {c})*({b} - {a}) + {c}^3*({c} - {a})*({c} - {b})) + {q}*({a} - {b})^2*({b} - {c})^2 >= 0"
+            );
+            let sp = clean_problem(
+                rng,
+                StepProblem {
+                    variables: vars.clone(),
+                    assumptions: pos_assums(&vars, true),
+                    goal,
+                    bound_constant: None,
+                },
+                true,
+            )?;
+            (
+                "spec_casesplit_noabs",
+                sp,
+                vec![
+                    StepAction::CaseSplit {
+                        expr: format!("{a} - {b}"),
+                    },
+                    StepAction::Substitute {
+                        kind: "buffalo".to_string(),
+                        order: None,
+                        scales: None,
+                    },
+                ],
+            )
+        }
+        7 => {
+            // 4-var rational homogeneous `term_bound` (cleared degree = 8 -> BEYOND BASELINE!):
+            // `sum p*a^2 / (a^2 + b^2 + 2*c*d) >= p` via `bound = p*a^2 / (a^2 + b^2 + c^2 + d^2)`!
+            let vars4 = pick_vars(rng, 4);
+            let (x, y, z, w) = (&vars4[0], &vars4[1], &vars4[2], &vars4[3]);
+            let b_str =
+                clean_ast(&parse(&format!("{p}*{x}^2 / ({x}^2 + {y}^2 + {z}^2 + {w}^2)")).ok()?)
+                    .to_string();
+            let term_clean = if rng.chance(1, 2) {
+                parse(&format!("{p}*{x}^2 / ({x}^2 + {y}^2 + 2*{z}*{w})")).ok()?
+            } else {
+                parse(&format!("{p}*{x}^2 / ({x}^2 + 2*{y}*{z} + {w}^2)")).ok()?
+            };
+            let lhs = cyclic_sum_expr(&term_clean, &vars4);
+            let sp = clean_problem(
+                rng,
+                StepProblem {
+                    variables: vars4.clone(),
+                    assumptions: pos_assums(&vars4, true),
+                    goal: format!("{lhs} >= {p}"),
+                    bound_constant: None,
+                },
+                true,
+            )?;
+            (
+                "spec_rat_term_bound",
+                sp,
+                vec![StepAction::SumBound {
+                    kind: "term_bound".to_string(),
+                    bound: Some(b_str),
+                }],
+            )
+        }
+        8 => {
+            // 4-var weighted Titu: `sum x^3/(p*x^2 + q*y*z) >= (x+y+z+w)/(p+q)` with `weights: [x,y,z,w]`
+            let vars4 = pick_vars(rng, 4);
+            let (x, y, z, w) = (&vars4[0], &vars4[1], &vars4[2], &vars4[3]);
+            let term = parse(&format!("{x}^3 / ({p}*{x}^2 + {q}*{y}*{z})")).ok()?;
+            let lhs = cyclic_sum_expr(&term, &vars4);
+            let rhs = clean_ast(&parse(&format!("({x} + {y} + {z} + {w}) / {}", p + q)).ok()?);
+            let sp = clean_problem(
+                rng,
+                StepProblem {
+                    variables: vars4.clone(),
+                    assumptions: pos_assums(&vars4, true),
+                    goal: format!("{lhs} >= {rhs}"),
+                    bound_constant: None,
+                },
+                true,
+            )?;
+            (
+                "spec_weighted_titu",
+                sp,
+                vec![StepAction::CauchyHolder {
+                    kind: "titu".to_string(),
+                    weights: Some(vars4),
+                }],
+            )
+        }
+        9 => {
+            // 4-var multiplicative `factor_amgm`: `(p*x+q)*(p*y+q)*(p*z+q)*(p*w+q) <= (p*s+q)^4`
+            let vars4 = pick_vars(rng, 4);
+            let (x, y, z, w) = (&vars4[0], &vars4[1], &vars4[2], &vars4[3]);
+            let mut asms = pos_assums(&vars4, true);
+            asms.push(format!("{x} + {y} + {z} + {w} = {}", 4 * s));
+            let rhs_v = (p * s + q).pow(4);
+            let goal = format!(
+                "({p}*{x} + {q})*({p}*{y} + {q})*({p}*{z} + {q})*({p}*{w} + {q}) <= {rhs_v}"
+            );
+            let sp = clean_problem(
+                rng,
+                StepProblem {
+                    variables: vars4,
+                    assumptions: asms,
+                    goal,
+                    bound_constant: None,
+                },
+                true,
+            )?;
+            (
+                "spec_factor_amgm",
+                sp,
+                vec![StepAction::ProdBound {
+                    kind: "factor_amgm".to_string(),
+                }],
+            )
+        }
+        _ => {
+            // Multi-constraint `Homogenize(expr)` on degree-5 constrained rational
+            let r = rng.range(1, 9);
+            let eq_str = clean_goal_str(&format!("{a} + {b} + {c} = {}", 3 * s))?;
+            let mut asms = pos_assums(&vars, true);
+            asms.push(format!("{a} + {b} + {c} > 0"));
+            asms.push(eq_str.clone());
+            let rhs = BigRational::new((3 * p * s).into(), (q + r).into());
+            let goal = format!(
+                "{p}*({a}^3/({q}*{b}^2 + {r}*{c}^2) + {b}^3/({q}*{c}^2 + {r}*{a}^2) + {c}^3/({q}*{a}^2 + {r}*{b}^2)) >= {}",
+                fmt_rat(&rhs)
+            );
+            let sp = clean_problem(
+                rng,
+                StepProblem {
+                    variables: vars,
+                    assumptions: asms,
+                    goal,
+                    bound_constant: None,
+                },
+                true,
+            )?;
+            (
+                "spec_homog",
+                sp,
+                vec![StepAction::Homogenize { expr: Some(eq_str) }],
+            )
+        }
+    };
+
+    if is_solved_by_minimal_leaf(&sp, limits) {
+        return None;
+    }
+    let (root_cert, steps) = replay_action_stack(&sp, &stack, limits)?;
+    if steps.is_empty() {
+        return None;
+    }
+    Some(GeneratedChain {
+        pipeline: "B_specialist",
         family,
         root_problem: sp,
         root_cert,
@@ -1535,22 +1879,15 @@ fn gen_pipeline_b(rng: &mut Rng, limits: PolyLimits) -> Option<GeneratedChain> {
 
 fn sample_one_chain(slot: usize, seed: u64, limits: PolyLimits) -> Option<GeneratedChain> {
     let mut rng = Rng::new(seed ^ ((slot as u64).wrapping_mul(0x517c_c1b7_2722_0a95)));
-    // ~55% Pipeline A (slots % 20 in 0..11), ~45% Pipeline B (slots % 20 in 11..20)
-    match slot % 20 {
-        0..=2 => gen_a1_term_bound(&mut rng, limits),
-        3..=4 => gen_a2_cauchy_weighted(&mut rng, limits),
-        5..=6 => gen_a3_case_split(&mut rng, limits),
-        7..=8 => gen_a4_insert_bridge(&mut rng, limits),
-        9 => gen_a5_add_lemma(&mut rng, limits),
-        10 => gen_a6_homogenize_select(&mut rng, limits),
-        _ => gen_pipeline_b(&mut rng, limits),
+    // 75% AlphaGeometry-style Multi-Layer Forward Wrapping, 25% Specialist Actions
+    if slot % 4 < 3 {
+        gen_forward_wrapped(&mut rng, limits)
+    } else {
+        gen_specialist(&mut rng, limits)
     }
 }
 
-/// Generate a balanced, zero-leakage, Gate-1-enforced L0-verified dataset and write:
-/// - `synth_train.jsonl`, `synth_val.jsonl`
-/// - `sft_train.jsonl`, `sft_val.jsonl` (pure single-turn JSON actions, zero CoT, zero error demos)
-/// - `stats.json`
+/// Generate a high-diversity, AST-cleaned, zero-leakage L0-verified dataset.
 pub fn generate_synth_dataset(
     bench_dir: &Path,
     out_dir: &Path,
@@ -1576,13 +1913,16 @@ pub fn generate_synth_dataset(
     let mut minimal_rejected_roots = 0usize;
     let mut sample_certs: Vec<(StepProblem, ProofCert)> = Vec::new();
     let mut audit_roots: Vec<StepProblem> = Vec::new();
-    let mut by_family_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut by_action_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut by_skel_counts: BTreeMap<String, usize> = BTreeMap::new();
 
-    let family_cap = (target_traces * 28 / 100).max(40);
+    let action_cap = (target_traces * 18 / 100).max(20);
+    let skel_cap = (target_traces / 60).clamp(10, 300);
+
     let batch_size = (worker_threads * 8)
         .max(32)
         .min(target_traces.saturating_mul(4).max(32));
-    let max_attempts = target_traces.saturating_mul(24).max(20_000);
+    let max_attempts = target_traces.saturating_mul(32).max(24_000);
     let mut cursor = 0usize;
     let mut root_id = 0usize;
 
@@ -1599,8 +1939,23 @@ pub fn generate_synth_dataset(
         });
 
         for chain in batch_results.into_iter().flatten() {
-            let fam_cnt = by_family_counts.get(chain.family).copied().unwrap_or(0);
-            if fam_cnt >= family_cap {
+            // Reject overly verbose actions (e.g. 15-monomial expanded bridges) so the 2B model
+            // only learns concise, human-predictable algebraic expressions (<= 140 chars JSON)!
+            if chain.steps.iter().any(|(_, act)| {
+                serde_json::to_string(act)
+                    .map(|s| s.len() > 140)
+                    .unwrap_or(true)
+            }) {
+                continue;
+            }
+            if let Some((_, root_act)) = chain.steps.first() {
+                let ak = action_kind_label(root_act);
+                if by_action_counts.get(&ak).copied().unwrap_or(0) >= action_cap {
+                    continue;
+                }
+            }
+            let r_skel = skeleton_key(&chain.root_problem.variables, &chain.root_problem.goal);
+            if by_skel_counts.get(&r_skel).copied().unwrap_or(0) >= skel_cap {
                 continue;
             }
 
@@ -1628,6 +1983,7 @@ pub fn generate_synth_dataset(
                 continue;
             }
 
+            *by_skel_counts.entry(r_skel).or_insert(0) += 1;
             minimal_rejected_roots += 1;
             if audit_roots.len() < 200 {
                 audit_roots.push(chain.root_problem.clone());
@@ -1637,10 +1993,13 @@ pub fn generate_synth_dataset(
             }
 
             let depth = chain.steps.len();
-            let cert_steps = 1;
             root_id += 1;
 
             for (step_idx, (sp, act)) in chain.steps.into_iter().enumerate() {
+                let ak = action_kind_label(&act);
+                if step_idx > 0 && by_action_counts.get(&ak).copied().unwrap_or(0) >= action_cap {
+                    continue;
+                }
                 let step_key = format!(
                     "{}|ACT[{}]",
                     canonical_problem_key(&sp.variables, &sp.assumptions, &sp.goal),
@@ -1649,24 +2008,27 @@ pub fn generate_synth_dataset(
                 if step_idx > 0 && !seen.insert(step_key) {
                     continue;
                 }
-                if chain.pipeline == "A_reverse" {
+                if chain.pipeline == "A_forward_wrap" {
                     pipeline_a_traces += 1;
                 } else {
                     pipeline_b_traces += 1;
                 }
-                *by_family_counts
-                    .entry(chain.family.to_string())
-                    .or_insert(0) += 1;
+                *by_action_counts.entry(ak.clone()).or_insert(0) += 1;
                 traces.push(SynthTrace {
                     id: format!("synth_{root_id:06}_s{step_idx}"),
                     pipeline: chain.pipeline.to_string(),
                     family: chain.family.to_string(),
-                    action_kind: action_kind_label(&act),
+                    action_kind: ak,
                     depth,
                     step_idx,
-                    problem: sp,
+                    problem: StepProblem {
+                        variables: sp.variables,
+                        assumptions: sp.assumptions,
+                        goal: clean_goal_str(&sp.goal).unwrap_or(sp.goal),
+                        bound_constant: sp.bound_constant,
+                    },
                     action: act,
-                    cert_steps,
+                    cert_steps: 1,
                 });
                 if traces.len() >= target_traces {
                     break;
@@ -1678,8 +2040,9 @@ pub fn generate_synth_dataset(
         }
         cursor = end;
         eprintln!(
-            "synth-data progress: cursor={cursor}/{max_attempts} traces={}/{target_traces} (A={pipeline_a_traces}, B={pipeline_b_traces}, roots={minimal_rejected_roots})",
-            traces.len()
+            "synth-data progress: cursor={cursor}/{max_attempts} traces={}/{target_traces} (wrap={pipeline_a_traces}, spec={pipeline_b_traces}, roots={minimal_rejected_roots}, skels={})",
+            traces.len(),
+            by_skel_counts.len()
         );
     }
 
@@ -1700,7 +2063,7 @@ pub fn generate_synth_dataset(
         ));
     }
 
-    // Parallel Gate-2 audit: measure how many sampled roots stump full `BaselineStrategy`.
+    // Parallel Gate-2 audit on sampled roots.
     let baseline_audited_roots = audit_roots.len();
     let baseline_rejected_roots: usize = pool.install(|| {
         audit_roots
@@ -1770,6 +2133,7 @@ pub fn generate_synth_dataset(
         minimal_rejected_roots,
         baseline_audited_roots,
         baseline_rejected_roots,
+        unique_skeletons: by_skel_counts.len(),
         by_action,
         by_family,
         by_depth,
@@ -1803,8 +2167,8 @@ mod tests {
     }
 
     #[test]
-    fn small_two_gate_generation_verifies_l0() {
-        let tmp = std::env::temp_dir().join("genesis_synth_v4_test");
+    fn small_forward_wrap_generation_verifies_l0() {
+        let tmp = std::env::temp_dir().join("genesis_synth_v5_test");
         let _ = fs::remove_dir_all(&tmp);
         let Ok(stats) = generate_synth_dataset(Path::new("nonexistent_dir"), &tmp, 8, 2, 4, 42)
         else {

@@ -6,11 +6,13 @@ pub mod bound_rel;
 pub mod buffalo;
 pub mod casesplit;
 pub mod cauchy;
+pub mod constraint_homog;
 pub mod counterexample;
 pub mod holder;
 pub mod l1_apply;
 pub mod multistep;
 pub mod pcf;
+pub mod rad_env;
 pub mod rad_lower;
 pub mod sos;
 pub mod step_env;
@@ -239,8 +241,11 @@ impl Strategy for BaselineStrategy {
         ) {
             return SolveOutcome::Proved(cert);
         }
-        // Step 3e: pure-L0 Hölder lower bound & Cauchy-Schwarz upper bound for `sum P_i / sqrt(D_i)`.
+        // Step 3e: pure-L0 Hölder lower bound & Cauchy-Schwarz upper bound for `sum P_i / sqrt(D_i)` and `sum P_i / D_i^(1/3)`.
         if let Some(cert) = holder::prove_recip_radical_via_holder(problem, self, config, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = holder::prove_recip_cuberoot_via_holder(problem, self, config, limits) {
             return SolveOutcome::Proved(cert);
         }
         if let Some(cert) =
@@ -414,6 +419,31 @@ impl Strategy for BaselineStrategy {
 
         // Step 5: budgeted deterministic multi-step reasoning (`sqrt-var subst`, `general recip subst`).
         if let Some(cert) = multistep::prove_multistep(problem, self, config, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+
+        // Step 5b: pure-L0 rational radical envelopes (`sqrt(E) >= 2TE/(E+T^2)` / `<= (E+T^2)/(2T)`).
+        if let Some(cert) = rad_env::prove_via_rational_sqrt_envelope(problem, self, config, limits)
+        {
+            return SolveOutcome::Proved(cert);
+        }
+
+        // Step 5c: pure-L0 constraint-driven homogenization (unused constraints, `P <= C`, `P_high = P_low`).
+        if let Some(cert) =
+            constraint_homog::prove_via_drop_unused_constraints(problem, self, config, limits)
+        {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = constraint_homog::prove_via_ineq_homog(problem, self, config, limits) {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) = constraint_homog::prove_via_rat_eq_homog(problem, self, config, limits)
+        {
+            return SolveOutcome::Proved(cert);
+        }
+        if let Some(cert) =
+            constraint_homog::prove_via_real_prod_one_sq_amgm(problem, config, limits)
+        {
             return SolveOutcome::Proved(cert);
         }
 

@@ -222,17 +222,19 @@ impl CertBuilder {
         None
     }
 
-    /// Prove strict positivity of a 2-variable positive-definite homogeneous quadratic form
-    /// `A*x^2 + B*x*y + C*y^2` (`A > 0, C > 0, 4*A*C > B^2`) when at least one of `x, y` is `> 0`
-    /// (e.g., `b^2 - b*c + c^2 = (1/4)*(2*b - c)^2 + (3/4)*c^2 > 0`).
+    /// Prove strict positivity of:
+    /// (a) a 1-variable positive-definite quadratic `A*x^2 + B*x + C` (`A > 0, 4*A*C > B^2`), or
+    /// (b) a 2-variable positive-definite homogeneous quadratic `A*x^2 + B*x*y + C*y^2`
+    ///     (`A > 0, C > 0, 4*A*C > B^2`) when at least one of `x, y` is `> 0`.
     fn prove_quadratic_form_pos(&mut self, poly: &Poly) -> Option<usize> {
         if poly.degree() != 2 || poly.terms().len() < 2 || poly.terms().len() > 3 {
             return None;
         }
         let mut vars: Vec<String> = Vec::new();
+        let mut all_deg2 = true;
         for m in poly.terms().keys() {
             if m.degree() != 2 {
-                return None;
+                all_deg2 = false;
             }
             for v in m.powers().keys() {
                 if !vars.contains(v) {
@@ -240,13 +242,6 @@ impl CertBuilder {
                 }
             }
         }
-        if vars.len() != 2 {
-            return None;
-        }
-        let (x, y) = (&vars[0], &vars[1]);
-        let m_xx = Poly::var(x).pow(2, self.limits).ok()?;
-        let m_yy = Poly::var(y).pow(2, self.limits).ok()?;
-        let m_xy = Poly::var(x).mul(&Poly::var(y), self.limits).ok()?;
         let zero = BigRational::zero();
         let coeff_of = |p: &Poly, basis: &Poly| -> BigRational {
             basis
@@ -256,6 +251,45 @@ impl CertBuilder {
                 .and_then(|m| p.terms().get(m).cloned())
                 .unwrap_or_else(|| zero.clone())
         };
+        if vars.len() == 1 {
+            let x = &vars[0];
+            let m_xx = Poly::var(x).pow(2, self.limits).ok()?;
+            let m_x = Poly::var(x);
+            let m_1 = Poly::one();
+            let a = coeff_of(poly, &m_xx);
+            let b = coeff_of(poly, &m_x);
+            let c = coeff_of(poly, &m_1);
+            let four = BigRational::from_integer(4.into());
+            let disc = &four * &a * &c - &b * &b;
+            if a.is_positive() && disc.is_positive() {
+                let two = BigRational::from_integer(2.into());
+                let shift = &b / (&two * &a);
+                let lin = Poly::var(x).add(&Poly::constant(shift), self.limits).ok()?;
+                let sq_step = self.push_step(L0Rule::SquareNonNeg(lin.to_expr()));
+                let a_pos = self.push_step(L0Rule::ConstPos(a.clone()));
+                let t1 = self.push_step(L0Rule::MulNonNeg(a_pos, sq_step));
+                let rem = &disc / (&four * &a);
+                let rem_pos = self.push_step(L0Rule::ConstPos(rem));
+                let sum = self.push_step(L0Rule::AddNonNeg(t1, rem_pos));
+                let id = self.push_step(L0Rule::PolyIdentity {
+                    target: poly.to_expr(),
+                    base: Some(sum),
+                    ideal_terms: vec![],
+                });
+                self.pos_steps.insert(poly.clone(), id);
+                self.nonneg_steps.entry(poly.clone()).or_insert(id);
+                self.nz_steps.entry(poly.clone()).or_insert(id);
+                return Some(id);
+            }
+            return None;
+        }
+        if !all_deg2 || vars.len() != 2 {
+            return None;
+        }
+        let (x, y) = (&vars[0], &vars[1]);
+        let m_xx = Poly::var(x).pow(2, self.limits).ok()?;
+        let m_yy = Poly::var(y).pow(2, self.limits).ok()?;
+        let m_xy = Poly::var(x).mul(&Poly::var(y), self.limits).ok()?;
         let a = coeff_of(poly, &m_xx);
         let b = coeff_of(poly, &m_xy);
         let c = coeff_of(poly, &m_yy);

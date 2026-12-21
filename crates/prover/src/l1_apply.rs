@@ -1206,15 +1206,14 @@ pub fn prove_cuberoot_sum_via_power_mean(
     let mut rads: Vec<Expr> = Vec::with_capacity(m);
     for t in &raw_terms {
         let (p, a, k) = extract_poly_kth_root(t, limits)?;
-        if k != 3 || p != Poly::one() || a.denominators().iter().any(|d| !matches!(d, Expr::Num(_)))
-        {
+        if k != 3 || p != Poly::one() || a.has_radicals() {
             return None;
         }
         rads.push(a);
     }
 
     let r_cube = cube_expr_elim_cbrt(other_side)?;
-    if r_cube.has_radicals() || !r_cube.denominators().is_empty() {
+    if r_cube.has_radicals() {
         return None;
     }
 
@@ -1223,15 +1222,15 @@ pub fn prove_cuberoot_sum_via_power_mean(
     let lhs_red = Expr::mk_mul(Expr::int(m_sq), sum_a);
     let reduced_goal = if rad_on_lhs {
         Relation {
-            lhs: lhs_red,
+            lhs: lhs_red.clone(),
             op: RelOp::Le,
-            rhs: r_cube,
+            rhs: r_cube.clone(),
         }
     } else {
         Relation {
-            lhs: r_cube,
+            lhs: r_cube.clone(),
             op: RelOp::Ge,
-            rhs: lhs_red,
+            rhs: lhs_red.clone(),
         }
     };
     let reduced_prob = Problem {
@@ -1265,8 +1264,14 @@ pub fn prove_cuberoot_sum_via_power_mean(
     let mut r_vars: Vec<String> = Vec::with_capacity(m);
     let mut r_nns: Vec<usize> = Vec::with_capacity(m);
     let mut r_eqs: Vec<usize> = Vec::with_capacity(m);
+    let mut rad_nums: Vec<Poly> = Vec::with_capacity(m);
+    let mut rad_dens: Vec<Poly> = Vec::with_capacity(m);
     for (idx, a) in rads.iter().enumerate() {
-        let nn = builder.prove_pos(a).or_else(|| builder.prove_nonneg(a))?;
+        let (na, da) = Poly::rational_from_expr(a, limits).ok()?;
+        let _da_pos = builder.prove_pos(&da.to_expr())?;
+        let nn = builder
+            .prove_pos(&na.to_expr())
+            .or_else(|| builder.prove_nonneg(&na.to_expr()))?;
         let v = format!("__pm{idx}");
         let lidx = builder.radical_lifts.len();
         builder.radical_lifts.push(RadicalLift {
@@ -1281,6 +1286,8 @@ pub fn prove_cuberoot_sum_via_power_mean(
         r_vars.push(v);
         r_nns.push(rnn);
         r_eqs.push(req);
+        rad_nums.push(na);
+        rad_dens.push(da);
     }
 
     // Lift any cube roots in `other_side` (`R`), e.g. `2^(2/3) * (a+b)^(1/3)` or `3 * 2^(1/3)`.
@@ -1290,9 +1297,11 @@ pub fn prove_cuberoot_sum_via_power_mean(
         if deg != 3 {
             return None;
         }
+        let (nrad, drad) = Poly::rational_from_expr(&rad, limits).ok()?;
+        let _drad_pos = builder.prove_pos(&drad.to_expr())?;
         let nn = builder
-            .prove_pos(&rad)
-            .or_else(|| builder.prove_nonneg(&rad))?;
+            .prove_pos(&nrad.to_expr())
+            .or_else(|| builder.prove_nonneg(&nrad.to_expr()))?;
         let v = format!("__pmr{rhs_cnt}");
         let lidx = builder.radical_lifts.len();
         builder.radical_lifts.push(RadicalLift {
@@ -1304,12 +1313,15 @@ pub fn prove_cuberoot_sum_via_power_mean(
         let rnn = builder.push_step(L0Rule::RadicalNonNeg(lidx));
         let req = builder.push_step(L0Rule::RadicalEq(lidx));
         builder.nonneg_steps.insert(Poly::var(&v), rnn);
-        if builder.prove_pos(&rad).is_some() {
+        if builder.prove_pos(&nrad.to_expr()).is_some() {
             builder.pos_steps.insert(Poly::var(&v), rnn);
         }
         rhs_lifted = rhs_lifted.replace_frac_power(&rad, 3, &v);
-        let rp = Poly::from_expr(&rad, limits).ok()?;
-        let eq_p = Poly::var(&v).pow(3, limits).ok()?.sub(&rp, limits).ok()?;
+        let eq_p = drad
+            .mul(&Poly::var(&v).pow(3, limits).ok()?, limits)
+            .ok()?
+            .sub(&nrad, limits)
+            .ok()?;
         rhs_eqs.push((eq_p, req, 3));
     }
     if rhs_lifted.has_radicals() {
@@ -1354,38 +1366,100 @@ pub fn prove_cuberoot_sum_via_power_mean(
         builder.push_step(L0Rule::AddNonNeg(t_a, t_b))
     };
 
-    // Replace `r_i^3` with `A_i` via `r_eqs` to get `m^2 * sum A_i - (sum r_i)^3 >= 0`!
+    // Scale `pm_sos` by `d_prod = prod_i d_i > 0` and replace `d_i * r_i^3` with `n_i` via `r_eqs`!
+    let mut d_prod = Poly::one();
+    for da in &rad_dens {
+        d_prod = d_prod.mul(da, limits).ok()?;
+    }
+    let pm_sos_scaled = if d_prod == Poly::one() {
+        pm_sos
+    } else {
+        let dp_pos = builder.prove_pos(&d_prod.to_expr())?;
+        builder.push_step(L0Rule::MulNonNeg(dp_pos, pm_sos))
+    };
+
     let mut sum_r_poly = Poly::zero();
-    let mut sum_a_poly = Poly::zero();
+    let mut sum_q_n_poly = Poly::zero();
+    let mut pm_ideal: Vec<(Expr, usize)> = Vec::with_capacity(m);
     for i in 0..m {
         sum_r_poly = sum_r_poly.add(&Poly::var(&r_vars[i]), limits).ok()?;
-        sum_a_poly = sum_a_poly
-            .add(&Poly::from_expr(&rads[i], limits).ok()?, limits)
+        let mut q_i = Poly::one();
+        for (j, dj) in rad_dens.iter().enumerate() {
+            if j != i {
+                q_i = q_i.mul(dj, limits).ok()?;
+            }
+        }
+        sum_q_n_poly = sum_q_n_poly
+            .add(&q_i.mul(&rad_nums[i], limits).ok()?, limits)
             .ok()?;
+        let coeff = q_i.scale(&BigRational::from_integer(BigInt::from(-m_sq)));
+        pm_ideal.push((coeff.to_expr(), r_eqs[i]));
     }
-    let pm_target = sum_a_poly
+    let pm_target = sum_q_n_poly
         .scale(&BigRational::from_integer(BigInt::from(m_sq)))
-        .sub(&sum_r_poly.pow(3, limits).ok()?, limits)
+        .sub(
+            &d_prod.mul(&sum_r_poly.pow(3, limits).ok()?, limits).ok()?,
+            limits,
+        )
         .ok()?;
-    let pm_ideal: Vec<(Expr, usize)> = r_eqs.iter().map(|&s| (Expr::int(-m_sq), s)).collect();
     let pm_ge = builder.push_step(L0Rule::PolyIdentity {
         target: pm_target.to_expr(),
-        base: Some(pm_sos),
+        base: Some(pm_sos_scaled),
         ideal_terms: pm_ideal,
     });
 
-    // Splice `reduced_cert` (`R^3 - m^2 * sum A_i >= 0`) and add `pm_ge` -> `R^3 - (sum r_i)^3 >= 0`!
+    // Splice `reduced_cert` (`n_r3 * d_l - n_l * d_r3 >= 0`) and combine with `pm_ge`!
     let offset = builder.steps.len();
     for rule in &reduced_cert.steps {
         builder.push_step(shift_rule(rule, offset));
     }
+    for (g_expr, g_step) in &reduced_cert.denom_guards {
+        builder.denom_guards.push((g_expr.clone(), g_step + offset));
+    }
     let red_concl = reduced_cert.conclusion + offset;
-    let combined = builder.push_step(L0Rule::AddNonNeg(red_concl, pm_ge));
 
-    // Link `R_lifted^3 - (sum r_i)^3` to `combined` modulo `rhs_eqs`!
-    let r_poly = Poly::from_expr(&rhs_lifted, limits).ok()?;
-    let target_poly = r_poly.sub(&sum_r_poly, limits).ok()?;
-    let r_pos = builder.prove_pos(&rhs_lifted)?;
+    let (_, d_l) = Poly::rational_from_expr(&lhs_red, limits).ok()?;
+    let (n_r3, d_r3) = Poly::rational_from_expr(&r_cube, limits).ok()?;
+    let red_scaled = if d_prod == Poly::one() {
+        red_concl
+    } else {
+        let dp_pos = builder.prove_pos(&d_prod.to_expr())?;
+        builder.push_step(L0Rule::MulNonNeg(dp_pos, red_concl))
+    };
+    let dl_dr3 = d_l.mul(&d_r3, limits).ok()?;
+    let pm_scaled = if dl_dr3 == Poly::one() {
+        pm_ge
+    } else {
+        let dl_dr3_pos = builder.prove_pos(&dl_dr3.to_expr())?;
+        builder.push_step(L0Rule::MulNonNeg(dl_dr3_pos, pm_ge))
+    };
+    let combined_raw = builder.push_step(L0Rule::AddNonNeg(red_scaled, pm_scaled));
+
+    // Cancel `d_prod * d_l > 0` to get `n_r3 - d_r3 * (sum r_i)^3 >= 0`!
+    let dp_dl = d_prod.mul(&d_l, limits).ok()?;
+    let combined = if dp_dl == Poly::one() {
+        combined_raw
+    } else {
+        let dp_dl_pos = builder.prove_pos(&dp_dl.to_expr())?;
+        let quot_p = n_r3
+            .sub(
+                &d_r3.mul(&sum_r_poly.pow(3, limits).ok()?, limits).ok()?,
+                limits,
+            )
+            .ok()?;
+        builder.push_step(L0Rule::DivPosFactor {
+            product_step: combined_raw,
+            pos_factor_step: dp_dl_pos,
+            quotient: quot_p.to_expr(),
+        })
+    };
+
+    // Link `n_r^3 - (d_r * sum r_i)^3` to `combined` modulo `rhs_eqs`!
+    let (n_r, d_r) = Poly::rational_from_expr(&rhs_lifted, limits).ok()?;
+    let d_r_sum_r = d_r.mul(&sum_r_poly, limits).ok()?;
+    let target_poly = n_r.sub(&d_r_sum_r, limits).ok()?;
+    let r_pos = builder.prove_pos(&n_r.to_expr())?;
+    let d_r_pos = builder.prove_pos(&d_r.to_expr())?;
     let sum_r_nn = {
         let mut acc = r_nns[0];
         for &rn in &r_nns[1..] {
@@ -1393,26 +1467,32 @@ pub fn prove_cuberoot_sum_via_power_mean(
         }
         acc
     };
-    // Divisor `R^2 + R*S + S^2 > 0`!
+    let dr_sum_r_nn = if d_r == Poly::one() {
+        sum_r_nn
+    } else {
+        builder.push_step(L0Rule::MulNonNeg(d_r_pos, sum_r_nn))
+    };
+    // Divisor `n_r^2 + n_r*(d_r*S) + (d_r*S)^2 > 0`!
     let r2_pos = builder.push_step(L0Rule::MulPos(r_pos, r_pos));
-    let rs_nn = builder.push_step(L0Rule::MulNonNeg(r_pos, sum_r_nn));
-    let s2_nn = builder.push_step(L0Rule::MulNonNeg(sum_r_nn, sum_r_nn));
+    let rs_nn = builder.push_step(L0Rule::MulNonNeg(r_pos, dr_sum_r_nn));
+    let s2_nn = builder.push_step(L0Rule::MulNonNeg(dr_sum_r_nn, dr_sum_r_nn));
     let d1 = builder.push_step(L0Rule::AddNonNeg(r2_pos, rs_nn));
     let div_pos = builder.push_step(L0Rule::AddNonNeg(d1, s2_nn));
 
-    let cube_diff = r_poly
+    let cube_diff = n_r
         .pow(3, limits)
         .ok()?
-        .sub(&sum_r_poly.pow(3, limits).ok()?, limits)
+        .sub(&d_r_sum_r.pow(3, limits).ok()?, limits)
         .ok()?;
-    let r_cube_poly = Poly::from_expr(&cube_expr_elim_cbrt(other_side)?, limits).ok()?;
-    let gap_rhs = r_poly.pow(3, limits).ok()?.sub(&r_cube_poly, limits).ok()?;
+    let gap_rhs = n_r.pow(3, limits).ok()?.sub(&n_r3, limits).ok()?;
     let mut rhs_ideal: Vec<(Expr, usize)> = Vec::new();
     if !gap_rhs.is_zero() {
+        if d_r != Poly::one() {
+            return None;
+        }
         // Reduce `gap_rhs` using `rhs_eqs` (supports 1 or 2 cube-root factors in `R`, e.g., `2^(2/3)*(a+b)^(1/3)`).
         let mut rem = gap_rhs;
         for (eq_p, req_step, _) in &rhs_eqs {
-            // Find the lifted var name in `eq_p` (`v^3 - rad`).
             let v_name = eq_p
                 .terms()
                 .keys()

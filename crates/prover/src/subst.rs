@@ -17,11 +17,11 @@
 use crate::buffalo::prove_via_buffalo_way;
 use crate::cauchy::{prove_via_complement_titu, prove_via_titu_cauchy};
 use crate::sos::prove_inequality_sos;
-use egraph::CertBuilder;
 use expr::{Expr, Poly, PolyLimits, RelOp, Relation};
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{One, Signed, Zero};
+use proof::CertBuilder;
 use std::collections::BTreeMap;
 use verify::{CaseSplitCert, L0Rule, Problem, ProofCert, verify_proof};
 

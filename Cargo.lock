@@ -146,11 +146,11 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "discover",
- "egraph",
  "expr",
  "flate2",
  "num-bigint",
  "num-rational",
+ "proof",
  "prover",
  "rayon",
  "serde",
@@ -589,7 +589,6 @@ dependencies = [
 name = "discover"
 version = "0.1.0"
 dependencies = [
- "egraph",
  "expr",
  "num-bigint",
  "num-rational",
@@ -786,6 +785,7 @@ dependencies = [
  "expr",
  "num-rational",
  "num-traits",
+ "proof",
  "serde",
  "thiserror 2.0.21",
  "verify",
@@ -1567,6 +1567,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "proof"
+version = "0.1.0"
+dependencies = [
+ "expr",
+ "num-rational",
+ "num-traits",
+ "verify",
+]
+
+[[package]]
 name = "proptest"
 version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1591,11 +1601,11 @@ name = "prover"
 version = "0.1.0"
 dependencies = [
  "clarabel",
- "egraph",
  "expr",
  "num-bigint",
  "num-rational",
  "num-traits",
+ "proof",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

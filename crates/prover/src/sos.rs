@@ -8,13 +8,13 @@
 use crate::counterexample::snap_rational;
 use clarabel::algebra::CscMatrix;
 use clarabel::solver::{DefaultSettings, DefaultSolver, IPSolver, SolverStatus, SupportedConeT};
-use egraph::CertBuilder;
 use expr::{Expr, Monomial, Poly, PolyLimits, RelOp};
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{One, Signed, ToPrimitive, Zero};
+use proof::relocate::shift_rule;
 use std::collections::{BTreeMap, BTreeSet};
-use verify::{Homogenization, L0Rule, Problem, ProofCert, RadicalLift, verify_proof};
+use verify::{Homogenization, L0Rule, Problem, ProofCert, verify_proof};
 
 type SosBlocks = Vec<(Option<usize>, Vec<(BigRational, Poly)>)>;
 
@@ -770,6 +770,7 @@ fn solve_weighted_sos_unscaled(
         solver.solution.status,
         SolverStatus::Solved | SolverStatus::AlmostSolved
     ) {
+        crate::diagnostics::record(|e| e.numerical_failure += 1);
         return None;
     }
 
@@ -793,6 +794,7 @@ fn solve_weighted_sos_unscaled(
             return Some(res);
         }
     }
+    crate::diagnostics::record(|e| e.exact_reconstruction_failure += 1);
     None
 }
 
@@ -1407,6 +1409,7 @@ fn solve_weighted_sos_facial(
         solver.solution.status,
         SolverStatus::Solved | SolverStatus::AlmostSolved
     ) {
+        crate::diagnostics::record(|e| e.numerical_failure += 1);
         return None;
     }
 
@@ -1431,6 +1434,7 @@ fn solve_weighted_sos_facial(
             return Some(res);
         }
     }
+    crate::diagnostics::record(|e| e.exact_reconstruction_failure += 1);
     None
 }
 
@@ -2208,6 +2212,7 @@ fn solve_weighted_sos_facial_at_points(
         solver.solution.status,
         SolverStatus::Solved | SolverStatus::AlmostSolved
     ) {
+        crate::diagnostics::record(|e| e.numerical_failure += 1);
         return None;
     }
 
@@ -2376,6 +2381,7 @@ fn solve_weighted_sos_facial_at_points(
             return Some((out_blocks, eq_mults));
         }
     }
+    crate::diagnostics::record(|e| e.exact_reconstruction_failure += 1);
     None
 }
 
@@ -2742,135 +2748,13 @@ fn prove_inequality_sos_inner(
         return None;
     }
 
-    let mut builder = CertBuilder::new(limits);
-    builder.seed_assumptions(problem);
-
-    // Handle square-root and fractional-power (`^(1/3)`, `^(2/3)`, `^(3/2)`, `^(1/4)`) lifting
-    // across BOTH `problem.goal` AND `problem.assumptions` (e.g., `a+b+sqrt(a^2+b^2) <= 10`).
-    let mut lifted_lhs = problem.goal.lhs.clone();
-    let mut lifted_rhs = problem.goal.rhs.clone();
+    let (mut builder, lifted_lhs, lifted_rhs) = proof::lift_roots(problem, limits, true)?;
+    let lifted_any_radical = !builder.radical_lifts.is_empty();
     let mut all_vars = problem.variables.clone();
-
-    let mut radicands: Vec<(Expr, u32)> = lifted_lhs
-        .sqrt_radicands()
-        .into_iter()
-        .chain(lifted_rhs.sqrt_radicands())
-        .map(|r| (r, 2u32))
-        .collect();
-    radicands.extend(lifted_lhs.frac_power_radicands());
-    radicands.extend(lifted_rhs.frac_power_radicands());
-    let mut has_assump_radicals = false;
-    for a in &problem.assumptions {
-        if a.lhs.has_radicals() || a.rhs.has_radicals() {
-            has_assump_radicals = true;
-            radicands.extend(a.lhs.sqrt_radicands().into_iter().map(|r| (r, 2u32)));
-            radicands.extend(a.rhs.sqrt_radicands().into_iter().map(|r| (r, 2u32)));
-            radicands.extend(a.lhs.frac_power_radicands());
-            radicands.extend(a.rhs.frac_power_radicands());
-        }
-    }
-
-    let mut seen_rad: BTreeSet<(Expr, u32)> = BTreeSet::new();
-    let mut lift_idx = 0usize;
-    let mut lifted_any_radical = false;
-    for (rad, deg) in radicands {
-        if !seen_rad.insert((rad.clone(), deg)) {
-            continue;
-        }
-        // Guard denominators inside `rad` (e.g., `sqrt((a^2+b^2)/2)` or `sqrt(a/b)`).
-        if !builder.guard_all_denominators(&rad) {
-            return None;
-        }
-        let (rad_n, rad_d) = Poly::rational_from_expr(&rad, limits).ok()?;
-        let rad_n_expr = rad_n.to_expr();
-        let (nonneg_step, is_strict_pos) = if let Some(ps) = builder.prove_pos(&rad_n_expr) {
-            (ps, true)
-        } else {
-            (builder.prove_nonneg(&rad_n_expr)?, false)
-        };
-        let fresh_var = format!("__r{lift_idx}");
-        let lift_id = builder.radical_lifts.len();
-        builder.radical_lifts.push(RadicalLift {
-            var: fresh_var.clone(),
-            radicand: rad.clone(),
-            nonneg_step,
-            degree: deg,
-        });
-        let r_nonneg = builder.push_step(L0Rule::RadicalNonNeg(lift_id));
-        let r_eq = builder.push_step(L0Rule::RadicalEq(lift_id));
-        builder.nonneg_steps.insert(Poly::var(&fresh_var), r_nonneg);
-        if is_strict_pos {
-            builder.pos_steps.insert(Poly::var(&fresh_var), r_nonneg);
-        }
-        if let Ok(r_pow) = Poly::var(&fresh_var).pow(deg, limits)
-            && let Ok(dr_pow) = rad_d.mul(&r_pow, limits)
-            && let Ok(eq_p) = dr_pow.sub(&rad_n, limits)
-        {
-            builder.eq_steps.insert(eq_p, r_eq);
-        }
-        lifted_lhs = lifted_lhs.replace_frac_power(&rad, deg, &fresh_var);
-        lifted_rhs = lifted_rhs.replace_frac_power(&rad, deg, &fresh_var);
-        all_vars.push(fresh_var);
-        lift_idx += 1;
-        lifted_any_radical = true;
-    }
-
-    // Now seed any assumptions that contained radicals (using the lifted variables `__r{i}`)!
-    if has_assump_radicals {
-        for (i, rel) in problem.assumptions.iter().enumerate() {
-            if !rel.lhs.has_radicals() && !rel.rhs.has_radicals() {
-                continue;
-            }
-            let mut al = rel.lhs.clone();
-            let mut ar = rel.rhs.clone();
-            for lift in &builder.radical_lifts {
-                al = al.replace_frac_power(&lift.radicand, lift.degree, &lift.var);
-                ar = ar.replace_frac_power(&lift.radicand, lift.degree, &lift.var);
-            }
-            if al.has_radicals() || ar.has_radicals() {
-                continue;
-            }
-            if !builder.guard_all_denominators(&al) || !builder.guard_all_denominators(&ar) {
-                continue;
-            }
-            let (Ok((n1, d1)), Ok((n2, d2))) = (
-                Poly::rational_from_expr(&al, limits),
-                Poly::rational_from_expr(&ar, limits),
-            ) else {
-                continue;
-            };
-            let Ok(diff) = n1
-                .mul(&d2, limits)
-                .and_then(|a| n2.mul(&d1, limits).and_then(|b| a.sub(&b, limits)))
-            else {
-                continue;
-            };
-            let step_id = builder.push_step(L0Rule::Assume(i));
-            match rel.op {
-                RelOp::Eq => {
-                    builder.eq_steps.insert(diff, step_id);
-                }
-                RelOp::Ge => {
-                    builder.nonneg_steps.insert(diff, step_id);
-                }
-                RelOp::Gt => {
-                    builder.pos_steps.insert(diff.clone(), step_id);
-                    builder.nonneg_steps.insert(diff, step_id);
-                }
-                RelOp::Le => {
-                    builder.nonneg_steps.insert(diff.neg(), step_id);
-                }
-                RelOp::Lt => {
-                    let neg = diff.neg();
-                    builder.pos_steps.insert(neg.clone(), step_id);
-                    builder.nonneg_steps.insert(neg, step_id);
-                }
-                RelOp::Ne => {}
-            }
-        }
-    }
+    all_vars.extend(builder.radical_lifts.iter().map(|r| r.var.clone()));
 
     if all_vars.len() > max_sos_vars {
+        crate::diagnostics::record(|e| e.size_limit += 1);
         return None;
     }
     if lifted_lhs.has_radicals() || lifted_rhs.has_radicals() {
@@ -2906,7 +2790,7 @@ fn prove_inequality_sos_inner(
                 {
                     let off = builder.steps.len();
                     for r in &d_cert.steps {
-                        builder.push_step(shift_l0_rule(r, off));
+                        builder.push_step(shift_rule(r, off));
                     }
                     let d_step = d_cert.conclusion + off;
                     builder.pos_steps.insert(dp.clone(), d_step);
@@ -2919,6 +2803,7 @@ fn prove_inequality_sos_inner(
     }
     if !builder.guard_all_denominators(&lifted_lhs) || !builder.guard_all_denominators(&lifted_rhs)
     {
+        crate::diagnostics::record(|e| e.missing_guard += 1);
         return None;
     }
 
@@ -3642,6 +3527,7 @@ fn prove_inequality_sos_inner(
         }
         for sos_deg in try_degs {
             if sos_deg > local_max_deg {
+                crate::diagnostics::record(|e| e.size_limit += 1);
                 continue;
             }
             let base_strict: BTreeSet<usize> = builder.pos_steps.values().copied().collect();
@@ -3726,53 +3612,5 @@ fn snap_gram_entry(raw: f64, mode: i64) -> Option<BigRational> {
         ))
     } else {
         snap_rational(raw, mode)
-    }
-}
-
-fn shift_l0_rule(rule: &L0Rule, offset: usize) -> L0Rule {
-    match rule {
-        L0Rule::Assume(i) => L0Rule::Assume(*i),
-        L0Rule::ConstPos(c) => L0Rule::ConstPos(c.clone()),
-        L0Rule::ConstZero => L0Rule::ConstZero,
-        L0Rule::SquareNonNeg(e) => L0Rule::SquareNonNeg(e.clone()),
-        L0Rule::AddNonNeg(a, b) => L0Rule::AddNonNeg(a + offset, b + offset),
-        L0Rule::MulNonNeg(a, b) => L0Rule::MulNonNeg(a + offset, b + offset),
-        L0Rule::MulPos(a, b) => L0Rule::MulPos(a + offset, b + offset),
-        L0Rule::WeakenGtToGe(a) => L0Rule::WeakenGtToGe(a + offset),
-        L0Rule::PolyIdentity {
-            target,
-            base,
-            ideal_terms,
-        } => L0Rule::PolyIdentity {
-            target: target.clone(),
-            base: base.map(|b| b + offset),
-            ideal_terms: ideal_terms
-                .iter()
-                .map(|(h, id)| (h.clone(), id + offset))
-                .collect(),
-        },
-        L0Rule::InvertPos(a) => L0Rule::InvertPos(a + offset),
-        L0Rule::InvertNeg(a) => L0Rule::InvertNeg(a + offset),
-        L0Rule::DivPosFactor {
-            product_step,
-            pos_factor_step,
-            quotient,
-        } => L0Rule::DivPosFactor {
-            product_step: product_step + offset,
-            pos_factor_step: pos_factor_step + offset,
-            quotient: quotient.clone(),
-        },
-        L0Rule::NonNegSquareDiff {
-            lhs_nonneg,
-            rhs_nonneg,
-            sq_diff,
-        } => L0Rule::NonNegSquareDiff {
-            lhs_nonneg: lhs_nonneg + offset,
-            rhs_nonneg: rhs_nonneg + offset,
-            sq_diff: sq_diff + offset,
-        },
-        L0Rule::RadicalNonNeg(i) => L0Rule::RadicalNonNeg(*i),
-        L0Rule::RadicalEq(i) => L0Rule::RadicalEq(*i),
-        L0Rule::HomogUnit => L0Rule::HomogUnit,
     }
 }

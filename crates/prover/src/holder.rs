@@ -13,11 +13,12 @@
 //!    reducing to the radical-free rational inequality `(sum w_i) * (sum P_i^2 / (w_i * D_i)) <= R^2`.
 
 use crate::strategy::{ProverConfig, SolveOutcome, Strategy};
-use egraph::CertBuilder;
 use expr::{Expr, Poly, PolyLimits, RelOp, Relation};
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{One, Signed, Zero};
+use proof::CertBuilder;
+use proof::relocate::shift_rule;
 use verify::{
     CaseSplitCert, Homogenization, L0Rule, Problem, ProofCert, RadicalLift, verify_proof,
 };
@@ -187,54 +188,6 @@ fn extract_rhs_sq(other: &Expr) -> Option<(Expr, Option<(Expr, Expr)>)> {
         return None;
     }
     Some((sq, None))
-}
-
-pub(crate) fn shift_rule(rule: &L0Rule, offset: usize) -> L0Rule {
-    match rule {
-        L0Rule::Assume(i) => L0Rule::Assume(*i),
-        L0Rule::ConstPos(c) => L0Rule::ConstPos(c.clone()),
-        L0Rule::ConstZero => L0Rule::ConstZero,
-        L0Rule::SquareNonNeg(e) => L0Rule::SquareNonNeg(e.clone()),
-        L0Rule::AddNonNeg(a, b) => L0Rule::AddNonNeg(a + offset, b + offset),
-        L0Rule::MulNonNeg(a, b) => L0Rule::MulNonNeg(a + offset, b + offset),
-        L0Rule::MulPos(a, b) => L0Rule::MulPos(a + offset, b + offset),
-        L0Rule::WeakenGtToGe(a) => L0Rule::WeakenGtToGe(a + offset),
-        L0Rule::PolyIdentity {
-            target,
-            base,
-            ideal_terms,
-        } => L0Rule::PolyIdentity {
-            target: target.clone(),
-            base: base.map(|b| b + offset),
-            ideal_terms: ideal_terms
-                .iter()
-                .map(|(h, s)| (h.clone(), s + offset))
-                .collect(),
-        },
-        L0Rule::InvertPos(a) => L0Rule::InvertPos(a + offset),
-        L0Rule::InvertNeg(a) => L0Rule::InvertNeg(a + offset),
-        L0Rule::DivPosFactor {
-            product_step,
-            pos_factor_step,
-            quotient,
-        } => L0Rule::DivPosFactor {
-            product_step: product_step + offset,
-            pos_factor_step: pos_factor_step + offset,
-            quotient: quotient.clone(),
-        },
-        L0Rule::NonNegSquareDiff {
-            lhs_nonneg,
-            rhs_nonneg,
-            sq_diff,
-        } => L0Rule::NonNegSquareDiff {
-            lhs_nonneg: lhs_nonneg + offset,
-            rhs_nonneg: rhs_nonneg + offset,
-            sq_diff: sq_diff + offset,
-        },
-        L0Rule::RadicalNonNeg(i) => L0Rule::RadicalNonNeg(*i),
-        L0Rule::RadicalEq(i) => L0Rule::RadicalEq(*i),
-        L0Rule::HomogUnit => L0Rule::HomogUnit,
-    }
 }
 
 /// Pure-L0 Hölder prover for `sum_i (P_i / sqrt(D_i)) >= R` (or `> R`, or `R <= sum ...`).

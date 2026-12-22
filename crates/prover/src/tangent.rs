@@ -9,11 +9,11 @@
 
 use crate::counterexample::snap_rational;
 use crate::sos::prove_inequality_sos;
-use egraph::CertBuilder;
 use expr::{Expr, Poly, PolyLimits, RelOp, Relation};
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{One, Signed, ToPrimitive, Zero};
+use proof::CertBuilder;
 use std::collections::BTreeMap;
 use verify::{L0Rule, Problem, ProofCert, RadicalLift, verify_proof};
 

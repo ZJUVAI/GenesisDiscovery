@@ -13,11 +13,11 @@
 //! low-degree pairwise `RadicalLift` binary tree when `m * L > 20` (staying well within `max_degree = 24`).
 
 use crate::strategy::{ProverConfig, SolveOutcome, Strategy};
-use egraph::CertBuilder;
 use expr::{Expr, Monomial, Poly, PolyLimits, RelOp, Relation};
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{One, Signed, Zero};
+use proof::CertBuilder;
 use std::collections::BTreeMap;
 use verify::{L0Rule, Problem, ProofCert, RadicalLift, verify_proof};
 
@@ -1276,7 +1276,7 @@ pub fn prove_via_univar_factor_bound(
                         {
                             let off = builder.steps.len();
                             for rule in &sc.steps {
-                                builder.push_step(crate::holder::shift_rule(rule, off));
+                                builder.push_step(proof::relocate::shift_rule(rule, off));
                             }
                             sq_s_opt = Some(sc.conclusion + off);
                         }
@@ -1331,7 +1331,7 @@ pub fn prove_via_univar_factor_bound(
                     {
                         let off = builder.steps.len();
                         for rule in &cc.steps {
-                            builder.push_step(crate::holder::shift_rule(rule, off));
+                            builder.push_step(proof::relocate::shift_rule(rule, off));
                         }
                         let cs = cc.conclusion + off;
                         let sum_s = builder.push_step(L0Rule::AddNonNeg(holder_step, cs));
@@ -1364,7 +1364,7 @@ pub fn prove_via_univar_factor_bound(
             {
                 let off = builder.steps.len();
                 for rule in &rc.steps {
-                    builder.push_step(crate::holder::shift_rule(rule, off));
+                    builder.push_step(proof::relocate::shift_rule(rule, off));
                 }
                 Some(rc.conclusion + off)
             } else {

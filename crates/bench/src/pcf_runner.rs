@@ -7,9 +7,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
-use verify::{
-    EvidenceLevel, PcfDisproofCert, PcfGoal, PcfProofCert, verify_pcf_disproof, verify_pcf_proof,
-};
+use verify::{EvidenceLevel, PcfDisproofCert, PcfGoal, PcfProofCert};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PcfBenchItem {
@@ -77,7 +75,7 @@ pub fn run_pcf_benchmark(
                 match solve_pcf(&item.goal) {
                     PcfSolveOutcome::Proved(cert) => {
                         let elapsed_ms = started.elapsed().as_millis() as u64;
-                        let verified_ok = verify_pcf_proof(&item.goal, &cert).is_ok();
+                        let verified_ok = item.goal.check_proof(&cert).is_ok();
                         let false_proof = !verified_ok || item.expected == "disproved";
                         let solution = verified_ok.then(|| PcfSolutionRecord {
                             id: item.id.clone(),
@@ -103,7 +101,7 @@ pub fn run_pcf_benchmark(
                     }
                     PcfSolveOutcome::Disproved(dcert) => {
                         let elapsed_ms = started.elapsed().as_millis() as u64;
-                        let verified_ok = verify_pcf_disproof(&item.goal, &dcert).is_ok();
+                        let verified_ok = item.goal.check_disproof(&dcert).is_ok();
                         let false_proof = !verified_ok || item.expected == "proved";
                         let solution = verified_ok.then(|| PcfSolutionRecord {
                             id: item.id.clone(),
@@ -175,11 +173,11 @@ pub fn replay_pcf_solutions(path: &Path) -> Result<(usize, usize), String> {
             EvidenceLevel::Proved => rec
                 .proof
                 .as_ref()
-                .is_some_and(|c| verify_pcf_proof(&rec.goal, c).is_ok()),
+                .is_some_and(|c| rec.goal.check_proof(c).is_ok()),
             EvidenceLevel::Disproved => rec
                 .disproof
                 .as_ref()
-                .is_some_and(|d| verify_pcf_disproof(&rec.goal, d).is_ok()),
+                .is_some_and(|d| rec.goal.check_disproof(d).is_ok()),
             _ => false,
         };
         if !ok {

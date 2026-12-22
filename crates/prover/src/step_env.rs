@@ -17,10 +17,12 @@
 use crate::BaselineStrategy;
 use crate::counterexample::find_counterexample;
 use crate::strategy::{ProverConfig, SolveOutcome, Strategy};
-use egraph::{CertBuilder, prove_equality_cert};
 use expr::{Expr, Monomial, Poly, PolyLimits, RelOp, Relation, parse, parse_relation};
 use num_rational::BigRational;
 use num_traits::{One, Signed, Zero};
+use proof::CertBuilder;
+use proof::relocate::remap_rule;
+use proof::relocate::shift_with_roots;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -360,55 +362,6 @@ fn subst_cert_exprs(cert: &ProofCert, map: &BTreeMap<String, Expr>) -> ProofCert
             .map(|(e, idx)| (subst_expr(e, map), *idx))
             .collect(),
         conclusion: cert.conclusion,
-    }
-}
-
-/// Shift all step indices in a rule by `step_off` and radical lift indices by `rad_off`.
-fn shift_rule(rule: &L0Rule, step_off: usize, rad_off: usize) -> L0Rule {
-    match rule {
-        L0Rule::Assume(i) => L0Rule::Assume(*i),
-        L0Rule::ConstPos(c) => L0Rule::ConstPos(c.clone()),
-        L0Rule::ConstZero => L0Rule::ConstZero,
-        L0Rule::SquareNonNeg(e) => L0Rule::SquareNonNeg(e.clone()),
-        L0Rule::AddNonNeg(a, b) => L0Rule::AddNonNeg(a + step_off, b + step_off),
-        L0Rule::MulNonNeg(a, b) => L0Rule::MulNonNeg(a + step_off, b + step_off),
-        L0Rule::MulPos(a, b) => L0Rule::MulPos(a + step_off, b + step_off),
-        L0Rule::WeakenGtToGe(a) => L0Rule::WeakenGtToGe(a + step_off),
-        L0Rule::PolyIdentity {
-            target,
-            base,
-            ideal_terms,
-        } => L0Rule::PolyIdentity {
-            target: target.clone(),
-            base: base.map(|b| b + step_off),
-            ideal_terms: ideal_terms
-                .iter()
-                .map(|(h, idx)| (h.clone(), idx + step_off))
-                .collect(),
-        },
-        L0Rule::InvertPos(a) => L0Rule::InvertPos(a + step_off),
-        L0Rule::InvertNeg(a) => L0Rule::InvertNeg(a + step_off),
-        L0Rule::DivPosFactor {
-            product_step,
-            pos_factor_step,
-            quotient,
-        } => L0Rule::DivPosFactor {
-            product_step: product_step + step_off,
-            pos_factor_step: pos_factor_step + step_off,
-            quotient: quotient.clone(),
-        },
-        L0Rule::NonNegSquareDiff {
-            lhs_nonneg,
-            rhs_nonneg,
-            sq_diff,
-        } => L0Rule::NonNegSquareDiff {
-            lhs_nonneg: lhs_nonneg + step_off,
-            rhs_nonneg: rhs_nonneg + step_off,
-            sq_diff: sq_diff + step_off,
-        },
-        L0Rule::RadicalNonNeg(i) => L0Rule::RadicalNonNeg(i + rad_off),
-        L0Rule::RadicalEq(i) => L0Rule::RadicalEq(i + rad_off),
-        L0Rule::HomogUnit => L0Rule::HomogUnit,
     }
 }
 
@@ -1293,7 +1246,7 @@ fn combine_additive_term_certs(
             } else {
                 subst_rule(s, &rad_rename)
             };
-            builder.push_step(shift_rule(&rs, step_off, rad_off));
+            builder.push_step(shift_with_roots(&rs, step_off, rad_off));
         }
         concl_steps.push(tc.conclusion + step_off);
 
@@ -1545,7 +1498,7 @@ fn replay_ravi_cert(
             },
             other => {
                 let sub_s = subst_rule(other, inv);
-                let mapped_s = remap_rule_indices(&sub_s, &remap);
+                let mapped_s = remap_rule(&sub_s, &remap);
                 let idx = steps.len();
                 steps.push(mapped_s);
                 idx
@@ -1581,54 +1534,6 @@ fn replay_ravi_cert(
             .map(|(e, gs)| (subst_expr(e, inv), remap[*gs]))
             .collect(),
         conclusion: remap[child.conclusion],
-    }
-}
-
-fn remap_rule_indices(rule: &L0Rule, remap: &[usize]) -> L0Rule {
-    match rule {
-        L0Rule::Assume(i) => L0Rule::Assume(*i),
-        L0Rule::ConstPos(c) => L0Rule::ConstPos(c.clone()),
-        L0Rule::ConstZero => L0Rule::ConstZero,
-        L0Rule::SquareNonNeg(e) => L0Rule::SquareNonNeg(e.clone()),
-        L0Rule::AddNonNeg(a, b) => L0Rule::AddNonNeg(remap[*a], remap[*b]),
-        L0Rule::MulNonNeg(a, b) => L0Rule::MulNonNeg(remap[*a], remap[*b]),
-        L0Rule::MulPos(a, b) => L0Rule::MulPos(remap[*a], remap[*b]),
-        L0Rule::WeakenGtToGe(a) => L0Rule::WeakenGtToGe(remap[*a]),
-        L0Rule::PolyIdentity {
-            target,
-            base,
-            ideal_terms,
-        } => L0Rule::PolyIdentity {
-            target: target.clone(),
-            base: base.map(|b| remap[b]),
-            ideal_terms: ideal_terms
-                .iter()
-                .map(|(h, idx)| (h.clone(), remap[*idx]))
-                .collect(),
-        },
-        L0Rule::InvertPos(a) => L0Rule::InvertPos(remap[*a]),
-        L0Rule::InvertNeg(a) => L0Rule::InvertNeg(remap[*a]),
-        L0Rule::DivPosFactor {
-            product_step,
-            pos_factor_step,
-            quotient,
-        } => L0Rule::DivPosFactor {
-            product_step: remap[*product_step],
-            pos_factor_step: remap[*pos_factor_step],
-            quotient: quotient.clone(),
-        },
-        L0Rule::NonNegSquareDiff {
-            lhs_nonneg,
-            rhs_nonneg,
-            sq_diff,
-        } => L0Rule::NonNegSquareDiff {
-            lhs_nonneg: remap[*lhs_nonneg],
-            rhs_nonneg: remap[*rhs_nonneg],
-            sq_diff: remap[*sq_diff],
-        },
-        L0Rule::RadicalNonNeg(i) => L0Rule::RadicalNonNeg(*i),
-        L0Rule::RadicalEq(i) => L0Rule::RadicalEq(*i),
-        L0Rule::HomogUnit => L0Rule::HomogUnit,
     }
 }
 
@@ -1991,9 +1896,98 @@ pub fn generate_subgoals(problem: &Problem, action: &StepAction) -> Result<Vec<P
     }
 }
 
+/// A reduction binds each child to its local assumptions. Check every child
+/// before a reconstruction routine can read its indices or rename variables.
+pub struct Reduction<'a> {
+    parent: &'a Problem,
+    action: &'a StepAction,
+    children: Vec<Problem>,
+}
+
+impl<'a> Reduction<'a> {
+    pub fn plan(parent: &'a Problem, action: &'a StepAction) -> Result<Self, String> {
+        Ok(Self {
+            parent,
+            action,
+            children: generate_subgoals(parent, action)?,
+        })
+    }
+
+    pub fn subgoals(&self) -> &[Problem] {
+        &self.children
+    }
+
+    pub fn compose(&self, certs: &[ProofCert], limits: PolyLimits) -> Result<ProofCert, String> {
+        if self.children.is_empty() {
+            // A leaf must already prove the original problem.
+            let [cert] = certs else {
+                return Err("expected one leaf certificate".into());
+            };
+            self.parent
+                .check_proof(cert, limits)
+                .map_err(|e| e.to_string())?;
+            return Ok(cert.clone());
+        }
+        if self.children.len() != certs.len() {
+            return Err(format!(
+                "expected {} child certificates",
+                self.children.len()
+            ));
+        }
+        for (i, (child, cert)) in self.children.iter().zip(certs).enumerate() {
+            child
+                .check_proof(cert, limits)
+                .map_err(|e| format!("child {i}: {e}"))?;
+        }
+        // A local normalization cannot become an assumption of the parent.
+        // If bridge children use different scales, try a context-free sign
+        // derivation for each normalized child. Keep the original rejection
+        // when the sign rules cannot reconstruct a compatible proof.
+        if matches!(self.action, StepAction::InsertBridge { .. })
+            && let [left, right] = certs
+            && left.homogenization != right.homogenization
+        {
+            let mut compatible = certs.to_vec();
+            for (child, cert) in self.children.iter().zip(&mut compatible) {
+                if cert.homogenization.is_some()
+                    && let Some(c) = polynomial_sign_cert(child, limits)
+                {
+                    *cert = c;
+                }
+            }
+            return reconstruct(self.parent, self.action, &compatible, limits);
+        }
+        reconstruct(self.parent, self.action, certs, limits)
+    }
+}
+
+fn polynomial_sign_cert(problem: &Problem, limits: PolyLimits) -> Option<ProofCert> {
+    let (diff, op) = canonical_diff(&problem.goal);
+    let normal = Poly::from_expr(&diff, limits).ok()?.to_expr();
+    let mut builder = CertBuilder::new(limits);
+    builder.seed_assumptions(problem);
+    let step = match op {
+        RelOp::Ge => builder.prove_nonneg(&normal)?,
+        RelOp::Gt => builder.prove_pos(&normal)?,
+        _ => return None,
+    };
+    let proof = builder.finish(step);
+    problem.check_proof(&proof, limits).ok()?;
+    Some(proof)
+}
+
 /// Compose child certificates for `action` into a single pure-L0 `ProofCert` for `problem`,
 /// and verify it independently with `verify::verify_proof`.
 pub fn compose_action_certs(
+    problem: &Problem,
+    action: &StepAction,
+    child_certs: &[ProofCert],
+    limits: PolyLimits,
+) -> Result<ProofCert, String> {
+    Reduction::plan(problem, action)?.compose(child_certs, limits)
+}
+
+fn reconstruct(
     problem: &Problem,
     action: &StepAction,
     child_certs: &[ProofCert],
@@ -2224,7 +2218,7 @@ fn compose_bridge_certs(
         } else {
             subst_rule(s, &rad_rename)
         };
-        steps.push(shift_rule(&renamed, step_off, rad_off));
+        steps.push(shift_with_roots(&renamed, step_off, rad_off));
     }
 
     let conc1 = c1.conclusion;
@@ -2357,7 +2351,7 @@ fn compose_bridge_certs(
             let cb_off = steps.len();
             let cb_rad_off = radical_lifts.len();
             for s in &cb.steps {
-                steps.push(shift_rule(s, cb_off, cb_rad_off));
+                steps.push(shift_with_roots(s, cb_off, cb_rad_off));
             }
             let s1_scaled = match dr_pos {
                 Some(p) => {
@@ -2417,7 +2411,7 @@ fn compose_bridge_certs(
                 let tidx = if let Some(dmp) = dm_pos_opt {
                     let off2 = s_try.len();
                     for s in &cb2.steps {
-                        s_try.push(shift_rule(s, off2, radical_lifts.len()));
+                        s_try.push(shift_with_roots(s, off2, radical_lifts.len()));
                     }
                     let d_idx = s_try.len();
                     s_try.push(L0Rule::DivPosFactor {
@@ -2660,7 +2654,7 @@ fn compose_cut_certs(
                     } else {
                         subst_rule(other, &rad_rename)
                     };
-                    shift_rule(&renamed, step_off, rad_off)
+                    shift_with_roots(&renamed, step_off, rad_off)
                 }
             };
             steps.push(mapped);
@@ -3000,12 +2994,8 @@ pub fn handle_step_request(req: StepRequest) -> StepResponse {
                 }
                 if minimal_leaf {
                     // Pure-L0 equality or pure-L0 polynomial/radical SOS (no heuristics, no L1 library, no auto-homog).
-                    let cert_opt = if prob.goal.op == RelOp::Eq {
-                        prove_equality_cert(&prob, limits)
-                    } else {
-                        let deg = max_sos_degree.clamp(2, 8);
-                        crate::sos::prove_inequality_sos_no_homog(&prob, 2, deg, 6, limits)
-                    };
+                    let cert_opt =
+                        crate::search::leaf(&prob, 2, max_sos_degree.clamp(2, 8), 6, limits);
                     if let Some(cert) = cert_opt
                         && verify_proof(&prob, &cert, limits).is_ok()
                     {
@@ -3213,10 +3203,11 @@ pub fn handle_step_request(req: StepRequest) -> StepResponse {
                 }
             }
 
-            let sub_probs = match generate_subgoals(&prob, &action) {
+            let reduction = match Reduction::plan(&prob, &action) {
                 Ok(s) => s,
                 Err(e) => return StepResponse::invalid(e, start),
             };
+            let sub_probs = reduction.subgoals();
             if sub_probs.is_empty() {
                 return StepResponse::invalid("action produced no subgoals", start);
             }
@@ -3343,7 +3334,7 @@ pub fn handle_step_request(req: StepRequest) -> StepResponse {
             if !sub_probs.is_empty() && subgoal_solved.iter().all(|&b| b) {
                 let certs: Vec<ProofCert> =
                     subgoal_certs.iter().filter_map(|c| c.clone()).collect();
-                match compose_action_certs(&prob, &action, &certs, limits) {
+                match reduction.compose(&certs, limits) {
                     Ok(full_cert) => {
                         return StepResponse {
                             ok: true,
@@ -3384,6 +3375,36 @@ pub fn handle_step_request(req: StepRequest) -> StepResponse {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reduction_rejects_invalid_children_before_relocation() {
+        let p = Problem {
+            variables: vec!["x".into()],
+            assumptions: vec![],
+            goal: parse_relation("x^2+1 >= 0").unwrap(),
+        };
+        let action = StepAction::InsertBridge { expr: "1".into() };
+        let plan = Reduction::plan(&p, &action).unwrap();
+        let limits = PolyLimits::default();
+        let mut children = Vec::new();
+        for sub in plan.subgoals() {
+            let SolveOutcome::Proved(cert) = BaselineStrategy.solve(sub, &ProverConfig::default())
+            else {
+                panic!("missing child")
+            };
+            children.push(cert);
+        }
+        plan.compose(&children, limits).unwrap();
+        children.swap(0, 1);
+        assert!(
+            plan.compose(&children, limits)
+                .unwrap_err()
+                .contains("child 0")
+        );
+        children[0].conclusion = usize::MAX;
+        assert!(plan.compose(&children, limits).is_err());
+        assert!(plan.compose(&children[..1], limits).is_err());
+    }
 
     fn assert_minimal_step_solves(prob: &StepProblem, action: StepAction) -> ProofCert {
         let resp = handle_step_request(StepRequest::Step {

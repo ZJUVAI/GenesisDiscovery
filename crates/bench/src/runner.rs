@@ -152,9 +152,6 @@ fn bound_constants_equal(
     ) {
         return pr == er;
     }
-    if predicted == expected {
-        return true;
-    }
     // 128-bit exact rational interval check: disjoint intervals => definitely unequal.
     let empty_iv = BTreeMap::new();
     let Ok(pi) = predicted.eval_interval(&empty_iv, 128) else {
@@ -163,6 +160,9 @@ fn bound_constants_equal(
     let Ok(ei) = expected.eval_interval(&empty_iv, 128) else {
         return false;
     };
+    if predicted == expected || (pi.lo() == pi.hi() && pi == ei) {
+        return true;
+    }
     let diff = pi.sub(&ei);
     if diff.is_strictly_pos() || diff.is_strictly_neg() {
         return false;
@@ -182,9 +182,8 @@ fn bound_constants_equal(
     {
         return true;
     }
-    // Fallback for equivalent radical normalizations (e.g. `sqrt(9/2)` vs `3/2 * sqrt(2)`):
-    // both 128-bit intervals contain the exact value and overlap within 2^-127.
-    true
+    // Intersecting enclosures cannot establish equality.
+    false
 }
 
 /// Solve a benchmark item using `BaselineStrategy` and independently re-verify every
@@ -272,10 +271,20 @@ pub fn solve_with_strategy<S: Strategy>(item: &BenchItem, strategy: &S) -> ItemO
                             false,
                         )
                     } else {
-                        (EvidenceLevel::Proved, true, res.reason, true)
+                        (
+                            EvidenceLevel::Unknown,
+                            true,
+                            Some("bound_rejected".into()),
+                            false,
+                        )
                     }
                 } else {
-                    (EvidenceLevel::Proved, true, res.reason, true)
+                    (
+                        EvidenceLevel::Unknown,
+                        true,
+                        Some("bound_rejected".into()),
+                        false,
+                    )
                 }
             } else {
                 (res.evidence, false, res.reason, false)
@@ -400,7 +409,7 @@ pub fn solve_with_strategy<S: Strategy>(item: &BenchItem, strategy: &S) -> ItemO
             match strategy.solve(&problem, &config) {
                 SolveOutcome::Proved(cert) => {
                     let elapsed_ms = started.elapsed().as_millis() as u64;
-                    let verified_ok = verify_proof(&problem, &cert, limits).is_ok();
+                    let verified_ok = problem.check_proof(&cert, limits).is_ok();
                     let false_proof = !verified_ok
                         || item.expected == "disproved"
                         || item.expected == "unknown_or_disproved";
@@ -445,7 +454,7 @@ pub fn solve_with_strategy<S: Strategy>(item: &BenchItem, strategy: &S) -> ItemO
                 }
                 SolveOutcome::Disproved(ce) => {
                     let elapsed_ms = started.elapsed().as_millis() as u64;
-                    let verified_ok = verify_counterexample(&problem, &ce).is_ok();
+                    let verified_ok = problem.check_counterexample(&ce).is_ok();
                     let false_proof = !verified_ok || item.expected == "proved";
                     let solution = verified_ok.then(|| SolutionRecord {
                         id: item.id.clone(),
@@ -570,6 +579,9 @@ pub fn replay_solutions(solution_path: &Path) -> Result<(usize, usize), String> 
                     .ok_or_else(|| format!("{}: bound solution missing predicted C", rec.id))?;
                 let c_expr = expr::parse(c_str)
                     .map_err(|e| format!("{}: invalid C '{c_str}': {e}", rec.id))?;
+                if !c_expr.free_vars().is_empty() {
+                    return Err(format!("{}: bound must be a closed constant", rec.id));
+                }
                 let c_val = c_expr
                     .eval_rational(&BTreeMap::new())
                     .map(Expr::Num)
@@ -593,7 +605,8 @@ pub fn replay_solutions(solution_path: &Path) -> Result<(usize, usize), String> 
                     Some("<=") => expr::RelOp::Le,
                     Some(">") => expr::RelOp::Gt,
                     Some("<") => expr::RelOp::Lt,
-                    _ => raw_goal.op,
+                    Some("incomparable") if rec.evidence == EvidenceLevel::Disproved => raw_goal.op,
+                    _ => return Err(format!("{}: invalid predicted relation", rec.id)),
                 };
                 Problem {
                     variables: rec.variables.clone(),
@@ -618,7 +631,7 @@ pub fn replay_solutions(solution_path: &Path) -> Result<(usize, usize), String> 
                     && rec
                         .proofs
                         .iter()
-                        .all(|cert| verify_proof(&problem, cert, limits).is_ok())
+                        .all(|cert| problem.check_proof(cert, limits).is_ok())
             }
             EvidenceLevel::Disproved => {
                 if rec.task == TaskKind::Relation
@@ -656,7 +669,7 @@ pub fn replay_solutions(solution_path: &Path) -> Result<(usize, usize), String> 
                         && rec
                             .counterexamples
                             .iter()
-                            .all(|ce| verify_counterexample(&problem, ce).is_ok())
+                            .all(|ce| problem.check_counterexample(ce).is_ok())
                 }
             }
             _ => false,
@@ -783,6 +796,19 @@ pub fn render_scoreboard(outcomes: &[ItemOutcome]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{read_text_auto, write_text_auto};
+    #[test]
+    fn overlapping_intervals_do_not_prove_equality() -> Result<(), Box<dyn std::error::Error>> {
+        let a = expr::parse("sqrt(2)")?;
+        let b = expr::parse("sqrt(2)+1/2^180")?;
+        assert!(!super::bound_constants_equal(
+            &a,
+            &b,
+            &super::MinimalLeafStrategy,
+            &super::ProverConfig::default(),
+            expr::PolyLimits::default()
+        ));
+        Ok(())
+    }
 
     #[test]
     fn gzip_and_plain_round_trip() -> Result<(), String> {

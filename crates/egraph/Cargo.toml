@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 expr.workspace = true
+proof.workspace = true
 verify.workspace = true
 egglog.workspace = true
 num-rational.workspace = true

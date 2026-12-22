@@ -1,8 +1,10 @@
 //! CLI and parallel competition-level benchmark runner.
 
+mod coverage;
 mod pcf_runner;
 mod runner;
 mod schema;
+mod suites;
 
 use clap::{Parser, Subcommand};
 use std::fs;
@@ -18,6 +20,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Inspect all seven suites. With --out-dir, solve all tasks and replay each certificate.
+    Suites {
+        path: PathBuf,
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 16)]
+        threads: usize,
+    },
     /// Print crate versions and exit.
     Doctor,
     /// Validate that all JSONL benchmark files parse cleanly into ASTs.
@@ -111,6 +121,17 @@ enum Commands {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
+        Commands::Suites {
+            path,
+            out_dir,
+            threads,
+        } => match suites::run(&path, out_dir.as_deref(), threads) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("Suites: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Commands::Doctor => {
             println!(
                 "expr={} verify={} prover={} discover={}",

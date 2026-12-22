@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 expr.workspace = true
-egraph.workspace = true
 verify.workspace = true
 prover.workspace = true
 discover.workspace = true
@@ -21,3 +20,6 @@ thiserror.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+proof.workspace = true

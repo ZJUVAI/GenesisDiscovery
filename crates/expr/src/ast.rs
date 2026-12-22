@@ -40,6 +40,17 @@ pub enum Expr {
     Call(String, Vec<Expr>),
 }
 
+/// A direct root or a composition of two root lifts. Both degrees stay
+/// within the verifier limit. The second degree is 1 for a direct lift.
+pub(crate) fn root_degrees(q: u32) -> Option<(u32, u32)> {
+    if (2..=8).contains(&q) {
+        return Some((q, 1));
+    }
+    (2..=8)
+        .find(|&d| q.is_multiple_of(d) && (2..=8).contains(&(q / d)))
+        .map(|d| (d, q / d))
+}
+
 impl Expr {
     pub fn int(n: i64) -> Self {
         Self::Num(BigRational::from_integer(BigInt::from(n)))
@@ -324,7 +335,7 @@ impl Expr {
     }
 
     /// Collect all `(radicand, root_degree)` pairs for fractional powers `base^(p/k)`
-    /// where `p >= 1` and `2 <= k <= 4` (e.g., `^(1/3)`, `^(2/3)`, `^(3/2)`, `^(1/4)`).
+    /// where the denominator fits one or two root lifts.
     pub fn frac_power_radicands(&self) -> Vec<(Expr, u32)> {
         let mut out = Vec::new();
         self.collect_frac_powers(&mut out);
@@ -344,10 +355,16 @@ impl Expr {
                 if let Ok(r) = exp.eval_rational(&BTreeMap::new())
                     && !r.is_integer()
                     && r.is_positive()
-                    && let Some(k) = r.denom().to_u32()
-                    && (2..=4).contains(&k)
+                    && let Some((inner, outer)) = r.denom().to_u32().and_then(root_degrees)
                 {
-                    out.push((base.as_ref().clone(), k));
+                    out.push((base.as_ref().clone(), inner));
+                    if outer > 1 {
+                        let root = Self::mk_pow(
+                            base.as_ref().clone(),
+                            Self::mk_div(Self::int(1), Self::int(i64::from(inner))),
+                        );
+                        out.push((root, outer));
+                    }
                 }
             }
             Self::Call(_, args) => {
@@ -386,10 +403,17 @@ impl Expr {
                     && let Ok(r) = exp.eval_rational(&BTreeMap::new())
                     && !r.is_integer()
                     && r.is_positive()
-                    && r.denom().to_u32() == Some(deg)
+                    && let Some((inner, outer)) = r.denom().to_u32().and_then(root_degrees)
+                    && inner == deg
                     && let Some(p) = r.numer().to_u32()
                     && (1..=8).contains(&p)
                 {
+                    if outer > 1 {
+                        return Self::mk_pow(
+                            Self::var(var),
+                            Self::mk_div(Self::int(i64::from(p)), Self::int(i64::from(outer))),
+                        );
+                    }
                     return if p == 1 {
                         Self::Var(var.to_string())
                     } else {
@@ -467,7 +491,7 @@ impl Expr {
                 let Some(ei) = e.numer().to_i32() else {
                     return Err(EvalError::NonRational(format!("exponent out of range {e}")));
                 };
-                if ei.abs() > 256 {
+                if ei.unsigned_abs() > 256 {
                     return Err(EvalError::NonRational(format!("exponent too large {ei}")));
                 }
                 if b.is_zero() && ei < 0 {
@@ -525,19 +549,19 @@ impl Expr {
                     let Some(ei) = r.numer().to_i32() else {
                         return Err(EvalError::Interval(IntervalError::UnsupportedExponent));
                     };
-                    if ei.abs() > 256 {
+                    if ei.unsigned_abs() > 256 {
                         return Err(EvalError::Interval(IntervalError::UnsupportedExponent));
                     }
                     return Ok(b.pow_i32(ei)?);
                 }
-                // Handle rational exponents p/q (q in 2..=6) via exact certified nth_root + pow.
+                // Handle rational exponents p/q (q in 2..=256) via exact certified nth_root + pow.
                 if let Some(q) = r.denom().to_u32()
-                    && (2..=6).contains(&q)
+                    && (2..=256).contains(&q)
                 {
                     let Some(p) = r.numer().to_i32() else {
                         return Err(EvalError::Interval(IntervalError::UnsupportedExponent));
                     };
-                    if p.abs() > 64 {
+                    if p.unsigned_abs() > 256 {
                         return Err(EvalError::Interval(IntervalError::UnsupportedExponent));
                     }
                     let root = b.nth_root(q, precision_bits)?;

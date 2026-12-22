@@ -43,8 +43,8 @@ pub struct RadicalLift {
 
 /// Homogenization normalization `scale_sum = 1`.
 /// Sound only when all assumptions and goal are homogeneous in `problem.variables`
-/// AND either `pos_sum_step` proves `scale_sum > 0` or `check_origin` is true
-/// (in which case the verifier checks all assumptions and goal at the origin).
+/// AND the scale is positive on the domain. With `check_origin`, positivity
+/// away from zero suffices if the goal also holds at each admissible origin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Homogenization {
     pub scale_sum: Expr,

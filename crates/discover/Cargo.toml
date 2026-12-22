@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 expr.workspace = true
-egraph.workspace = true
 verify.workspace = true
 prover.workspace = true
 num-bigint.workspace = true

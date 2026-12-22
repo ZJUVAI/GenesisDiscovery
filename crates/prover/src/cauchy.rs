@@ -12,10 +12,12 @@
 use crate::buffalo::prove_via_buffalo_way;
 use crate::sos::prove_inequality_sos;
 use crate::subst::prove_via_prod_one_param;
-use egraph::CertBuilder;
 use expr::{Expr, Poly, PolyLimits, RelOp, Relation};
 use num_rational::BigRational;
 use num_traits::{One, Signed};
+use proof::CertBuilder;
+use proof::relocate::remap_rule;
+use proof::relocate::shift_rule;
 use std::collections::{BTreeMap, BTreeSet};
 use verify::{CaseSplitCert, L0Rule, Problem, ProofCert, RadicalLift, verify_proof};
 
@@ -1774,54 +1776,6 @@ fn assemble_reverse_amgm_leaf(
     None
 }
 
-fn remap_rule(rule: &L0Rule, remap: &[usize]) -> L0Rule {
-    match rule {
-        L0Rule::Assume(i) => L0Rule::Assume(*i),
-        L0Rule::ConstPos(c) => L0Rule::ConstPos(c.clone()),
-        L0Rule::ConstZero => L0Rule::ConstZero,
-        L0Rule::SquareNonNeg(e) => L0Rule::SquareNonNeg(e.clone()),
-        L0Rule::AddNonNeg(a, b) => L0Rule::AddNonNeg(remap[*a], remap[*b]),
-        L0Rule::MulNonNeg(a, b) => L0Rule::MulNonNeg(remap[*a], remap[*b]),
-        L0Rule::MulPos(a, b) => L0Rule::MulPos(remap[*a], remap[*b]),
-        L0Rule::WeakenGtToGe(a) => L0Rule::WeakenGtToGe(remap[*a]),
-        L0Rule::PolyIdentity {
-            target,
-            base,
-            ideal_terms,
-        } => L0Rule::PolyIdentity {
-            target: target.clone(),
-            base: base.map(|b| remap[b]),
-            ideal_terms: ideal_terms
-                .iter()
-                .map(|(h, id)| (h.clone(), remap[*id]))
-                .collect(),
-        },
-        L0Rule::InvertPos(a) => L0Rule::InvertPos(remap[*a]),
-        L0Rule::InvertNeg(a) => L0Rule::InvertNeg(remap[*a]),
-        L0Rule::DivPosFactor {
-            product_step,
-            pos_factor_step,
-            quotient,
-        } => L0Rule::DivPosFactor {
-            product_step: remap[*product_step],
-            pos_factor_step: remap[*pos_factor_step],
-            quotient: quotient.clone(),
-        },
-        L0Rule::NonNegSquareDiff {
-            lhs_nonneg,
-            rhs_nonneg,
-            sq_diff,
-        } => L0Rule::NonNegSquareDiff {
-            lhs_nonneg: remap[*lhs_nonneg],
-            rhs_nonneg: remap[*rhs_nonneg],
-            sq_diff: remap[*sq_diff],
-        },
-        L0Rule::RadicalNonNeg(i) => L0Rule::RadicalNonNeg(*i),
-        L0Rule::RadicalEq(i) => L0Rule::RadicalEq(*i),
-        L0Rule::HomogUnit => L0Rule::HomogUnit,
-    }
-}
-
 /// Fast numerical falsification check on `reduced_prob` to avoid wasting SDP calls on false reductions.
 fn quick_numeric_check(problem: &Problem) -> bool {
     crate::counterexample::find_counterexample(problem, 64).is_none()
@@ -1840,54 +1794,6 @@ fn flatten_add(e: &Expr, out: &mut Vec<Expr>) {
             flatten_add(a, out);
         }
         _ => out.push(e.clone()),
-    }
-}
-
-fn shift_rule(rule: &L0Rule, offset: usize) -> L0Rule {
-    match rule {
-        L0Rule::Assume(i) => L0Rule::Assume(*i),
-        L0Rule::ConstPos(c) => L0Rule::ConstPos(c.clone()),
-        L0Rule::ConstZero => L0Rule::ConstZero,
-        L0Rule::SquareNonNeg(e) => L0Rule::SquareNonNeg(e.clone()),
-        L0Rule::AddNonNeg(a, b) => L0Rule::AddNonNeg(a + offset, b + offset),
-        L0Rule::MulNonNeg(a, b) => L0Rule::MulNonNeg(a + offset, b + offset),
-        L0Rule::MulPos(a, b) => L0Rule::MulPos(a + offset, b + offset),
-        L0Rule::WeakenGtToGe(a) => L0Rule::WeakenGtToGe(a + offset),
-        L0Rule::PolyIdentity {
-            target,
-            base,
-            ideal_terms,
-        } => L0Rule::PolyIdentity {
-            target: target.clone(),
-            base: base.map(|b| b + offset),
-            ideal_terms: ideal_terms
-                .iter()
-                .map(|(h, id)| (h.clone(), id + offset))
-                .collect(),
-        },
-        L0Rule::InvertPos(a) => L0Rule::InvertPos(a + offset),
-        L0Rule::InvertNeg(a) => L0Rule::InvertNeg(a + offset),
-        L0Rule::DivPosFactor {
-            product_step,
-            pos_factor_step,
-            quotient,
-        } => L0Rule::DivPosFactor {
-            product_step: product_step + offset,
-            pos_factor_step: pos_factor_step + offset,
-            quotient: quotient.clone(),
-        },
-        L0Rule::NonNegSquareDiff {
-            lhs_nonneg,
-            rhs_nonneg,
-            sq_diff,
-        } => L0Rule::NonNegSquareDiff {
-            lhs_nonneg: lhs_nonneg + offset,
-            rhs_nonneg: rhs_nonneg + offset,
-            sq_diff: sq_diff + offset,
-        },
-        L0Rule::RadicalNonNeg(i) => L0Rule::RadicalNonNeg(*i),
-        L0Rule::RadicalEq(i) => L0Rule::RadicalEq(*i),
-        L0Rule::HomogUnit => L0Rule::HomogUnit,
     }
 }
 

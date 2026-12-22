@@ -1,6 +1,6 @@
 //! Discovery engines:
 //! - `bound`: find tightest constant `C*` via canonical witnesses + multi-start numerical
-//!   optimization + rational snapping, prove via L0 SOS, and verify tightness.
+//!   optimization + rational snapping, prove the bound via L0. Tightness needs separate evidence.
 //! - `relation`: determine exact relation (`=`, `>`, `>=`, `<`, `<=`, or `incomparable`)
 //!   backed by L0 proofs or exact counterexamples.
 
@@ -517,6 +517,21 @@ fn snap_algebraic_constants(v: f64) -> Vec<Expr> {
     out
 }
 
+/// A strategy can propose any certificate. Only the kernel can accept it.
+fn checked_proof(
+    strategy: &dyn Strategy,
+    problem: &Problem,
+    config: &ProverConfig,
+) -> Option<verify::ProofCert> {
+    let SolveOutcome::Proved(cert) = strategy.solve(problem, config) else {
+        return None;
+    };
+    problem
+        .check_proof(&cert, expr::PolyLimits::default())
+        .ok()?;
+    Some(cert)
+}
+
 /// Solve a `bound` discovery problem where `goal` has unknown symbol `C` on the RHS
 /// (e.g., `a/(b+c) + b/(c+a) + c/(a+b) >= C`).
 pub fn solve_bound(
@@ -689,7 +704,7 @@ pub fn solve_bound(
                 rhs: problem.goal.rhs.substitute(&sub),
             },
         };
-        if let SolveOutcome::Proved(cert) = strategy.solve(&inst_problem, config) {
+        if let Some(cert) = checked_proof(strategy, &inst_problem, config) {
             return BoundOutcome {
                 constant: Some(cand_expr),
                 proof: Some(cert),
@@ -901,7 +916,7 @@ pub fn solve_relation(
     };
 
     // 1. Test equality `=`.
-    if let SolveOutcome::Proved(cert) = strategy.solve(&make_prob(RelOp::Eq), config) {
+    if let Some(cert) = checked_proof(strategy, &make_prob(RelOp::Eq), config) {
         return RelationOutcome {
             relation: Some("=".to_string()),
             evidence: EvidenceLevel::Proved,
@@ -913,10 +928,11 @@ pub fn solve_relation(
 
     // 2. Test `>=` (and upgrade to strict `>` if no equality point exists and `Gt` is proved!).
     let ge_prob = make_prob(RelOp::Ge);
-    if let SolveOutcome::Proved(ge_cert) = strategy.solve(&ge_prob, config) {
+    if let Some(ge_cert) = checked_proof(strategy, &ge_prob, config) {
         let gt_prob = make_prob(RelOp::Gt);
         if let Some(gt_cert) =
             crate::rad_lower::prove_strict_2var_sqrt_amgm(&gt_prob, expr::PolyLimits::default())
+            && verify::verify_proof(&gt_prob, &gt_cert, expr::PolyLimits::default()).is_ok()
         {
             return RelationOutcome {
                 relation: Some(">".to_string()),
@@ -928,7 +944,7 @@ pub fn solve_relation(
         }
         if !has_near_equality_point(&gt_prob)
             && find_counterexample(&gt_prob, 256).is_none()
-            && let SolveOutcome::Proved(gt_cert) = strategy.solve(&gt_prob, config)
+            && let Some(gt_cert) = checked_proof(strategy, &gt_prob, config)
         {
             return RelationOutcome {
                 relation: Some(">".to_string()),
@@ -949,10 +965,11 @@ pub fn solve_relation(
 
     // 3. Test `<=` (and upgrade to strict `<` if no equality point exists and `Lt` is proved!).
     let le_prob = make_prob(RelOp::Le);
-    if let SolveOutcome::Proved(le_cert) = strategy.solve(&le_prob, config) {
+    if let Some(le_cert) = checked_proof(strategy, &le_prob, config) {
         let lt_prob = make_prob(RelOp::Lt);
         if let Some(lt_cert) =
             crate::rad_lower::prove_strict_2var_sqrt_amgm(&lt_prob, expr::PolyLimits::default())
+            && verify::verify_proof(&lt_prob, &lt_cert, expr::PolyLimits::default()).is_ok()
         {
             return RelationOutcome {
                 relation: Some("<".to_string()),
@@ -964,7 +981,7 @@ pub fn solve_relation(
         }
         if !has_near_equality_point(&lt_prob)
             && find_counterexample(&lt_prob, 256).is_none()
-            && let SolveOutcome::Proved(lt_cert) = strategy.solve(&lt_prob, config)
+            && let Some(lt_cert) = checked_proof(strategy, &lt_prob, config)
         {
             return RelationOutcome {
                 relation: Some("<".to_string()),
@@ -1003,5 +1020,38 @@ pub fn solve_relation(
         proofs: vec![],
         counterexamples: vec![],
         reason: Some("relation_undetermined".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct InvalidStrategy;
+    impl Strategy for InvalidStrategy {
+        fn name(&self) -> &'static str {
+            "invalid"
+        }
+        fn solve(&self, _: &Problem, _: &ProverConfig) -> SolveOutcome {
+            SolveOutcome::Proved(verify::ProofCert {
+                radical_lifts: vec![],
+                homogenization: None,
+                case_split: None,
+                steps: vec![verify::L0Rule::ConstZero],
+                denom_guards: vec![],
+                conclusion: 0,
+            })
+        }
+    }
+    #[test]
+    fn rejects_unverified_relation() -> Result<(), Box<dyn std::error::Error>> {
+        let p = Problem {
+            variables: vec!["x".into()],
+            assumptions: vec![],
+            goal: expr::parse_relation("x^2 >= 0")?,
+        };
+        let outcome = solve_relation(&p, &InvalidStrategy, &ProverConfig::default());
+        assert_eq!(outcome.evidence, EvidenceLevel::Unknown);
+        assert!(outcome.proofs.is_empty());
+        Ok(())
     }
 }

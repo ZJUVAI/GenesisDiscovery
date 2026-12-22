@@ -1,7 +1,11 @@
 //! Safe mathematical AST, parser (no eval), canonical printing, exact rationals,
 //! rational intervals, and sparse multivariate polynomials.
 
+mod algebraic;
+pub use algebraic::Algebraic;
 pub mod ast;
+mod forms;
+pub use forms::Forms;
 pub mod interval;
 pub mod parser;
 pub mod poly;
@@ -22,6 +26,24 @@ mod tests {
     use num_rational::BigRational;
     use proptest::prelude::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn minimum_integer_exponent_returns_an_error() {
+        let e = Expr::mk_pow(Expr::int(2), Expr::int(i64::from(i32::MIN)));
+        assert!(e.eval_rational(&Default::default()).is_err());
+        assert!(e.eval_interval(&Default::default(), 64).is_err());
+        let frac = Expr::mk_div(Expr::int(i64::from(i32::MIN)), Expr::int(3));
+        assert!(
+            Expr::mk_pow(Expr::int(2), frac)
+                .eval_interval(&Default::default(), 64)
+                .is_err()
+        );
+        assert!(
+            Interval::point(BigRational::from_integer(2.into()))
+                .pow_i32(i32::MIN)
+                .is_err()
+        );
+    }
 
     #[test]
     fn parse_print_roundtrip_examples() -> Result<(), ParseError> {

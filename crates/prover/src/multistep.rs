@@ -6,11 +6,11 @@
 //! compile down to a single 100% pure-L0 `verify::ProofCert` verified by `verify::verify_proof`.
 
 use crate::strategy::{ProverConfig, SolveOutcome, Strategy};
-use egraph::CertBuilder;
 use expr::{Expr, Poly, PolyLimits, RelOp, Relation};
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{One, Signed, Zero};
+use proof::CertBuilder;
 use std::collections::{BTreeMap, BTreeSet};
 use verify::{CaseSplitCert, L0Rule, Problem, ProofCert, RadicalLift, verify_proof};
 
@@ -3794,7 +3794,7 @@ fn assemble_signed_square_lift(
         b1.denom_guards.push((de.clone(), sid + off));
     }
     for rule in &sq_cert.steps {
-        b1.push_step(crate::holder::shift_rule(rule, off));
+        b1.push_step(proof::relocate::shift_rule(rule, off));
     }
     let sq_s = sq_cert.conclusion + off;
     let c_pos = b1.prove_pos(&c_poly.to_expr())?;
@@ -3907,7 +3907,7 @@ fn assemble_pos_square_lift(
         builder.denom_guards.push((de.clone(), sid + off));
     }
     for rule in &sq_cert.steps {
-        builder.push_step(crate::holder::shift_rule(rule, off));
+        builder.push_step(proof::relocate::shift_rule(rule, off));
     }
     let sq_s = sq_cert.conclusion + off;
     let big_pos = builder.prove_pos(&big_p.to_expr())?;

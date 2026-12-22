@@ -2,7 +2,7 @@
 //! equality and partial-order rules, and explicit L0 DAG certificate export.
 
 pub mod bridge;
-pub mod cert_builder;
+pub use proof::builder as cert_builder;
 pub mod rules;
 
 pub use bridge::{EGraphBudget, expr_to_egglog};

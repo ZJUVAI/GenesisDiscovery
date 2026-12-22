@@ -5,10 +5,10 @@
 
 use crate::sos::prove_inequality_sos;
 use crate::strategy::{ProverConfig, SolveOutcome, Strategy};
-use egraph::CertBuilder;
 use expr::{Expr, Poly, PolyLimits, RelOp, Relation};
 use num_bigint::BigInt;
 use num_rational::BigRational;
+use proof::CertBuilder;
 use verify::{CaseSplitCert, L0Rule, Problem, ProofCert, RadicalLift, verify_proof};
 
 const MAX_ABS_SPLIT_DEPTH: usize = 4;
@@ -274,7 +274,7 @@ fn solve_leaf_sos(
     )
 }
 
-fn wrap_split(split_expr: Expr, nonneg: ProofCert, nonpos: ProofCert) -> ProofCert {
+pub(crate) fn wrap_split(split_expr: Expr, nonneg: ProofCert, nonpos: ProofCert) -> ProofCert {
     ProofCert {
         radical_lifts: vec![],
         homogenization: None,

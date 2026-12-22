@@ -12,10 +12,10 @@
 //!   `u -> y - z`, `v -> x - y` into 100% pure L0.
 
 use crate::sos::prove_inequality_sos;
-use egraph::CertBuilder;
 use expr::{Expr, Monomial, Poly, PolyLimits, RelOp, Relation};
 use num_rational::BigRational;
 use num_traits::{One, Signed, Zero};
+use proof::CertBuilder;
 use std::collections::BTreeMap;
 use verify::{CaseSplitCert, L0Rule, Problem, ProofCert, verify_proof};
 

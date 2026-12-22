@@ -1,7 +1,7 @@
-# GenesisDiscovery v2 Plan
+# GenesisDiscovery Rust Plan
 
 Pure-Rust engine for **proving** and **discovering** mathematical equations and inequalities,
-built on [`egglog`](https://github.com/egraphs-good/egglog) (3.0.0) and a minimal trusted verifier.
+with a small independent verifier. The `egraph` crate provides the egglog integration.
 
 Archives: Python v1 constants engine on `legacy-python-2026-12` (`b68a60f`); pre-rewrite work on
 `legacy-2026-11` (`b7f3128`).
@@ -27,6 +27,291 @@ Archives: Python v1 constants engine on `legacy-python-2026-12` (`b68a60f`); pre
   `checked`, `unknown`.
 
 ---
+
+## Rust v3 plan and acceptance criteria
+
+1. Keep the JSON format and public API. Move proof construction and index changes to
+   `proof`. Keep compatibility exports in `egraph`. Core search can run without egglog.
+2. Only `verify` can bind a checked certificate to its original statement. Strategies
+   submit candidates. Check real and PCF statements separately. Preserve the domains
+   of roots, fractions, and powers.
+3. Count expression forms separately from proof coverage. Real statements include
+   equalities, strict and weak inequalities, disequalities, absolute values, integer
+   and rational powers, roots, division, and nested expressions. PCF tasks include
+   constant identities, Euler series, Möbius transforms, and matrix fields of orders
+   two and three. Define types, scope, and checked expansion before adding vectors,
+   general matrices, indexed sums, or products. Arbitrary dimensions, limits, and
+   transcendental functions need separate proof rules.
+4. Share the baseline and interactive leaf entry points. Keep strategy budgets and
+   record execution order. Try exact certificate construction first. Check new
+   candidates against the original statement.
+5. Save both release binaries. Run Suites 0 through 6 with one process per problem,
+   20 seconds per process, 32 concurrent tasks, and one BLAS thread. Record evidence,
+   timeouts, errors, time, and individual changes. Replay output and old certificates.
+   Run workspace tests, formatting, and Clippy. Separate proofs, disproofs, and unknowns.
+
+### Phase 1 results
+
+The baseline included the preceding kernel repairs. Both runs used the same 3,161
+inputs. Per-problem times include process startup and I/O. Total times exclude
+batch replay. Report timeouts separately from unknowns.
+
+| Suite | Items | Old proved | New proved | New disproved | New unknown | New timeouts | Median ms (old → new) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 0 Soundness | 200 | 0 | 0 | 195 | 5 | 0 | 3.30 → 3.69 |
+| 1 Algebraic | 200 | 200 | 200 | 0 | 0 | 0 | 11.85 → 4.21 |
+| 2 IneqMath | 1300 | 1040 | 1052 | 0 | 238 | 10 | 55.25 → 60.81 |
+| 3 Constants | 300 | 240 | 240 | 60 | 0 | 0 | 7.18 → 7.42 |
+| 4 Olympiad | 500 | 306 | 329 | 2 | 163 | 6 | 30.51 → 27.24 |
+| 5 Research | 500 | 249 | 250 | 0 | 250 | 0 | 27.43 → 27.31 |
+| 6 LIPS | 161 | 109 | 109 | 0 | 50 | 2 | 110.26 → 121.76 |
+| Total | 3161 | 2144 | 2180 | 257 | 706 | 18 | 31.49 → 31.84 |
+
+- Neither run had process errors. Total time changed from 78.89 to 79.39 seconds.
+  The 90th percentile changed from 1674.34 to 1694.22 ms. One pair of runs cannot
+  establish a small performance difference.
+- Only 36 results changed from unknown to proved. Of these, 24 were proof tasks.
+  For 12 bound tasks, the predicted constant stayed the same. The new version
+  proved equality with the reference constant. This does not prove optimality.
+  All 18 timeouts returned unknown on a 60-second retry.
+- Added finite argument lists for `sum`, `prod`, `mean`, `square`, and the nonnegative
+  branch of `root(x,2..6)`. Equality and SOS share root processing. Exact elimination
+  combines equations into certificates. No trusted axiom changed. The classifier
+  could not reduce exponents in 35 inputs to fixed rationals. This count alone
+  does not identify unsolved problems.
+- After timing, a repair to interactive `StepEnv` allowed composition of child
+  proofs with different normalizations. Batch runs bypass this entry point.
+  The final build replayed 2,137 real records, 300 PCF records, and 2,415 historical
+  records. Release tests passed 63 cases and ignored one. Formatting and Clippy passed.
+- Run `SUITE_RESULTS=results/v3/final python tools/suite_compare.py report` to
+  rebuild totals and individual changes. See README for the full procedure.
+  Git ignores the results directory.
+- Prioritize Suites 2 and 5. Record tactic time and missing domain conditions.
+  Define semantics, certificates, and negative tests for variable exponents,
+  index binding, general matrices, and arbitrary dimensions before search integration.
+
+### Phase 2 coverage
+
+1. Check declarations, assumptions, and goals. Bound goals can contain the free
+   parameter `C`. For each real problem, find one rational assignment that permits
+   interval evaluation of all expressions. It need not satisfy the assumptions.
+   This checks evaluation only. Check structured PCF goals separately.
+2. Permit two root lifts of degrees 2 through 8. Express a 32nd root as a fourth
+   root followed by an eighth root. For an exponent that evaluates to p/q, interval
+   evaluation supports |p| and q up to 256. Use the nonnegative branch.
+3. Substitute exponents fixed by equalities involving literals, fractions,
+   reciprocals, or aliases. The verifier reconstructs substitutions from the
+   original problem and preserves assumption indices. Search can sample unresolved
+   exponents for counterexamples. Samples cannot establish a universal statement.
+4. Run `bench suites benchmarks --threads 40 --out-dir results/coverage/final`.
+   Save the task, evidence level, and time for each input. For real tasks also
+   record the interval probe, exponent class, and solver exit reason. Replay
+   certificates and compare IDs with the input files.
+
+#### Phase 2 results
+
+- All 3,161 IDs matched, with no omissions or duplicates. All 2,861 real tasks
+  passed the declaration and interval checks. All 300 PCF tasks completed search
+  and replay. This run used repository JSONL statements. It did not check the
+  original natural language statements.
+- The run returned 2,181 proofs, 257 disproofs, and 723 unknowns. All 2,438
+  certificates passed replay. With 40 workers and one BLAS thread, the run took
+  166.90 seconds including replay. There was no external per-problem timeout.
+  Phase 1 used a different timing method.
+- All 18 earlier timeouts returned unknown. The new proof was
+  `minif2f_mathd_algebra_547`. All earlier proofs and disproofs remained valid.
+  Equalities fixed 4 of the 35 nonconstant exponents. One of those tasks was
+  proved. The other 31 symbolic exponent tasks remained unknown.
+- Release tests passed 68 cases and ignored one. Clippy and formatting passed.
+  See `results/coverage/final/`. Classify unknowns separately. An exit reason
+  cannot establish that no SOS certificate exists.
+
+### Phase 3 shared exact elimination
+
+- Keep one Rust engine. Exclude IDs, reference answers, and sources from inference.
+  Replay each candidate against the original statement. This phase kept the
+  verifier and benchmark inputs unchanged.
+- `proof/src/order.rs` uses Fourier–Motzkin elimination. Each nonconstant monomial
+  is an independent coordinate. Rows retain weights for the original conditions.
+  Equation weights can have either sign. Inequality weights must be nonnegative.
+  Strict conclusions require positive slack or a strict premise with positive
+  weight. Stop at 16 coordinates, 96 rows, or 256 pairs. Search, interactive
+  leaves, denominator checks, and root checks can share this procedure.
+- `proof/src/linear.rs` tries low-degree multipliers first. It then builds a
+  Macaulay matrix from monomial multiples of the equations. Keep row origins
+  during elimination. The extended search allows 8 variables, 12 equations,
+  160 rows, and products up to degree 6. Certificates contain the original
+  equations and polynomial coefficients. The method is incomplete over the reals.
+- `proof/src/roots.rs` handles roots in assumptions and goals. Try the goal alone
+  first. Lift assumptions when necessary. Keep original indices and prove the
+  domain before using each root equation.
+- `audit_unknown` reads statements and individual results. It records one stage
+  per direct conversion path. Syntax features can overlap. The audit ignores
+  reference answers and cannot rule out other proof paths.
+
+#### Phase 3 results
+
+- With 40 workers and one BLAS thread, compare all 3,161 IDs. Proofs increased
+  from 2,181 to 2,197. Disproofs stayed at 257. Unknowns fell from 723 to 707.
+  All 2,454 certificates passed replay. No false proof or regression was reported.
+- Suite 4 gained 7 proofs and Suite 5 gained 9. Eight gains were parameter
+  instances in one Schweitzer family. Other suites did not change. Time including
+  replay increased from 166.90 to 177.10 seconds. Concurrent builds and tests
+  prevent attribution of the difference to a single change.
+- Of 707 unknowns, 310 included variable denominators, 203 included roots or
+  fractional powers, and 183 included equation assumptions. These groups overlap.
+  Direct conversion put 130 above the SOS variable limit, 85 above the degree
+  limit, and 272 within both limits. There were 43 missing denominator proofs,
+  including tests that allow zero denominators. Root lifting failed for 20 tasks.
+- Release tests passed 72 cases and ignored one generator. All 5 elimination
+  tests passed after adding 32 scaling and strictness cases. Clippy, formatting,
+  and diff checks passed. See `results/foundation/final/summary.json`,
+  `results/foundation/changes.txt`, and `results/foundation/audit.json`.
+
+#### Priorities after phase 3
+
+1. Track obligations, fact step IDs, and assumption scope for each subgoal.
+   Share sign checks. Check scope at branch joins. Test denominator sign changes,
+   zeros, and root boundaries.
+2. Eliminate defined variables before expansion. Retain source equations and
+   nonzero conditions. Split sparse SOS problems by variable incidence.
+   Replay against the input and track degree, variable count, and proof size.
+3. Return reusable subgoals and failure reasons. Distinguish exhausted budgets,
+   missing domain proofs, numerical failure, and failed exact reconstruction.
+   Reuse checked proofs only in the same scope.
+4. Specify real powers and transcendental functions separately. Define the
+   behavior at zero and negative bases. Sampling cannot prove universal claims.
+   Discovery may use only independently replayable lemmas.
+
+### Phase 4 P0 and P1 foundations
+
+Keep one Rust engine. Mathematical modules submit candidates. Check all results
+against the original problem. The verifier has no dependency on algebraic number
+operations, the Gröbner basis algorithm, the search cache, or numerical libraries.
+No axiom changed. Each method has a budget. Failed search does not prove falsity.
+
+| Priority | Capability | Implementation and limits |
+|---|---|---|
+| P0 | Exact linear inference | Use rational Gaussian and Fourier–Motzkin elimination. Preserve strict conditions. |
+| P0 | Fact store | Key checked proofs by variable declarations, ordered assumptions, and goal. Each session holds up to 128 entries and 16,384 steps. Reuse identical goals directly. Use facts in the same scope as lemmas for order proofs and compose the certificates. Exclude case split certificates from the cache. |
+| P0 | Signs and domains | Track step IDs for positive, negative, nonzero, nonnegative, and nonpositive polynomials. Check both denominator signs when clearing fractions. Share these checks with roots and equations. Require a strictly positive factor for cancellation with `DivPosFactor`. |
+| P0 | Ideal reduction | Divide rational polynomials in lexicographic order. Use the Buchberger algorithm to generate Gröbner basis elements. Each new element has a `PolyIdentity` step. Limits are 12 variables, 12 input equations, 24 basis elements, 64 pairs, and 384 reductions. A nonzero remainder cannot refute an equation. |
+| P0 | Substitution and dimension reduction | Substitute explicit polynomial definitions in the expression tree. Prevent cycles. Reduce the difference between the old and new goals to zero. A second path reduces polynomials after clearing denominators. Pass remaining variables to other strategies. |
+| P1 | Sparse sum of squares (SOS) | Connect variables that occur in the same monomial. Prove nonnegativity in independent components. Allocate constants to complete squares in independent univariate quadratics. Check the combined proof against the original input. Allow up to 24 blocks. Use the existing solver when blocks share variables. |
+| P1 | Real algebraic numbers | Specify a real root by a rational polynomial and an isolating interval. Use a Sturm sequence to count distinct real roots. Support arithmetic, sign, comparison, and nonnegative roots. Limit polynomial degree and product dimension to 24. The expression library provides general operations. Search uses root bounds and proves them by rational identities and positive factor cancellation. |
+| P1 | Multi-step search | Recursive calls share a session. Use `SearchSession::solve_action` to solve and combine subgoals. Check each child before composition and the parent after composition. Per-tactic traces include time, rejected candidates, and SOS events. |
+| P1 | Automatic case analysis | Select polynomial factors from products and check both signs recursively. Use separate steps for each branch. Try up to 3 candidates, depth 2, and 10 nodes. Keep the existing absolute value split. |
+
+#### Phase 4 acceptance checks
+
+- Run `cargo test --release --offline --workspace -- --test-threads=4`.
+  Algebraic number tests cover high-degree roots, repeated roots, interval
+  endpoints, 49 rational pairs, mixed-degree products, and division by zero.
+  Solver tests cover removed assumptions, invalid cancellation, negative
+  denominators, incorrect roots, branch isolation, budgets, and altered proofs.
+- Run `target/release/bench suites benchmarks --threads 40 --out-dir results/p01/verified`.
+  Compare each ID with phase 3. Set BLAS to one thread. Time includes search
+  and replay. Concurrent workspace tests can affect the result.
+- Run `target/release/examples/audit_unknown benchmarks results/p01/verified`.
+  Check changed tasks independently with `trace_search`. It reads JSONL
+  statements and ignores reference answers. Event counts can overlap.
+  They do not identify a unique cause of failure.
+
+#### Phase 4 results
+
+- The final run took 176.45 seconds. Phase 3 took 177.10 seconds. The two
+  single runs had similar times. Of 3,161 tasks, 2,200 were proved, 257 were
+  disproved, and 704 remained unknown. All 2,457 certificates passed replay.
+  The suite reported no false proofs. No individual result regressed.
+- Suite 4 gained a sextic elimination proof and one auxiliary lemma from
+  IMO 2023 problem 4. Suite 5 gained a proof that a discriminant is nonnegative.
+  The previous executable replayed all 3 new certificates. Other suites
+  were unchanged. Tests passed 85 cases and ignored one generator.
+  Formatting, Clippy, and diff checks passed.
+- See `results/p01/verified/summary.json` and `results/p01/changes.txt` for results.
+  See `results/p01/new-certificates.jsonl` and `results/p01/gains.jsonl` for
+  new proofs and tactics. See `results/p01/audit.json` for unknowns.
+- Direct conversion placed 129 goals above the default SOS variable limit,
+  85 above the degree limit, and 273 within both limits. Current blocks use
+  disjoint variables. Evaluate sparse decomposition with shared variables next.
+  More conversions from algebraic number relations to L0 proofs are needed.
+  Real exponents and arbitrary dimensions remain in P2.
+
+## Previous Rust kernel review and migration plan
+
+### Completed checks
+
+- Reproduced four invalid acceptances before the repairs. Circular roots could
+  prove `0 = 1`. A root declaration could hide its domain. Linear homogenization
+  could miss negative directions or nonzero points where the scale vanishes.
+- `verify` checks variables, root dependency order, degrees, and domains.
+  Check declarations even when no root rule uses them. Homogenization requires
+  a positive scale or positivity away from the origin plus an origin check.
+  The second path supports sums of all variable squares and linear combinations
+  of nonnegative variables with positive coefficients. Reject an inconclusive
+  origin check. Preserve the domain of nested denominators.
+- `proof::relocate` remaps step and root indices. The `bound` and `relation` engines
+  replay external strategy proofs. Interval overlap cannot establish equality
+  of constants in `bench`. Use `L1Lemma::replay` to check constants and replay
+  the original statement, including before saving.
+- Replayed 2,115 saved records from Suites 0, 1, 2, 4, 5, and 6. Also checked
+  107 L1 lemmas, 25 evolved inequalities, and 30 parameter instances. Replay
+  covers the recorded statements and certificates only. It cannot establish
+  translation quality, optimality, equality points, novelty, or generalization
+  to arbitrary dimensions. This review excluded new search and the PCF kernel.
+
+### Proposed boundaries
+
+Use one Rust engine. Start with the ordered field of real numbers, algebraic
+expressions with explicit domains, and fixed arity. Each goal must be defined
+and true under the given variables and assumptions. Keep original expressions
+separate from normalized results. Simplifying `x/x` to `1` still requires
+a proof of `x ≠ 0`.
+
+| Layer | Responsibility | Exclusions |
+|---|---|---|
+| `expr` | Variables, expressions, relations, exact arithmetic, normalization with domain conditions | Strategies and benchmarks |
+| `verify` | Check local rules, child scopes, conclusions, and counterexamples against the original claim | Search, numerical libraries, and knowledge bases |
+| `proof` | Create subgoals, manage local variables, instantiate, compose, and export L0 proofs | Search algorithms |
+| `prover` | Share actions across deterministic and AI search, including egglog, SOS, and substitution | Reference answers |
+| `discover` | Propose, refute, generalize, remove duplicates, and assess reuse | Evaluation suites |
+| `bench` | Set budgets, check inputs, replay independently, and compare scores | Kernel changes and label-guided search |
+
+### Proposed migration sequence
+
+1. Bind evidence to statements. Keep JSON compatibility. Treat deserialized
+   certificates as candidates. Only `verify` can create a read-only `VerifiedProof`
+   from a problem and certificate. Apply the same rule to counterexamples.
+   Include variables, assumptions, goal, domain semantics, and kernel version in
+   persistent cache keys. Recheck old entries. Limit expression depth, coefficient
+   bits, and total work. Return unknown on exhaustion.
+2. Unify composition. Separate `StepId`, `RootId`, and `AssumptionId`. Let the
+   builder manage scope. Each action returns subgoals, side conditions, and a
+   reconstruction plan. Keep assumptions local to each branch. Migrate roots
+   and homogenization first, then Cauchy and SOS. Keep old certificates readable.
+   Discard failed local branches.
+3. Share actions across `BaselineStrategy`, `multistep`, and `StepEnv`.
+   Strategies order actions and set budgets. Record time, failure reason,
+   incremental solves, and certificate size. Disable one action at a time
+   on the same sample to measure its contribution.
+4. Connect lemma reuse. Currently `discover::l1` exports lemmas and
+   `prover::l1_apply` mainly builds proofs from specific formulas. Inject
+   a read-only set of replayed lemmas from the caller. Avoid a dependency
+   from `prover` to `discover`. Retrieve by relation and expression structure.
+   Make each premise and domain condition a subgoal. Expand the instantiated
+   L0 proof and check the parent. Prevent cycles. Compare disabled, enabled,
+   and renamed-variable runs under equal budgets. Separate mathematical
+   families and record net gains, time, and reuse counts.
+5. Separate scientific claims. A certificate for `F ≥ C` proves a bound.
+   Optimality also needs a feasible equality point or a proof of convergence
+   to the bound. `evo::detect_expr_equality_points` uses floating-point probes.
+   Some labels lie on open domain boundaries. Store candidates separately
+   from proved equality points. Keep one evidence level per statement.
+
+Run `cargo test --release --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`,
+and `bench replay`. Keep tests for forged certificates. Add a valid case and
+an invalid case for each rule change. Replay of old records cannot replace
+negative tests.
 
 ## 2. Layout
 

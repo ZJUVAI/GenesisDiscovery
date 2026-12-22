@@ -1,11 +1,10 @@
 # GenesisDiscovery
 
 A pure-Rust engine for **proving** and **discovering** mathematical equations and inequalities,
-built on [`egglog`](https://github.com/egraphs-good/egglog) (equality saturation + Datalog)
-and a minimal trusted L0 verifier.
+with an independent L0 verifier. The optional [`egglog`](https://github.com/egraphs-good/egglog)
+backend provides equality saturation and Datalog rules.
 
-> **Status (2026-12-21):** v2 pure-Rust proving, discovery, and neuro-symbolic search engine is
-> active on `main` (see [PLAN.md](PLAN.md)). The archived Python v1 constants engine
+> See [PLAN.md](PLAN.md) for the Rust migration and measurements. The archived Python v1 constants engine
 > (PCF / CMF / 3F2) is on branch `legacy-python-2026-12` (commit `b68a60f`).
 
 ## Core Architecture
@@ -16,9 +15,9 @@ and a minimal trusted L0 verifier.
   ($Q \neq 0$), `RadicalLift`, `Homogenize` (with origin check), and `CaseSplitCert`.
 - **Strict `prover` / `verify` Separation**: `prover` (including `clarabel` SDP, heuristics,
   and future AI models) is untrusted. Every `proved` or `disproved` result must pass independent
-  replay in `verify`. False proof rate is **0%**.
+  replay in `verify`. A rejected certificate cannot establish a result.
 - **Pure-Symbolic Proving Engine (`crates/prover`)**: combines exact-snapped counterexample
-  search, `egglog` conditional equality reasoning, pure-L0 SOS (`clarabel` SDP + Facial Reduction
+  search, exact polynomial elimination, pure-L0 SOS (`clarabel` SDP + Facial Reduction
   + exact rational $LDL^T$ + positive-orthant weights), rational radical envelopes, Hölder /
   Cauchy-Schwarz / Titu / AM-GM reductions, constraint-driven homogenization, Buffalo Way,
   and a stateless JSON-RPC `StepEnv` for interactive multi-step search.
@@ -32,7 +31,8 @@ and a minimal trusted L0 verifier.
 ```text
 crates/
   expr/      # Safe AST (no eval), parser, canonical printing, BigRational, rational intervals, sparse polynomials
-  egraph/    # Native egglog (3.0.0) integration, L0 equality & order rules, CertBuilder
+  proof/     # Certificate construction, root lifting, index relocation and exact elimination
+  egraph/    # Native egglog integration, equality and order rules, proof compatibility exports
   verify/    # 100% pure-Rust minimal trusted L0 DAG certificate & counterexample verifier
   prover/    # Untrusted pure-symbolic solver, Strategy trait, and StepEnv JSON-RPC server
   discover/  # Leak-free L1 lemma, parametric sharp-constant, evolutionary, and synthetic data engines
@@ -41,17 +41,18 @@ ai/          # Optional neuro-symbolic search harness and vLLM client over StepE
 benchmarks/  # Unified JSONL suites (Suites 0-6) and gzip-compressed L0-verified solutions (.jsonl.gz)
 ```
 
-## Pure-Symbolic Benchmark Results (Zero AI, 100% L0 Verified)
+## Archived benchmark certificates
 
 Every solved item below carries a saved certificate in `benchmarks/*_solution.jsonl.gz` that
-passes independent `bench replay` through `crates/verify` (**0% false proof rate**).
+passes independent replay through `crates/verify`. These counts refer to the archived files.
+For timed comparisons, see [PLAN.md](PLAN.md).
 
 | Suite | Description | Problems | Pure Symbolic Solved |
 | --- | --- | ---: | ---: |
 | **Suite 0** | Soundness & Counterexample Traps | 200 | 195 disproved (97.5%) |
 | **Suite 1** | Algebraic Identities & Equivalence | 200 | 200 proved (100.0%) |
 | **Suite 2** | Competition Inequalities (IneqMath) | 1,300 | 1,054 proved (81.1%) |
-| **Suite 3** | Constants & Polynomial Continued Fractions | 300 | 300 proved (100.0%) |
+| **Suite 3** | Constants & Polynomial Continued Fractions | 300 | 240 proved + 60 disproved |
 | **Suite 4** | National & International Olympiad Inequalities | 500 | 306 proved (61.2%) + 2 disproved |
 | **Suite 5** | Research-Level & Literature Inequalities | 500 | 249 proved (49.8%) |
 | **Suite 6** | LIPS (ICLR 2025) Benchmark (`ChenNEQ` + `MO-INT` + `567NEQ`) | 161 | **109 proved (67.7%)** |
@@ -66,6 +67,29 @@ Every result carries exactly one mutually exclusive evidence level:
 - `checked`: literature search completed (records sources; not a proof).
 - `unknown`: neither proved nor disproved within budget.
 
+## Expressions and proof search
+
+Scalar input supports `sum(a,b,c)`, `prod(a,b,c)`, `mean(a,b,c)`, `square(x)` and
+`root(x,k)`. The degree k can be an integer literal from 2 to 8 or a product of
+two such integers. For example, the engine can check a 32nd root with a fourth
+root followed by an eighth root. These forms expand into the existing AST. Aggregates require at least one argument. Roots use the nonnegative real branch.
+Each root needs a proof that its argument is nonnegative. For example, under
+`x >= 0`, the prover can check `root(x,5)^5 = x`. Finite lists do not quantify over
+arbitrary dimensions. A parsed expression can still have an unknown proof status.
+
+For interval evaluation, a power exponent must reduce to a single rational p/q
+with |p| at most 256 and q at most 256. A rational assignment can give this
+value even when the exponent is a variable. For a proof, `fixed_power_goal`
+uses explicit equality assumptions to replace fixed parameters. The verifier
+repeats this substitution on the original statement. A general real exponent
+can still require a proof outside the algebraic rules.
+
+`BaselineStrategy::solve_traced` records attempts in the top-level proof portfolio.
+`step_env::Reduction` binds an action to its parent and children. Composition checks
+each child under its own assumptions and replays the result on the parent.
+`Problem::check_proof` returns a read-only pair of statement and certificate.
+The same interface is available for `PcfGoal`. Check certificates again after loading.
+
 ## Quick Start
 
 Requires Rust (`rustc` / `cargo`) and `libopenblas-dev` (for `prover`'s `clarabel` SDP backend;
@@ -79,11 +103,65 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --release --workspace
 
-# Run a benchmark suite and independently replay all L0 certificates
-OMP_NUM_THREADS=1 cargo run --release -p bench -- run --threads 48 \
-  --solutions-dir benchmarks benchmarks/suite6_lips.jsonl
+# Inspect expression forms in all seven suites without solving
+cargo run --release -p bench -- suites benchmarks
+
+# Solve and replay all seven suites. Use a separate output directory.
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+cargo run --release -p bench -- suites benchmarks --threads 32 --out-dir results/suites
+
+# Classify unknown real statements from this run.
+cargo run --release -p bench --example audit_unknown -- benchmarks results/suites
+
+# Replay one archived file
 cargo run --release -p bench -- replay benchmarks/suite6_lips_solution.jsonl.gz
+cargo run --release -p bench -- pcf-replay benchmarks/suite3_constants_solution.jsonl.gz
 ```
+
+The `suites` command checks variable declarations and the scope of the bound
+parameter C. For each real problem it tries up to 64 rational assignments. One
+assignment must allow interval evaluation of both sides of all assumptions and
+the goal. The probe checks evaluation only. It does not test whether the
+assumptions hold. The command lists failures in `probe_failures` and returns
+a failure status if a probe fails. PCF tasks use their own structured goals.
+With `--out-dir`, each `*_rows.jsonl` file contains one result per input.
+Only proved and disproved results have certificates.
+
+The audit reads the input statements and their result IDs. It does not use
+reference answers. The feature counts can overlap. Each unknown real statement
+has one stage in a separate diagnostic path. This path checks task type, absolute
+values, exponents, root lifting, denominator guards, and polynomial conversion.
+It compares the goal size with the default SOS limits. A stage does not identify
+the cause of a search failure. A small goal can still require a large proof.
+
+### Reuse a proof or inspect a search
+
+Use `prover::session::SearchSession` for related goals. The session accepts
+a stored fact only when the variables and ordered assumptions match. Use
+`solve_action` to solve the children of a `StepAction` and check the combined
+proof. Each call to `BaselineStrategy::solve` starts a new session.
+
+For a real proof goal, send one JSON object per line. The trace reports
+microseconds per tactic. It includes time spent on recursive calls. The
+SOS counters record size limits, missing denominator guards, solver failures,
+and failures to recover an exact certificate. Multiple events can occur in
+one attempt. Each returned proof or counterexample passes independent replay.
+
+```sh
+echo '{"id":"demo","variables":["a","b","c","x"],"assumptions":["a*x^2+b*x+c=0"],"goal":"b^2-4*a*c>=0"}' |
+  cargo run --release -p bench --example trace_search
+```
+
+### Compare benchmark runs
+
+The `suites` command uses each solver's internal budgets. The comparison script
+adds a 20-second process limit per row. To reproduce a paired run, save the old
+and new release binaries as `results/v3/before/bench` and `results/v3/after/bench`.
+Run `python tools/suite_compare.py before`, then `after` and `report` with the same
+script. Set `SUITE_RESULTS` to change the parent directory. The script records
+the input and executable digests, exact results, timeouts and process errors.
+Use `retry` to run the new binary again on timed-out rows with a 60-second limit.
+The script saves those results separately in `longer/`.
 
 See [PLAN.md](PLAN.md) for architecture, milestones, and experiment results, and
 [AGENTS.md](AGENTS.md) for engineering rules.

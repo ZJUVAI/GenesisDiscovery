@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/expr",
+    "crates/proof",
     "crates/egraph",
     "crates/verify",
     "crates/prover",
@@ -16,7 +17,7 @@ license = "MIT"
 
 [workspace.dependencies]
 expr = { path = "crates/expr" }
-egraph = { path = "crates/egraph" }
+proof = { path = "crates/proof" }
 verify = { path = "crates/verify" }
 prover = { path = "crates/prover" }
 discover = { path = "crates/discover" }

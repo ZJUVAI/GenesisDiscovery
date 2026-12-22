@@ -288,7 +288,9 @@ impl Parser {
                 Ok(Expr::Neg(Box::new(inner)))
             }
             Some(Token::Plus) => {
-                self.pos += 1;
+                while matches!(self.peek(), Some(Token::Plus)) {
+                    self.pos += 1;
+                }
                 self.parse_unary()
             }
             _ => self.parse_power(),
@@ -334,7 +336,7 @@ impl Parser {
                         other => return Err(ParseError::UnexpectedToken(format!("{other:?}"))),
                     }
                     self.depth -= 1;
-                    Ok(Expr::Call(name, args))
+                    crate::forms::call(name, args)
                 } else {
                     Ok(Expr::Var(name))
                 }

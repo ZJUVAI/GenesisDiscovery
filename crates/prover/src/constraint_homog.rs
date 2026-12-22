@@ -20,13 +20,14 @@
 //!    `P_high - P_low = 0`. (Solves `mo_int_P13`, `chen_neq_P14`, etc. in pure L0!)
 
 use crate::counterexample::find_counterexample;
-use crate::holder::{lift_case_split_cert, shift_rule};
+use crate::holder::lift_case_split_cert;
 use crate::strategy::{ProverConfig, SolveOutcome, Strategy};
-use egraph::CertBuilder;
 use expr::{Expr, Poly, PolyLimits, RelOp, Relation};
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::Signed;
+use proof::CertBuilder;
+use proof::relocate::shift_rule;
 use verify::{L0Rule, Problem, ProofCert, verify_proof};
 
 /// Check if an expression is a pure homogeneous rational function, returning its net degree.

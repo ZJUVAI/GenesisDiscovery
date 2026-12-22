@@ -125,6 +125,9 @@ impl Interval {
     }
 
     pub fn pow_i32(&self, exp: i32) -> Result<Self, IntervalError> {
+        if exp == i32::MIN {
+            return Err(IntervalError::UnsupportedExponent);
+        }
         if exp == 0 {
             return Ok(Self::point(BigRational::one()));
         }
@@ -169,16 +172,17 @@ impl Interval {
         self.nth_root(2, precision_bits)
     }
 
-    /// Certified exact rational bracket for `[lo, hi]^(1/deg)` (`deg in 2..=6`, `lo >= 0`):
+    /// Certified exact rational bracket for `[lo, hi]^(1/deg)` (`deg in 2..=256`, `lo >= 0`):
     /// returns `[l, u]` with `0 <= l <= u`, `l^deg <= lo`, and `hi <= u^deg`.
     pub fn nth_root(&self, deg: u32, precision_bits: u32) -> Result<Self, IntervalError> {
-        if !(2..=6).contains(&deg) {
+        if !(2..=256).contains(&deg) {
             return Err(IntervalError::UnsupportedExponent);
         }
         if self.lo.is_negative() {
             return Err(IntervalError::NegativeSqrt);
         }
-        let bits = precision_bits.clamp(16, 1024);
+        // Bound the temporary integer size for high root degrees.
+        let bits = precision_bits.clamp(16, 1024).min(32768 / deg);
         let l = nth_root_lower_bound(&self.lo, deg, bits);
         let u = nth_root_upper_bound(&self.hi, deg, bits);
         debug_assert!(l.pow(deg as i32) <= self.lo);
@@ -248,5 +252,33 @@ mod tests {
         if let Ok(b_iv) = b {
             assert_eq!(a.div(&b_iv), Err(IntervalError::DivisionByZero));
         }
+    }
+}
+
+#[cfg(test)]
+mod power_tests {
+    use super::*;
+    use crate::parse;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn variable_exponents_enclose_the_exact_value() -> Result<(), Box<dyn std::error::Error>> {
+        let e = parse("x^y")?;
+        for q in [7, 8, 32, 97, 256] {
+            let x = BigRational::from_integer(2.into());
+            let env = BTreeMap::from([
+                ("x".into(), Interval::point(x.clone())),
+                (
+                    "y".into(),
+                    Interval::point(BigRational::new(1.into(), q.into())),
+                ),
+            ]);
+            let r = e.eval_interval(&env, 64)?;
+            assert!(r.lo().pow(q) <= x && r.hi().pow(q) >= x);
+        }
+        for s in ["(-1)^(1/7)", "0^(-1/8)", "2^(1/257)"] {
+            assert!(parse(s)?.eval_interval(&BTreeMap::new(), 64).is_err());
+        }
+        Ok(())
     }
 }

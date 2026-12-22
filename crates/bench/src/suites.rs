@@ -1,0 +1,222 @@
+//! One entry point for real statements and structured PCF goals.
+//! Keep proof types separate and count each evidence level independently.
+use crate::{pcf_runner, runner};
+use expr::Forms;
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{BufWriter, Write},
+    path::Path,
+};
+use verify::{EvidenceLevel, PcfGoal};
+
+#[derive(Default, Serialize)]
+struct Summary {
+    items: usize,
+    tasks: BTreeMap<String, usize>,
+    forms: BTreeMap<String, usize>,
+    interval_probes: usize,
+    probe_failures: BTreeMap<String, String>,
+    evidence: BTreeMap<String, usize>,
+    false_proofs: usize,
+    replayed: usize,
+}
+
+impl Summary {
+    fn task(&mut self, name: &str) {
+        self.items += 1;
+        *self.tasks.entry(name.into()).or_default() += 1;
+    }
+    fn record(&mut self, level: EvidenceLevel, failure: bool) {
+        *self
+            .evidence
+            .entry(format!("{level:?}").to_lowercase())
+            .or_default() += 1;
+        self.false_proofs += usize::from(failure);
+    }
+    fn form(&mut self, name: &str) {
+        *self.forms.entry(name.into()).or_default() += 1;
+    }
+}
+
+fn write_rows(
+    dir: &Path,
+    input: &Path,
+    rows: impl Iterator<Item = serde_json::Value>,
+) -> Result<(), String> {
+    let name = input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or("invalid suite name")?;
+    let file =
+        fs::File::create(dir.join(format!("{name}_rows.jsonl"))).map_err(|e| e.to_string())?;
+    let mut out = BufWriter::new(file);
+    for row in rows {
+        writeln!(out, "{row}").map_err(|e| e.to_string())?;
+    }
+    out.flush().map_err(|e| e.to_string())
+}
+
+fn real(path: &Path, out: Option<&Path>, threads: usize) -> Result<Summary, String> {
+    let items = runner::load_items(path)?;
+    runner::validate_items(&items)?;
+    let mut summary = Summary::default();
+    let mut powers = BTreeMap::new();
+    for item in &items {
+        summary.task(&format!("{:?}", item.task).to_lowercase());
+        let p = item.to_problem()?;
+        match crate::coverage::probe(&p, item.task) {
+            Ok(()) => summary.interval_probes += 1,
+            Err(err) => {
+                summary.probe_failures.insert(item.id.clone(), err);
+            }
+        }
+        let mut forms = Forms::default();
+        for r in p.assumptions.iter().chain([&p.goal]) {
+            forms.include(&r.lhs);
+            forms.include(&r.rhs);
+        }
+        if forms.variable_power {
+            let kind = if p.fixed_power_goal().is_some() {
+                "fixed by equality"
+            } else {
+                "symbolic"
+            };
+            powers.insert(item.id.as_str(), kind);
+            summary.form(&format!("power {kind}"));
+        }
+        summary.form(&format!("goal {}", p.goal.op));
+        for (flag, name) in [
+            (forms.division, "division"),
+            (forms.integer_power, "integer power"),
+            (forms.negative_power, "negative power"),
+            (forms.fractional_power, "fractional power"),
+            (forms.variable_power, "nonconstant exponent"),
+        ] {
+            if flag {
+                summary.form(name);
+            }
+        }
+        for name in forms.functions {
+            summary.form(&format!("call {name}"));
+        }
+    }
+    if let Some(dir) = out {
+        let rows = runner::run_benchmark(&items, threads, runner::baseline_solve)?;
+        for r in &rows {
+            summary.record(r.evidence, r.false_proof);
+        }
+        write_rows(dir,path,rows.iter().map(|r|serde_json::json!({
+            "id":r.id, "task":r.task, "evidence":r.evidence, "reason":r.reason,
+            "elapsed_ms":r.elapsed_ms, "power":powers.get(r.id.as_str()),
+            "interval_probe":!summary.probe_failures.contains_key(&r.id), "false_proof":r.false_proof,
+        })))?;
+        for (file, n) in runner::write_solutions_by_suite(&rows, dir)? {
+            let (passed, total) = runner::replay_solutions(&file)?;
+            if (passed, total) != (n, n) {
+                return Err("incomplete real replay".into());
+            }
+            summary.replayed += passed;
+        }
+    }
+    Ok(summary)
+}
+
+fn constants(path: &Path, out: Option<&Path>, threads: usize) -> Result<Summary, String> {
+    let items = pcf_runner::load_pcf_items(path)?;
+    let mut ids = BTreeSet::new();
+    let mut summary = Summary::default();
+    for item in &items {
+        if !ids.insert(&item.id) {
+            return Err(format!("duplicate PCF id {}", item.id));
+        }
+        summary.task("pcf");
+        summary.form(match item.goal {
+            PcfGoal::EqualsExpr { .. } => "constant",
+            PcfGoal::EqualsEulerSeries { .. } => "Euler series",
+            PcfGoal::MobiusEquiv { .. } => "Mobius",
+            PcfGoal::CmfCocycle { .. } => "CMF 2x2",
+            PcfGoal::CmfCocycle3 { .. } => "CMF 3x3",
+        });
+    }
+    if let Some(dir) = out {
+        let rows = pcf_runner::run_pcf_benchmark(&items, threads)?;
+        for r in &rows {
+            summary.record(r.evidence, r.false_proof);
+        }
+        write_rows(
+            dir,
+            path,
+            items.iter().zip(&rows).map(|(item, r)| {
+                serde_json::json!({
+                    "id":item.id,"task":"pcf","category":r.category,"evidence":r.evidence,
+                    "elapsed_ms":r.elapsed_ms,"false_proof":r.false_proof,
+                })
+            }),
+        )?;
+        let file = dir.join("suite3_constants_solution.jsonl.gz");
+        let n = pcf_runner::write_pcf_solutions(&rows, &file)?;
+        let (passed, total) = pcf_runner::replay_pcf_solutions(&file)?;
+        if (passed, total) != (n, n) {
+            return Err("incomplete PCF replay".into());
+        }
+        summary.replayed = passed;
+    }
+    Ok(summary)
+}
+
+pub fn run(path: &Path, out: Option<&Path>, threads: usize) -> Result<(), String> {
+    let mut report = BTreeMap::new();
+    if let Some(dir) = out {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        if dir.canonicalize().map_err(|e| e.to_string())?
+            == path.canonicalize().map_err(|e| e.to_string())?
+        {
+            return Err("use a separate output directory".into());
+        }
+    }
+    for i in 0..=6 {
+        let prefix = format!("suite{i}_");
+        let mut files = Vec::new();
+        for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
+            let f = entry.map_err(|e| e.to_string())?.path();
+            if f.file_name().and_then(|x| x.to_str()).is_some_and(|n| {
+                n.starts_with(&prefix) && n.ends_with(".jsonl") && !n.ends_with("_solution.jsonl")
+            }) {
+                files.push(f);
+            }
+        }
+        let [file] = files.as_slice() else {
+            return Err(format!("expected one input for Suite {i}"));
+        };
+        let summary = if i == 3 {
+            constants(file, out, threads)?
+        } else {
+            real(file, out, threads)?
+        };
+        if summary.items == 0 {
+            return Err(format!("empty suite {i}"));
+        }
+        if out.is_some()
+            && summary.replayed
+                != summary.evidence.get("proved").copied().unwrap_or(0)
+                    + summary.evidence.get("disproved").copied().unwrap_or(0)
+        {
+            return Err(format!("missing certificates in suite {i}"));
+        }
+        report.insert(i, summary);
+    }
+    let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+    println!("{text}");
+    if let Some(dir) = out {
+        fs::write(dir.join("summary.json"), text).map_err(|e| e.to_string())?;
+    }
+    if report.values().any(|s| s.false_proofs > 0) {
+        return Err("suite reported a soundness failure".into());
+    }
+    if report.values().any(|s| !s.probe_failures.is_empty()) {
+        return Err("some expressions failed the interval probe, see probe_failures".into());
+    }
+    Ok(())
+}

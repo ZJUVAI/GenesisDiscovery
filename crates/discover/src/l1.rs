@@ -28,6 +28,38 @@ pub struct L1Lemma {
     pub cert_steps: usize,
 }
 
+impl L1Lemma {
+    /// Reconstruct the statement with the same rational constant as solve_bound.
+    /// Check the stored statement before using any metadata for normalization.
+    pub fn replay(&self) -> Result<Problem, String> {
+        let mut goal = parse_relation(&self.statement).map_err(|e| e.to_string())?;
+        if let Some(c) = &self.constant {
+            let rhs = parse(c).map_err(|e| e.to_string())?;
+            if rhs != goal.rhs || !rhs.free_vars().is_empty() {
+                return Err("constant does not match the closed right side".into());
+            }
+            if let Ok(q) = rhs.eval_rational(&BTreeMap::new()) {
+                goal.rhs = expr::Expr::Num(q);
+            }
+        }
+        let assumptions = self
+            .assumptions
+            .iter()
+            .map(|a| parse_relation(a))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let problem = Problem {
+            variables: self.variables.clone(),
+            assumptions,
+            goal,
+        };
+        problem
+            .check_proof(&self.cert, PolyLimits::default())
+            .map_err(|e| e.to_string())?;
+        Ok(problem)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveryBudget {
     pub max_candidates_per_family: usize,
@@ -581,9 +613,36 @@ pub fn save_l1_lemmas(lemmas: &[L1Lemma], path: &Path) -> Result<(), String> {
     }
     let mut buf = String::new();
     for l in lemmas {
+        l.replay().map_err(|e| format!("replay {}: {e}", l.id))?;
         let line = serde_json::to_string(l).map_err(|e| format!("serialize {}: {e}", l.id))?;
         buf.push_str(&line);
         buf.push('\n');
     }
     fs::write(path, buf).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_saved_lemmas() -> Result<(), String> {
+        let data = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../library/l1_lemmas.jsonl"
+        ))
+        .map_err(|e| e.to_string())?;
+        assert!(!data.trim().is_empty());
+        for line in data.lines() {
+            let mut lemma: L1Lemma = serde_json::from_str(line).map_err(|e| e.to_string())?;
+            lemma.replay().map_err(|e| format!("{}: {e}", lemma.id))?;
+            if lemma.constant.is_some() {
+                lemma.constant = Some("x".into());
+                assert!(lemma.replay().is_err());
+            }
+            lemma.cert.conclusion = usize::MAX;
+            assert!(lemma.replay().is_err());
+        }
+        Ok(())
+    }
 }

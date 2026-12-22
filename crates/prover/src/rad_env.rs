@@ -18,13 +18,14 @@
 //! sampling before calling the radical-free solver.
 
 use crate::counterexample::find_counterexample;
-use crate::holder::{lift_case_split_cert, shift_rule};
+use crate::holder::lift_case_split_cert;
 use crate::strategy::{ProverConfig, SolveOutcome, Strategy};
-use egraph::CertBuilder;
 use expr::{Expr, Poly, PolyLimits, RelOp, Relation};
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{Signed, Zero};
+use proof::CertBuilder;
+use proof::relocate::shift_rule;
 use std::collections::BTreeMap;
 use verify::{Homogenization, L0Rule, Problem, ProofCert, RadicalLift, verify_proof};
 

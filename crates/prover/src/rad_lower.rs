@@ -18,11 +18,11 @@
 //!    to radical-free polynomial constraints (`ab + bc + ca >= 1`).
 
 use crate::strategy::{ProverConfig, SolveOutcome, Strategy};
-use egraph::CertBuilder;
 use expr::{Expr, Poly, PolyLimits, RelOp, Relation};
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{Signed, Zero};
+use proof::CertBuilder;
 use verify::{CaseSplitCert, L0Rule, Problem, ProofCert, RadicalLift, verify_proof};
 
 fn flatten_add<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {

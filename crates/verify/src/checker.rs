@@ -19,6 +19,8 @@ pub enum VerifyError {
     InvalidStepRef(usize, usize),
     #[error("invalid assumption index {0}")]
     InvalidAssumptionIndex(usize),
+    #[error("undeclared or duplicate problem variable '{0}'")]
+    InvalidVariable(String),
     #[error("invalid radical lift index {0}")]
     InvalidRadicalLift(usize),
     #[error("radical lift variable '{0}' is not fresh")]
@@ -292,6 +294,16 @@ fn validate_homogenization(
     cert: &ProofCert,
     limits: PolyLimits,
 ) -> Result<Poly, VerifyError> {
+    if homog
+        .scale_sum
+        .free_vars()
+        .iter()
+        .any(|v| !problem.variables.contains(v))
+    {
+        return Err(VerifyError::InvalidHomogenization(
+            "scale uses an auxiliary variable".into(),
+        ));
+    }
     let scale_poly = Poly::from_expr(&homog.scale_sum, limits)?;
     let mut sum_sq = Poly::zero();
     for v in &problem.variables {
@@ -349,7 +361,9 @@ fn validate_homogenization(
             ))
         })?;
         let deg_i = i64::from(lift.degree);
-        let delta = wn - wd;
+        let delta = wn
+            .checked_sub(wd)
+            .ok_or_else(|| VerifyError::InvalidHomogenization("weight overflow".into()))?;
         if delta % deg_i != 0 {
             return Err(VerifyError::InvalidHomogenization(format!(
                 "radical lift degree incompatible with homogenization: {}",
@@ -359,11 +373,31 @@ fn validate_homogenization(
         var_weights.insert(lift.var.clone(), delta / deg_i);
     }
 
+    // A nested denominator can disappear when fractions cancel. Its domain
+    // must still be invariant under positive scaling.
+    let check_domain = |e: &Expr| -> Result<(), VerifyError> {
+        for d in e.denominators() {
+            let (n, q) = Poly::rational_from_expr(&d, limits)?;
+            if weighted_homog_deg(&n, &var_weights).is_none()
+                || weighted_homog_deg(&q, &var_weights).is_none()
+            {
+                return Err(VerifyError::InvalidHomogenization(
+                    "non-homogeneous denominator".into(),
+                ));
+            }
+        }
+        Ok(())
+    };
+    for lift in &cert.radical_lifts {
+        check_domain(&apply_radical_lifts(&lift.radicand, cert))?;
+    }
     // Check that every assumption and the goal are weighted-homogeneous in `problem.variables`.
     // (For rational expressions `n/d`, both `n` and `d` must be weighted-homogeneous.)
     let check_rel_homog = |rel: &Relation| -> Result<(), VerifyError> {
         let l = apply_radical_lifts(&rel.lhs, cert);
         let r = apply_radical_lifts(&rel.rhs, cert);
+        check_domain(&l)?;
+        check_domain(&r)?;
         let (n1, d1) = Poly::rational_from_expr(&l, limits)?;
         let (n2, d2) = Poly::rational_from_expr(&r, limits)?;
         let diff = n1.mul(&d2, limits)?.sub(&n2.mul(&d1, limits)?, limits)?;
@@ -398,6 +432,23 @@ fn validate_homogenization(
             "missing pos_sum_step and check_origin is false".to_string(),
         ));
     }
+    // Normalization must reach every nonzero ray. On the nonnegative
+    // orthant, a positive linear combination must include every coordinate.
+    if !is_unit_sphere {
+        let supported = scale_poly.terms().len() == problem.variables.len()
+            && scale_poly.terms().values().all(Signed::is_positive)
+            && problem.variables.iter().all(|v| {
+                let x = Poly::var(v);
+                facts.iter().any(|f| matches!(f, Fact::Ge(p) | Fact::Gt(p) if p == &x))
+                    || problem.assumptions.iter().any(|a|
+                        matches!(relation_to_fact(a, facts, cert, limits), Ok(Fact::Ge(p) | Fact::Gt(p)) if p == x))
+            });
+        if !supported {
+            return Err(VerifyError::InvalidHomogenization(
+                "scale not proved positive away from origin".into(),
+            ));
+        }
+    }
     // Check origin x_i = 0: if all assumptions hold at origin, goal MUST be well-defined and hold!
     let zero_env: BTreeMap<String, Interval> = problem
         .variables
@@ -408,9 +459,14 @@ fn validate_homogenization(
     for a in &problem.assumptions {
         match eval_relation_interval(a, &zero_env, 64) {
             Ok(Some(true)) => {}
-            _ => {
+            Ok(Some(false)) => {
                 origin_assumptions_hold = false;
                 break;
+            }
+            _ => {
+                return Err(VerifyError::InvalidHomogenization(
+                    "indeterminate assumption at origin".into(),
+                ));
             }
         }
     }
@@ -460,8 +516,56 @@ pub fn verify_proof(
     cert: &ProofCert,
     limits: PolyLimits,
 ) -> Result<(), VerifyError> {
+    validate_variables(problem)?;
     let mut total_steps = 0usize;
-    verify_proof_inner(problem, cert, limits, 0, &mut total_steps)
+    verify_proof_inner(problem, cert, limits, 0, &mut total_steps).or_else(|original| {
+        // Retry only the deterministic equality substitution. Never accept a
+        // replacement goal supplied by the prover.
+        let reduced = problem.fixed_power_goal().ok_or(original)?;
+        verify_proof_inner(&reduced, cert, limits, 0, &mut 0)
+    })
+}
+
+fn validate_variables(problem: &Problem) -> Result<(), VerifyError> {
+    let mut vars = BTreeSet::new();
+    for v in &problem.variables {
+        if !vars.insert(v.as_str()) {
+            return Err(VerifyError::InvalidVariable(v.clone()));
+        }
+    }
+    for rel in problem.assumptions.iter().chain([&problem.goal]) {
+        for v in rel.lhs.free_vars().into_iter().chain(rel.rhs.free_vars()) {
+            if !vars.contains(v.as_str()) {
+                return Err(VerifyError::InvalidVariable(v));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Return the signed numerator, positive denominator and strictness of a checked root.
+fn check_root(
+    idx: usize,
+    cert: &ProofCert,
+    facts: &[Fact],
+    limits: PolyLimits,
+) -> Result<(Poly, Poly, bool), VerifyError> {
+    let lift = cert
+        .radical_lifts
+        .get(idx)
+        .ok_or(VerifyError::InvalidRadicalLift(idx))?;
+    let (n, d, sign) = checked_rational_form(&lift.radicand, facts, cert, limits, true)?;
+    let (n, d) = match sign {
+        DenomSign::Pos => (n, d),
+        DenomSign::Neg => (n.neg(), d.neg()),
+        DenomSign::NonZero => return Err(VerifyError::RadicalNotNonNeg(idx)),
+    };
+    let strict = match get_fact(lift.nonneg_step, facts.len(), facts)? {
+        Fact::Gt(p) if p == &n => true,
+        Fact::Ge(p) if p == &n => false,
+        _ => return Err(VerifyError::RadicalNotNonNeg(idx)),
+    };
+    Ok((n, d, strict))
 }
 
 fn substitute_abs_in_relation(rel: &Relation, target_arg: &Expr, replacement: &Expr) -> Relation {
@@ -566,7 +670,10 @@ fn verify_proof_inner(
 
     // Validate radical lift variable freshness.
     let mut used_vars: BTreeSet<String> = problem.variables.iter().cloned().collect();
-    for lift in &cert.radical_lifts {
+    for (idx, lift) in cert.radical_lifts.iter().enumerate() {
+        if !(2..=8).contains(&lift.degree) || !lift.radicand.free_vars().is_subset(&used_vars) {
+            return Err(VerifyError::InvalidRadicalLift(idx));
+        }
         if !used_vars.insert(lift.var.clone()) {
             return Err(VerifyError::NonFreshRadicalVar(lift.var.clone()));
         }
@@ -728,48 +835,19 @@ fn verify_proof_inner(
                     _ => return Err(VerifyError::ExpectedNonNeg(*sq_diff)),
                 }
             }
-            L0Rule::RadicalNonNeg(idx) => {
-                let lift = cert
-                    .radical_lifts
-                    .get(*idx)
-                    .ok_or(VerifyError::InvalidRadicalLift(*idx))?;
-                if !(2..=8).contains(&lift.degree) {
-                    return Err(VerifyError::InvalidRadicalLift(*idx));
-                }
-                let (rad_n, _rad_d, rad_sign) =
-                    checked_rational_form(&lift.radicand, &facts, cert, limits, true)?;
-                let signed_num = match rad_sign {
-                    DenomSign::Pos => rad_n,
-                    DenomSign::Neg => rad_n.neg(),
-                    DenomSign::NonZero => return Err(VerifyError::RadicalNotNonNeg(*idx)),
-                };
-                match get_fact(lift.nonneg_step, step_idx, &facts)? {
-                    Fact::Gt(p) if p == &signed_num => Fact::Gt(Poly::var(&lift.var)),
-                    Fact::Ge(p) if p == &signed_num => Fact::Ge(Poly::var(&lift.var)),
-                    _ => return Err(VerifyError::RadicalNotNonNeg(*idx)),
-                }
-            }
-            L0Rule::RadicalEq(idx) => {
-                let lift = cert
-                    .radical_lifts
-                    .get(*idx)
-                    .ok_or(VerifyError::InvalidRadicalLift(*idx))?;
-                if !(2..=8).contains(&lift.degree) {
-                    return Err(VerifyError::InvalidRadicalLift(*idx));
-                }
-                let (rad_n, rad_d, rad_sign) =
-                    checked_rational_form(&lift.radicand, &facts, cert, limits, true)?;
-                let (signed_num, signed_den) = match rad_sign {
-                    DenomSign::Pos => (rad_n, rad_d),
-                    DenomSign::Neg => (rad_n.neg(), rad_d.neg()),
-                    DenomSign::NonZero => return Err(VerifyError::RadicalNotNonNeg(*idx)),
-                };
-                match get_fact(lift.nonneg_step, step_idx, &facts)? {
-                    Fact::Ge(p) | Fact::Gt(p) if p == &signed_num => {
-                        let r_pow = Poly::var(&lift.var).pow(lift.degree, limits)?;
-                        Fact::Eq(signed_den.mul(&r_pow, limits)?.sub(&signed_num, limits)?)
-                    }
-                    _ => return Err(VerifyError::RadicalNotNonNeg(*idx)),
+            L0Rule::RadicalNonNeg(idx) | L0Rule::RadicalEq(idx) => {
+                let (n, d, strict) = check_root(*idx, cert, &facts, limits)?;
+                let lift = &cert.radical_lifts[*idx];
+                let root = Poly::var(&lift.var);
+                if matches!(rule, L0Rule::RadicalEq(_)) {
+                    Fact::Eq(
+                        d.mul(&root.pow(lift.degree, limits)?, limits)?
+                            .sub(&n, limits)?,
+                    )
+                } else if strict {
+                    Fact::Gt(root)
+                } else {
+                    Fact::Ge(root)
                 }
             }
             L0Rule::HomogUnit => {
@@ -785,6 +863,11 @@ fn verify_proof_inner(
         facts.push(fact);
     }
 
+    // Substitution also occurs without RadicalEq or RadicalNonNeg. A
+    // declaration alone must never erase an undefined root from the goal.
+    for idx in 0..cert.radical_lifts.len() {
+        check_root(idx, cert, &facts, limits)?;
+    }
     // Verify the goal (including ALL syntactic denominator guards of the goal!).
     let expected_goal = relation_to_fact(&problem.goal, &facts, cert, limits)?;
     let actual = facts
@@ -883,6 +966,7 @@ pub fn verify_counterexample(
     problem: &Problem,
     cert: &CounterexampleCert,
 ) -> Result<(), VerifyError> {
+    validate_variables(problem)?;
     let mut env = BTreeMap::new();
     for v in &problem.variables {
         let val = cert

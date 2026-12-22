@@ -1,5 +1,8 @@
 //! Minimal 100% pure-Rust trusted L0 DAG certificate verifier (zero C deps).
 
+mod checked;
+mod fixed;
+pub use checked::{Checked, VerifiedCounterexample, VerifiedProof};
 pub mod checker;
 pub mod model;
 pub mod pcf;

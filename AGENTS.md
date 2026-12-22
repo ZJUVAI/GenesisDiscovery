@@ -10,7 +10,8 @@ inequalities, built on `egglog` (equality saturation + Datalog) and a minimal tr
 - Use one term for one concept. Explain a technical term at first use.
 - Keep each sentence to one main idea. Remove words that add no information.
 - State facts, proposals, and unknowns separately. Give measured values when available.
-- Do not use the Chinese sentence pattern “不是……而是……”.
+- In Chinese, do not use the construction that denies one alternative and then asserts another.
+- Use English for source code, comments, and repository documentation.
 
 ## Architecture and Layout (v2 Rust Rewrite)
 - Crate names stay short (no `genesis-` prefix):

@@ -601,6 +601,14 @@ impl CertBuilder {
             self.denom_guards.push((denom.clone(), id));
             return Some(id);
         }
+        if poly.degree() <= 2
+            && let Some(id) = self
+                .sign(denom, crate::Sign::Positive)
+                .or_else(|| self.sign(denom, crate::Sign::Negative))
+        {
+            self.denom_guards.push((denom.clone(), id));
+            return Some(id);
+        }
         // Handle product denominators like `a*(a - b)*(a - c)` where each factor is pos/neg/nz.
         if let Expr::Mul(a, b) = denom {
             let sa = self.guard_denominator(a)?;
@@ -662,29 +670,44 @@ pub fn prove_equality_cert(problem: &Problem, limits: PolyLimits) -> Option<Proo
     if problem.goal.op != RelOp::Eq {
         return None;
     }
-    if problem.goal.lhs.has_radicals()
-        || problem.goal.rhs.has_radicals()
-        || problem.goal.lhs.has_transcendental()
-        || problem.goal.rhs.has_transcendental()
-    {
+    if problem.goal.lhs.has_transcendental() || problem.goal.rhs.has_transcendental() {
         return None;
     }
-    let mut builder = CertBuilder::new(limits);
-    builder.seed_assumptions(problem);
+    equality_with_roots(problem, limits, false).or_else(|| {
+        if !problem
+            .assumptions
+            .iter()
+            .any(|a| a.lhs.has_radicals() || a.rhs.has_radicals())
+        {
+            return None;
+        }
+        equality_with_roots(problem, limits, true)
+    })
+}
 
-    if !builder.guard_all_denominators(&problem.goal.lhs)
-        || !builder.guard_all_denominators(&problem.goal.rhs)
-    {
+fn equality_with_roots(
+    problem: &Problem,
+    limits: PolyLimits,
+    include_assumptions: bool,
+) -> Option<ProofCert> {
+    let (mut builder, lhs, rhs) = crate::lift_roots(problem, limits, include_assumptions)?;
+    if !builder.guard_all_denominators(&lhs) || !builder.guard_all_denominators(&rhs) {
         return None;
     }
-
-    let (n1, d1) = Poly::rational_from_expr(&problem.goal.lhs, limits).ok()?;
-    let (n2, d2) = Poly::rational_from_expr(&problem.goal.rhs, limits).ok()?;
+    let (n1, d1) = Poly::rational_from_expr(&lhs, limits).ok()?;
+    let (n2, d2) = Poly::rational_from_expr(&rhs, limits).ok()?;
     let diff = n1
         .mul(&d2, limits)
         .ok()?
         .sub(&n2.mul(&d1, limits).ok()?, limits)
         .ok()?;
+
+    // Match the signed numerator used by the verifier after clearing fractions.
+    let diff = if builder.negative_product(&d1, &d2) == Some(true) {
+        diff.neg()
+    } else {
+        diff
+    };
 
     // Case 1: unconditional exact polynomial identity (`diff == 0`).
     if diff.is_zero() {
@@ -716,7 +739,11 @@ pub fn prove_equality_cert(problem: &Problem, limits: PolyLimits) -> Option<Proo
             }
         }
     }
-    None
+    let mut vars = problem.variables.clone();
+    vars.extend(builder.radical_lifts.iter().map(|r| r.var.clone()));
+    let cert = crate::linear::combination(builder, &diff, &vars)?;
+    problem.check_proof(&cert, limits).ok()?;
+    Some(cert)
 }
 
 /// Exact polynomial division `dividend / divisor` when `divisor` has a variable `v` appearing

@@ -317,12 +317,13 @@ negative tests.
 
 ```text
 crates/
-  expr/      # Safe AST (no eval), parser, BigRational, rational intervals, sparse polynomials (DoS caps)
-  egraph/    # Native egglog 3.0.0 bridge, demand-gated L0 rules, explicit step-table -> L0 DAG export
-  verify/    # 100% pure-Rust minimal L0 DAG verifier & exact rational/interval counterexample checker
-  prover/    # Baseline solver, Strategy trait (AI hook), tangent-line & pure-L0 SOS engines
+  expr/      # Safe AST (no eval), parser, BigRational, rational intervals, algebraic numbers, sparse polynomials (DoS caps)
+  proof/     # Certificate construction, root lifting, index relocation, exact linear/order/ideal elimination
+  egraph/    # Native egglog 3.0.0 bridge, demand-gated L0 rules, proof compatibility exports
+  verify/    # 100% pure-Rust minimal L0 DAG verifier, VerifiedProof bindings & exact counterexample checker
+  prover/    # Baseline solver, Strategy trait, SearchSession, sparse SOS blocks, StepEnv JSON-RPC
   discover/  # Leak-free discovery: L1 lemmas, parametric bounds, evolutionary & cert-first synthesis
-  bench/     # CLI: validate | discover | evo-discover | step-env | synth-data | run (<= 48 threads) | replay
+  bench/     # CLI: validate | suites | discover | evo-discover | step-env | synth-data | run (<= 48 threads) | replay
 ai/          # Optional neuro-symbolic search harness and vLLM client over StepEnv
 benchmarks/  # Suite 0–6 JSONL + replayable *_solution.jsonl.gz certificates (3,161 items total)
 library/     # Leak-free L0-verified L1 lemmas (l1_lemmas.jsonl)
@@ -384,16 +385,17 @@ and **100% independent `bench replay`** verification.
 | **Iter 41–45** | `95103f0` | Pure-L0 **Factorwise Weighted AM-GM (`amgm.rs`)** + `RadicalLift` degree cap `2..=8` + cubic `NonNegSquareDiff` ($k=3$) + 3-term radical AM-GM + `e_2` quadratic-radical factoring + `sos.rs` `base_nonneg` deg-4 fix + cyclic recip-pair SOS (**Suite 2 > 81%!**) | 729 (67.8%) | 530 (79.7%) | 282 | 132 | 285 | 4,411 ms |
 | **Iter 46–49** | `13b59e3` | Pure-L0 $\sqrt{3}$ $e_2$/Schur/real-$s_3$ bounds, strict $\sqrt{a/(b+c)}$ & 2-var AM-GM, Carleman mixed-root SOS, sphere cubic Cauchy-Schwarz split, 4-var cubic-mean & cyclic cube-prod & cubic-denom, 5-var cyclic unit-prod Cauchy, Hölder $e_2 \ge 3$, `abc >= 1` cyclic/pow432/prod27_8, unit-sum deg-5 & $\sqrt{1/3+z^2}$, witness-safe `solve_bound` (**Suite 2 > 90%!**) | **793 (73.8%)** | **594 (89.3%)** | **331** | **153** | **315** | **3,457 ms** |
 | **Bench v2** | `4d45bdc` | **Source-partitioned 6-suite benchmark expansion (3,000 items total)**: Suite 0 (200), Suite 1 (200), Suite 2 pure IneqMath (1,300), Suite 3 Constants/PCF (300), Suite 4 Olympiad (500), Suite 5 Research Papers (500); zero-leakage blind baselines + 100% L0 replay | **2,290 / 3,000** | **1,047 / 1,300 (80.5%)** | **323 / 362** | **163 / 196** | **311 / 353** | **4,365 ms** |
-| **Iter 50** | *(this commit)* | **Suite 6 LIPS (161 items) + pure-L0 upgrades**: rational radical envelopes (`rad_env.rs`), inequality/rational-eq constraint homogenization & real `abc=1` square AM-GM (`constraint_homog.rs`), rational cube-root Power Mean & Hölder (`l1_apply.rs`, `holder.rs`), univariate positive-definite quadratic `prove_pos` (`cert_builder.rs`) | **2,415 / 3,161** | **1,054 / 1,300 (81.1%)** | **324 / 362** | **165 / 196** | **311 / 353** | **6,953 ms** |
+| **Iter 50** | `28e90bc` | **Suite 6 LIPS (161 items) + pure-L0 upgrades**: rational radical envelopes (`rad_env.rs`), inequality/rational-eq constraint homogenization & real `abc=1` square AM-GM (`constraint_homog.rs`), rational cube-root Power Mean & Hölder (`l1_apply.rs`, `holder.rs`), univariate positive-definite quadratic `prove_pos` (`cert_builder.rs`) | **2,415 / 3,161** | **1,054 / 1,300 (81.1%)** | **324 / 362** | **165 / 196** | **311 / 353** | **6,953 ms** |
+| **v3 (P0+P1)** | `e6a97a0` | **Kernel soundness repairs + `crates/proof` extraction + exact elimination**: 4 verifier soundness fixes, removed interval-overlap bound fallback, `VerifiedProof` bindings, Fourier–Motzkin (`order.rs`), Macaulay matrix (`linear.rs`), bounded Buchberger (`ideal.rs`), `SearchSession`, sparse SOS blocks (`reduction.rs`), automatic sign splits (`sign_search.rs`), real algebraic numbers (`algebraic.rs`) | **2,457 / 3,161** | **1,052 / 1,300 (80.9%)** | — | — | — | — |
 
-### Current Suite Status (2,415 / 3,161 Verified Solutions, 100% Independent Replay, 0% False Proofs)
+### Current Suite Status (2,457 / 3,161 Verified Solutions, 100% Independent Replay, 0% False Proofs)
 - **Suite 0 (Soundness, 200 items)**: **195 / 195** disprovable traps disproved (100%); 5 intentional $0/0$ undefined traps safely `Unknown`; **0 false proofs**; `bench replay` = **195/195 (100%)**.
 - **Suite 1 (Algebraic, 200 items)**: **200 / 200 (100.0% proved!)** (`Equiv` 40/40, `Prove` 160/160); **0 false proofs**; `bench replay` = **200/200 (100%)**.
-- **Suite 2 (IneqMath, 1,300 items)**: **1,054 / 1,300 (81.1% proved!)** (`Bound` 165/196, `Relation` 311/353, `Prove` 578/751; latency **P50 = 54 ms**, **P95 = 6,953 ms**); **0 false proofs**; `bench replay` = **1,054/1,054 (100%)**.
+- **Suite 2 (IneqMath, 1,300 items)**: **1,052 / 1,300 (80.9% proved!)**; **0 false proofs**; `bench replay` = **1,052/1,052 (100%)**.
 - **Suite 3 (Constants & PCF, 300 items)**: **300 / 300 (100.0% verified!)** — **240 / 240 proved** (`constant_quadratic` 50/50, `euler_series` 50/50, `matrix_gauge` 60/60, `shift_gauge` 40/40, `cmf_cocycle` 25/25, `cmf_cocycle3` 15/15) + **60 / 60 disproved** (`soundness_trap` 60/60), **0 false proofs**, **100% `bench pcf-replay`**, P50 = 3 ms, P95 = 205 ms.
-- **Suite 4 (Olympiad, 500 items)**: **308 / 500 (61.6% verified!)** (**306 proved + 2 disproved**; latency **P50 = 29 ms**); **0 false proofs**; `bench replay` = **308/308 (100%)**.
-- **Suite 5 (Research Papers, 500 items)**: **249 / 500 (49.8% proved)** (latency **P50 = 23 ms**); **0 false proofs**; `bench replay` = **249/249 (100%)**.
-- **Suite 6 (LIPS ICLR 2025, 161 items — `ChenNEQ` 41 + `MO-INT` 20 + `567NEQ` 100)**: **109 / 161 (67.7% proved)** (`ChenNEQ` 30/41 = 73.2%, `MO-INT` 14/20 = 70.0%, `567NEQ` 65/100 = 65.0%; latency **P50 = 120 ms**); **0 false proofs**; `bench replay` = **109/109 (100%)**.
+- **Suite 4 (Olympiad, 500 items)**: **341 / 500 (68.2% verified!)** (**339 proved (67.8%) + 2 disproved**); **0 false proofs**; `bench replay` = **341/341 (100%)**.
+- **Suite 5 (Research Papers, 500 items)**: **260 / 500 (52.0% proved)**; **0 false proofs**; `bench replay` = **260/260 (100%)**.
+- **Suite 6 (LIPS ICLR 2025, 161 items — `ChenNEQ` 41 + `MO-INT` 20 + `567NEQ` 100)**: **109 / 161 (67.7% proved)** (`ChenNEQ` 30/41 = 73.2%, `MO-INT` 14/20 = 70.0%, `567NEQ` 65/100 = 65.0%); **0 false proofs**; `bench replay` = **109/109 (100%)**.
   - Leak-free `bench pcf-discover` (`library/discovered_pcfs.jsonl`): **31 `proved` + 0 `numeric`**.
   - Leak-free `bench novel-discover` (`library/parametric_candidates.jsonl`): **30 L0-proved** 3–5 variable weighted/sphere parametric sharp-constant candidates (`literature_checked: false`, ready for literature screening).
 
@@ -450,6 +452,7 @@ and **100% independent `bench replay`** verification.
 | `Qwen3.5-2B` Base + Full `StepEnv` | 112/200 | 200 (100.0%) | 1,049 (80.69%, +2) | 301 (60.2%, +3) | 248 (49.6%, +0) | 5.39s / 6.56s / 5.06s |
 | `Qwen3.5-27B` + Full `StepEnv` | 185/200 | 200 (100.0%) | 1,048 (80.62%, +1) | 298 (59.6%, +0) | 251 (50.2%, +3) | 31.02s / 38.83s / 38.17s |
 | `Qwen3.5-2B` SFT v4 (8-act + v5 Wrap, Full) | 71/200 | 200 (100.0%) | 1,049 (80.69%, +2) | 302 (60.4%, +4) | 250 (50.0%, +2) | 8.08s / 6.74s / 8.67s |
-| **Pure Symbolic (`BaselineStrategy`, 2026-12-21)** | 195/200 | 200 (100.0%) | **1,054 (81.08%)** | **306 (61.2%)* ** | **249 (49.8%)** | — |
+| Pure Symbolic (`BaselineStrategy`, 2026-12-21) | 195/200 | 200 (100.0%) | 1,054 (81.08%) | 306 (61.2%)* | 249 (49.8%) | — |
+| **Pure Symbolic (`BaselineStrategy`, v3 P0+P1, 2026-12-22)** | 195/200 | 200 (100.0%) | **1,052 (80.92%)** | **339 (67.8%)* ** | **260 (52.0%)** | — |
 
 *\*Note: `benchmarks/suite4_olympiad_solution.jsonl.gz` also includes 2 exact-verified disproved items.*

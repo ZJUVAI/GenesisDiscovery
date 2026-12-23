@@ -51,11 +51,12 @@ For timed comparisons, see [PLAN.md](PLAN.md).
 | --- | --- | ---: | ---: |
 | **Suite 0** | Soundness & Counterexample Traps | 200 | 195 disproved (97.5%) |
 | **Suite 1** | Algebraic Identities & Equivalence | 200 | 200 proved (100.0%) |
-| **Suite 2** | Competition Inequalities (IneqMath) | 1,300 | 1,054 proved (81.1%) |
+| **Suite 2** | Competition Inequalities (IneqMath) | 1,300 | 1,052 proved (80.9%) |
 | **Suite 3** | Constants & Polynomial Continued Fractions | 300 | 240 proved + 60 disproved |
-| **Suite 4** | National & International Olympiad Inequalities | 500 | 306 proved (61.2%) + 2 disproved |
-| **Suite 5** | Research-Level & Literature Inequalities | 500 | 249 proved (49.8%) |
+| **Suite 4** | National & International Olympiad Inequalities | 500 | 339 proved (67.8%) + 2 disproved |
+| **Suite 5** | Research-Level & Literature Inequalities | 500 | 260 proved (52.0%) |
 | **Suite 6** | LIPS (ICLR 2025) Benchmark (`ChenNEQ` + `MO-INT` + `567NEQ`) | 161 | **109 proved (67.7%)** |
+| **Total** | **All Suites (0–6)** | **3,161** | **2,457 verified (2,200 proved + 257 disproved)** |
 
 ## Evidence Levels
 

@@ -6,13 +6,13 @@ uses the release build in this repository. Each program uses one solver process 
 
 ## Reproduce the pilot
 
-Run the commands from the repository root. The first command loads the environment
-on the development machine. On another machine, install Lean, BLAS, and LAPACK.
-Check out the SOS revision above. Run `lake exe cache get` and `lake build SOS`
-in that checkout. Set `SOS_DIR` to its absolute path and add Lean to `PATH`.
+Run the commands from the repository root after installing Lean 4.37.1, BLAS,
+and LAPACK. Check out the SOS revision above, run `lake exe cache get` and
+`lake build SOS` in that checkout, set `SOS_DIR` to its absolute path, and add
+Lean to `PATH`.
 
 ```bash
-source /data/user/lean-genesis-tools/setup
+export SOS_DIR=/path/to/sos
 mkdir -p results/lean-pilot
 cargo build --release -p bench --example lean_pilot
 bash lean-prototype/discover.sh

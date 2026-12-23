@@ -17,10 +17,12 @@ backend provides equality saturation and Datalog rules.
   and future AI models) is untrusted. Every `proved` or `disproved` result must pass independent
   replay in `verify`. A rejected certificate cannot establish a result.
 - **Pure-Symbolic Proving Engine (`crates/prover`)**: combines exact-snapped counterexample
-  search, exact polynomial elimination, pure-L0 SOS (`clarabel` SDP + Facial Reduction
-  + exact rational $LDL^T$ + positive-orthant weights), rational radical envelopes, Hölder /
-  Cauchy-Schwarz / Titu / AM-GM reductions, constraint-driven homogenization, Buffalo Way,
-  and a stateless JSON-RPC `StepEnv` for interactive multi-step search.
+  search, exact polynomial and guarded-rational elimination, pure-L0 SOS (`clarabel` SDP + Facial
+  Reduction + exact rational $LDL^\top$ + high-var quadratic / chordal / $S_n$ / $C_n$ / paired
+  $S_k^{\text{pair}}$ symmetry SOS), rational radical envelopes, Hölder / Cauchy-Schwarz / Titu /
+  AM-GM reductions, subterm local bounding, constraint-driven homogenization, Buffalo Way,
+  cooperative per-problem `--timeout` budgets, and a stateless JSON-RPC `StepEnv` for interactive
+  multi-step search.
 - **Leak-Free Mathematical Discovery (`crates/discover`)**: operates with zero benchmark access.
   Includes reusable L1 lemma discovery (`l1.rs`), parametric sharp-constant discovery
   (`parametric.rs`), evolutionary Conjecture-Refutation + multi-zero SOS synthesis (`evo.rs`),
@@ -38,25 +40,26 @@ crates/
   discover/  # Leak-free L1 lemma, parametric sharp-constant, evolutionary, and synthetic data engines
   bench/     # CLI, parallel benchmark runner (rayon, <= 48 threads), and independent L0 replay
 ai/          # Optional neuro-symbolic search harness and vLLM client over StepEnv
-benchmarks/  # Unified JSONL suites (Suites 0-6) and gzip-compressed L0-verified solutions (.jsonl.gz)
+benchmarks/  # Unified JSONL suites (Suites 0-6, 5,000 items); local *_solution.jsonl.gz are git-ignored
 ```
 
-## Archived benchmark certificates
+## Verified Benchmark Results (5,000 Items)
 
-Every solved item below carries a saved certificate in `benchmarks/*_solution.jsonl.gz` that
-passes independent replay through `crates/verify`. These counts refer to the archived files.
-For timed comparisons, see [PLAN.md](PLAN.md).
+All 5,000 items are globally deduplicated across suites with zero parse errors and zero
+interval-probe failures. Every solved item below carries a locally generated certificate in
+`benchmarks/*_solution.jsonl.gz` (git-ignored) that passes 100% independent replay through
+`crates/verify` with **0 false proofs** (`--timeout 60`, 32 threads).
 
 | Suite | Description | Problems | Pure Symbolic Solved |
 | --- | --- | ---: | ---: |
-| **Suite 0** | Soundness & Counterexample Traps | 200 | 195 disproved (97.5%) |
-| **Suite 1** | Algebraic Identities & Equivalence | 200 | 200 proved (100.0%) |
-| **Suite 2** | Competition Inequalities (IneqMath) | 1,300 | 1,055 proved (81.2%) |
-| **Suite 3** | Constants & Polynomial Continued Fractions | 300 | 240 proved + 60 disproved |
-| **Suite 4** | National & International Olympiad Inequalities | 500 | 346 proved (69.2%) + 2 disproved |
-| **Suite 5** | Research-Level & Literature Inequalities | 500 | 270 proved (54.0%) |
-| **Suite 6** | LIPS (ICLR 2025) Benchmark (`ChenNEQ` + `MO-INT` + `567NEQ`) | 161 | **110 proved (68.3%)** |
-| **Total** | **All Suites (0–6)** | **3,161** | **2,478 verified (2,221 proved + 257 disproved)** |
+| **Suite 0** | Soundness & Counterexample Traps | 300 | 295 disproved (98.3%) |
+| **Suite 1** | Algebraic Identities & Equivalence | 300 | 300 proved (100.0%) |
+| **Suite 2** | Competition Inequalities (IneqMath) | 1,850 | 1,356 proved (73.3%) |
+| **Suite 3** | Constants & Polynomial Continued Fractions | 400 | 320 proved + 80 disproved (100.0%) |
+| **Suite 4** | National & International Olympiad Inequalities (incl. Bottema) | 800 | 619 proved (77.4%) + 2 disproved |
+| **Suite 5** | Research-Level & Literature Inequalities | 800 | 553 proved (69.1%) |
+| **Suite 6** | LIPS (`lips_iclr2025`: 161, 110 proved) + `567NEQ` PDF originals (`567_neq_pdf`: 389, 177 proved) | 550 | 287 proved (52.2%) |
+| **Total** | **All Suites (0–6)** | **5,000** | **3,812 verified (3,435 proved + 377 disproved, 76.2%)** |
 
 ## Evidence Levels
 
@@ -107,9 +110,9 @@ cargo test --release --workspace
 # Inspect expression forms in all seven suites without solving
 cargo run --release -p bench -- suites benchmarks
 
-# Solve and replay all seven suites. Use a separate output directory.
+# Solve and replay all seven suites with a 60-second cooperative per-problem budget.
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
-cargo run --release -p bench -- suites benchmarks --threads 32 --out-dir results/suites
+cargo run --release -p bench -- suites benchmarks --threads 32 --timeout 60 --out-dir results/suites
 
 # Classify unknown real statements from this run.
 cargo run --release -p bench --example audit_unknown -- benchmarks results/suites

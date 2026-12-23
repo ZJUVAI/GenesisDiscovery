@@ -14,12 +14,13 @@ thread_local! {
     static SOLVE_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
-struct DeadlineGuard(Option<Instant>);
+pub(crate) struct DeadlineGuard(Option<Instant>);
 impl DeadlineGuard {
-    fn enter(timeout_secs: u64) -> Self {
+    pub(crate) fn enter(timeout_secs: u64) -> Self {
         let prev = SOLVE_DEADLINE.with(Cell::get);
-        if timeout_secs > 0 {
-            let proposed = Instant::now() + Duration::from_secs(timeout_secs);
+        if timeout_secs > 0
+            && let Some(proposed) = Instant::now().checked_add(Duration::from_secs(timeout_secs))
+        {
             let effective = match prev {
                 Some(existing) if existing < proposed => existing,
                 _ => proposed,
@@ -35,7 +36,7 @@ impl Drop for DeadlineGuard {
     }
 }
 
-fn deadline_exceeded() -> bool {
+pub(crate) fn deadline_exceeded() -> bool {
     SOLVE_DEADLINE.with(|c| c.get().is_some_and(|d| Instant::now() >= d))
 }
 

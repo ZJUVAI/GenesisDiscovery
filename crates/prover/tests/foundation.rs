@@ -363,3 +363,37 @@ fn phase5c_homog_free_child_and_local_bounds() -> Result {
     );
     Ok(())
 }
+
+#[test]
+fn paired_symmetry_and_guarded_rational_subst() -> Result {
+    let lim = PolyLimits::default();
+    let cfg = ProverConfig::default();
+
+    // 1. Paired-variable symmetry S_3^pair: Diaz-Metcalf (n=3, 6 variables).
+    let dm = problem(
+        &[
+            "a1 > 0",
+            "a2 > 0",
+            "a3 > 0",
+            "b1 >= a1",
+            "b2 >= a2",
+            "b3 >= a3",
+            "b1 <= 2*a1",
+            "b2 <= 2*a2",
+            "b3 <= 2*a3",
+        ],
+        "b1^2 + b2^2 + b3^2 + 2*(a1^2 + a2^2 + a3^2) <= 3*(a1*b1 + a2*b2 + a3*b3)",
+    )?;
+    let cert_dm =
+        prover::sparse_sos::prove_via_symmetry_sos(&dm, lim).ok_or("diaz-metcalf failed")?;
+    dm.check_proof(&cert_dm, lim)?;
+
+    // 2. Guarded rational explicit substitution: c = 1/(a*b) under a,b > 0.
+    let rs = problem(
+        &["a > 0", "b > 0", "c = 1/(a*b)"],
+        "a*b*c + a^2 + b^2 >= 1 + 2*a*b",
+    )?;
+    let cert_rs = prover::reduction::substitute(&rs, &cfg, lim).ok_or("rational subst failed")?;
+    rs.check_proof(&cert_rs, lim)?;
+    Ok(())
+}

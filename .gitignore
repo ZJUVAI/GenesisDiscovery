@@ -8,6 +8,7 @@
 /data/
 /data_*/
 /checkpoints/
+benchmarks/*_solution.jsonl.gz
 **/__pycache__/
 
 # Editor & OS files

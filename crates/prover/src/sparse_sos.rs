@@ -423,6 +423,10 @@ pub(crate) enum SymGroup {
     None,
     Cyclic,
     Symmetric,
+    /// Simultaneous cyclic shift on two equal-length variable blocks `(a_0..a_{k-1}, b_0..b_{k-1})`.
+    PairedCyclic,
+    /// Simultaneous full symmetric group $S_k$ on two equal-length variable blocks.
+    PairedSymmetric,
 }
 
 fn permute_monomial(m: &Monomial, perm: &BTreeMap<String, String>) -> Monomial {
@@ -508,8 +512,8 @@ fn are_assumptions_invariant(
     orig == mapped
 }
 
-/// Detect exact permutation symmetry ($S_n$ or $C_n$) of the entire SOS problem
-/// (target polynomial + assumption multiset including strictness).
+/// Detect exact permutation symmetry ($S_n$, $C_n$, $S_k^{\text{pair}}$, or $C_k^{\text{pair}}$)
+/// of the entire SOS problem (target polynomial + assumption multiset including strictness).
 pub(crate) fn detect_symmetry(
     problem: &Problem,
     target: &Poly,
@@ -517,50 +521,107 @@ pub(crate) fn detect_symmetry(
     limits: PolyLimits,
 ) -> SymGroup {
     let n = vars.len();
-    if !(2..=8).contains(&n) {
-        return SymGroup::None;
+    if (2..=8).contains(&n) {
+        let mut cycle = BTreeMap::new();
+        for i in 0..n {
+            cycle.insert(vars[i].clone(), vars[(i + 1) % n].clone());
+        }
+        if is_poly_invariant(target, &cycle) && are_assumptions_invariant(problem, &cycle, limits) {
+            if n == 2 {
+                return SymGroup::Symmetric;
+            }
+            let mut swap01 = BTreeMap::new();
+            for v in vars {
+                swap01.insert(v.clone(), v.clone());
+            }
+            swap01.insert(vars[0].clone(), vars[1].clone());
+            swap01.insert(vars[1].clone(), vars[0].clone());
+            return if is_poly_invariant(target, &swap01)
+                && are_assumptions_invariant(problem, &swap01, limits)
+            {
+                SymGroup::Symmetric
+            } else {
+                SymGroup::Cyclic
+            };
+        }
     }
-    let mut cycle = BTreeMap::new();
-    for i in 0..n {
-        cycle.insert(vars[i].clone(), vars[(i + 1) % n].clone());
+    // Paired-variable symmetry on two equal-length blocks `(vars[0..k], vars[k..2k])` (`k in 2..=6`).
+    if (4..=12).contains(&n) && n.is_multiple_of(2) {
+        let k = n / 2;
+        let mut pair_cycle = BTreeMap::new();
+        for i in 0..k {
+            pair_cycle.insert(vars[i].clone(), vars[(i + 1) % k].clone());
+            pair_cycle.insert(vars[k + i].clone(), vars[k + (i + 1) % k].clone());
+        }
+        if is_poly_invariant(target, &pair_cycle)
+            && are_assumptions_invariant(problem, &pair_cycle, limits)
+        {
+            if k == 2 {
+                return SymGroup::PairedSymmetric;
+            }
+            let mut pair_swap = BTreeMap::new();
+            for v in vars {
+                pair_swap.insert(v.clone(), v.clone());
+            }
+            pair_swap.insert(vars[0].clone(), vars[1].clone());
+            pair_swap.insert(vars[1].clone(), vars[0].clone());
+            pair_swap.insert(vars[k].clone(), vars[k + 1].clone());
+            pair_swap.insert(vars[k + 1].clone(), vars[k].clone());
+            return if is_poly_invariant(target, &pair_swap)
+                && are_assumptions_invariant(problem, &pair_swap, limits)
+            {
+                SymGroup::PairedSymmetric
+            } else {
+                SymGroup::PairedCyclic
+            };
+        }
     }
-    if !is_poly_invariant(target, &cycle) || !are_assumptions_invariant(problem, &cycle, limits) {
-        return SymGroup::None;
-    }
-    if n == 2 {
-        return SymGroup::Symmetric;
-    }
-    let mut swap01 = BTreeMap::new();
-    for v in vars {
-        swap01.insert(v.clone(), v.clone());
-    }
-    swap01.insert(vars[0].clone(), vars[1].clone());
-    swap01.insert(vars[1].clone(), vars[0].clone());
-    if is_poly_invariant(target, &swap01) && are_assumptions_invariant(problem, &swap01, limits) {
-        SymGroup::Symmetric
-    } else {
-        SymGroup::Cyclic
-    }
+    SymGroup::None
 }
 
 /// Generate the permutation group generators (cycle + optional swap01) as maps on `vars`.
 fn group_generators(vars: &[String], group: SymGroup) -> Vec<BTreeMap<String, String>> {
     let n = vars.len();
-    let mut cycle = BTreeMap::new();
-    for i in 0..n {
-        cycle.insert(vars[i].clone(), vars[(i + 1) % n].clone());
-    }
-    let mut gens = vec![cycle];
-    if group == SymGroup::Symmetric && n >= 2 {
-        let mut swap01 = BTreeMap::new();
-        for v in vars {
-            swap01.insert(v.clone(), v.clone());
+    match group {
+        SymGroup::PairedCyclic | SymGroup::PairedSymmetric => {
+            let k = n / 2;
+            let mut cycle = BTreeMap::new();
+            for i in 0..k {
+                cycle.insert(vars[i].clone(), vars[(i + 1) % k].clone());
+                cycle.insert(vars[k + i].clone(), vars[k + (i + 1) % k].clone());
+            }
+            let mut gens = vec![cycle];
+            if group == SymGroup::PairedSymmetric && k >= 2 {
+                let mut swap01 = BTreeMap::new();
+                for v in vars {
+                    swap01.insert(v.clone(), v.clone());
+                }
+                swap01.insert(vars[0].clone(), vars[1].clone());
+                swap01.insert(vars[1].clone(), vars[0].clone());
+                swap01.insert(vars[k].clone(), vars[k + 1].clone());
+                swap01.insert(vars[k + 1].clone(), vars[k].clone());
+                gens.push(swap01);
+            }
+            gens
         }
-        swap01.insert(vars[0].clone(), vars[1].clone());
-        swap01.insert(vars[1].clone(), vars[0].clone());
-        gens.push(swap01);
+        _ => {
+            let mut cycle = BTreeMap::new();
+            for i in 0..n {
+                cycle.insert(vars[i].clone(), vars[(i + 1) % n].clone());
+            }
+            let mut gens = vec![cycle];
+            if group == SymGroup::Symmetric && n >= 2 {
+                let mut swap01 = BTreeMap::new();
+                for v in vars {
+                    swap01.insert(v.clone(), v.clone());
+                }
+                swap01.insert(vars[0].clone(), vars[1].clone());
+                swap01.insert(vars[1].clone(), vars[0].clone());
+                gens.push(swap01);
+            }
+            gens
+        }
     }
-    gens
 }
 
 /// Stage 5B.2: Symmetry-Reduced SOS via Rational Permutation-Orbit Constraints ($S_n$ and $C_n$).
@@ -568,6 +629,9 @@ fn group_generators(vars: &[String], group: SymGroup) -> Vec<BTreeMap<String, St
 /// a group-stable monomial basis and tying Gram entries across orbits (`Q_{pi(i),pi(j)} = Q_{ij}`),
 /// including across permuted multiplier blocks.
 pub fn prove_via_symmetry_sos(problem: &Problem, limits: PolyLimits) -> Option<ProofCert> {
+    if crate::search::deadline_exceeded() {
+        return None;
+    }
     let (mut builder, target, all_vars, is_strict) = lower_poly_target(problem, limits)?;
     if !builder.radical_lifts.is_empty() || is_strict || target.is_zero() {
         return None;
@@ -648,25 +712,79 @@ pub fn prove_via_symmetry_sos(problem: &Problem, limits: PolyLimits) -> Option<P
         }
     }
 
-    // For `deg >= 4` and `n <= 6`, also include complete orbits of pairwise variable products
-    // `x_i * x_j >= 0` when every variable `x_i` is known nonnegative/positive!
-    if deg >= 4 && all_vars.len() <= 6 {
-        let all_vars_nonneg = all_vars
-            .iter()
-            .all(|v| builder.nonneg_steps.contains_key(&Poly::var(v)));
+    // Include complete orbits of pairwise products of linear nonneg assumptions (e.g. box
+    // constraints `(x_i - m)*(M - x_i) >= 0` or `(b_i - m*a_i)*(M*a_i - b_i) >= 0`) when `deg >= 2`.
+    if deg >= 2 && weights.len() <= 24 {
         let prod_half = (deg - 2) / 2;
         let prod_min = if is_homog { prod_half } else { 0 };
         let prod_basis = gen_monomials(&all_vars, prod_min, prod_half);
-        if all_vars_nonneg && !prod_basis.is_empty() && prod_basis.len() <= MAX_BASIS_PER_BLOCK {
-            for i in 0..all_vars.len() {
-                for j in (i + 1)..all_vars.len() {
-                    let pi = Poly::var(&all_vars[i]);
-                    let pj = Poly::var(&all_vars[j]);
-                    let idi = builder.nonneg_steps[&pi];
-                    let idj = builder.nonneg_steps[&pj];
-                    if let Ok(prod) = pi.mul(&pj, limits) {
-                        let step_id = if builder.pos_steps.get(&pi) == Some(&idi)
-                            && builder.pos_steps.get(&pj) == Some(&idj)
+        let lin_weights: Vec<(Poly, usize)> = weights
+            .iter()
+            .filter_map(|wb| {
+                if wb.poly.degree() == 1 {
+                    wb.step_id.map(|id| (wb.poly.clone(), id))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !lin_weights.is_empty()
+            && !prod_basis.is_empty()
+            && prod_basis.len() <= MAX_BASIS_PER_BLOCK
+        {
+            let mut seen_prods: BTreeSet<Poly> = weights.iter().map(|wb| wb.poly.clone()).collect();
+            let mut cand_map: BTreeMap<Poly, (usize, usize)> = BTreeMap::new();
+            let all_pairs = lin_weights.len() <= 8;
+            for i in 0..lin_weights.len() {
+                let vars_i = lin_weights[i].0.to_expr().free_vars();
+                for j in (i + 1)..lin_weights.len() {
+                    if !all_pairs && vars_i.is_disjoint(&lin_weights[j].0.to_expr().free_vars()) {
+                        continue;
+                    }
+                    let (pi, idi) = &lin_weights[i];
+                    let (pj, idj) = &lin_weights[j];
+                    if let Ok(prod) = pi.mul(pj, limits)
+                        && !seen_prods.contains(&prod)
+                    {
+                        cand_map.entry(prod).or_insert((*idi, *idj));
+                    }
+                }
+            }
+            // Add complete permutation orbits atomically so symmetry closure is never broken.
+            let mut visited_cand: BTreeSet<Poly> = BTreeSet::new();
+            for p0 in cand_map.keys() {
+                if visited_cand.contains(p0) {
+                    continue;
+                }
+                let mut orbit = vec![p0.clone()];
+                let mut idx = 0;
+                let mut closed = true;
+                while idx < orbit.len() {
+                    let cur = orbit[idx].clone();
+                    idx += 1;
+                    for g in &gens {
+                        let next = permute_poly(&cur, g);
+                        if !orbit.contains(&next) {
+                            if !cand_map.contains_key(&next) {
+                                closed = false;
+                                break;
+                            }
+                            orbit.push(next);
+                        }
+                    }
+                    if !closed || orbit.len() > 24 {
+                        closed = false;
+                        break;
+                    }
+                }
+                for q in &orbit {
+                    visited_cand.insert(q.clone());
+                }
+                if closed && weights.len() + orbit.len() <= 24 {
+                    for prod in orbit {
+                        let (idi, idj) = cand_map[&prod];
+                        seen_prods.insert(prod.clone());
+                        let step_id = if strict_steps.contains(&idi) && strict_steps.contains(&idj)
                         {
                             let s = builder.push_step(L0Rule::MulPos(idi, idj));
                             strict_steps.insert(s);
@@ -694,7 +812,7 @@ pub fn prove_via_symmetry_sos(problem: &Problem, limits: PolyLimits) -> Option<P
         block_offsets.push((total_svec, m));
         total_svec += m * (m + 1) / 2;
     }
-    if total_svec == 0 || total_svec > MAX_TOTAL_GRAM_ENTRIES {
+    if total_svec == 0 || total_svec > 12_000 {
         return None;
     }
 
@@ -765,7 +883,7 @@ pub fn prove_via_symmetry_sos(problem: &Problem, limits: PolyLimits) -> Option<P
         *slot = oid;
     }
     let num_orbits = root_to_orbit.len();
-    if num_orbits == 0 || num_orbits > 2400 {
+    if num_orbits == 0 || num_orbits > 800 {
         return None;
     }
 
@@ -936,10 +1054,12 @@ pub fn prove_via_symmetry_sos(problem: &Problem, limits: PolyLimits) -> Option<P
     }
 
     // Fallback: if the target vanishes on a symmetric ray (e.g. `(1,...,1)`), delegate our
-    // symmetry-closed `weights` (including pairwise product weights) to `solve_weighted_sos`,
-    // which performs exact rational Facial Reduction at `(1,...,1)`.
-    if let Some((sos_blocks, eq_mults)) =
-        solve_weighted_sos(&target, deg, &weights, &eq_constraints, &all_vars, limits)
+    // symmetry-closed `weights` to `solve_weighted_sos` only for compact problems (<= 5 vars,
+    // <= 16 blocks) so high-var paired-symmetry problems never stall in unreduced SDP.
+    if all_vars.len() <= 5
+        && weights.len() <= 16
+        && let Some((sos_blocks, eq_mults)) =
+            solve_weighted_sos(&target, deg, &weights, &eq_constraints, &all_vars, limits)
     {
         let concl = emit_sos_steps(
             &mut builder.steps,

@@ -193,7 +193,8 @@ pub fn prove_reduced(p: &Problem, cfg: &ProverConfig, lim: PolyLimits) -> Option
 }
 
 /// Substitute explicit definitions in the AST before polynomial expansion.
-/// Only polynomial right sides are eligible. Prove the difference against
+/// Supports polynomial right sides and guarded rational right sides (whose
+/// denominators are proved nonzero/positive). Proves the difference against
 /// the original equations before importing any child proof.
 pub fn substitute(p: &Problem, cfg: &ProverConfig, lim: PolyLimits) -> Option<ProofCert> {
     let g = &p.goal;
@@ -204,31 +205,42 @@ pub fn substitute(p: &Problem, cfg: &ProverConfig, lim: PolyLimits) -> Option<Pr
     if matches!(g.op, RelOp::Le | RelOp::Lt) {
         original = Expr::mk_neg(original)
     }
-    if !original.denominators().is_empty() || original.has_radicals() || original.has_abs() {
+    if original.has_radicals() || original.has_abs() {
         return None;
     }
     let mut reduced = original.clone();
     let mut eliminated = BTreeSet::new();
-    for a in p.assumptions.iter().filter(|a| a.op == RelOp::Eq).take(12) {
+    let mut used_rational_assumps: Vec<usize> = Vec::new();
+    for (a_idx, a) in p
+        .assumptions
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.op == RelOp::Eq)
+        .take(12)
+    {
         for (l, r) in [(&a.lhs, &a.rhs), (&a.rhs, &a.lhs)] {
             let Expr::Var(v) = l else { continue };
             let vars = r.free_vars();
             if vars.contains(v)
                 || !vars.is_disjoint(&eliminated)
                 || !reduced.free_vars().contains(v)
-                || !r.denominators().is_empty()
+                || r.has_radicals()
+                || r.has_abs()
             {
                 continue;
             }
             let mut forms = expr::Forms::default();
             forms.include(r);
-            if forms.nodes > 32 || Poly::from_expr(r, lim).is_err() {
+            if forms.nodes > 32 || Poly::rational_from_expr(r, lim).is_err() {
                 continue;
             }
             let mut size = expr::Forms::default();
             size.include(&reduced);
             if size.nodes.saturating_mul(forms.nodes) > 2048 {
                 return None;
+            }
+            if !r.denominators().is_empty() {
+                used_rational_assumps.push(a_idx);
             }
             reduced = reduced.replace_subtree(l, r);
             eliminated.insert(v.clone());
@@ -238,28 +250,149 @@ pub fn substitute(p: &Problem, cfg: &ProverConfig, lim: PolyLimits) -> Option<Pr
     if eliminated.is_empty() {
         return None;
     }
-    let q = Poly::from_expr(&reduced, lim).ok()?;
+    let mut guard_budget = 8usize;
+    let mut guard_helper = |obligation: &proof::DomainObligation| {
+        sos::prove_domain_obligation(obligation, &mut guard_budget, lim)
+    };
     let mut b = CertBuilder::new(lim);
     b.seed_assumptions(p);
+    for &a_idx in &used_rational_assumps {
+        let a = &p.assumptions[a_idx];
+        if !b.guard_all_denominators_with(p, &a.lhs, &mut guard_helper)
+            || !b.guard_all_denominators_with(p, &a.rhs, &mut guard_helper)
+        {
+            return None;
+        }
+        let (ln, ld) = Poly::rational_from_expr(&a.lhs, lim).ok()?;
+        let (rn, rd) = Poly::rational_from_expr(&a.rhs, lim).ok()?;
+        let diff = ln
+            .mul(&rd, lim)
+            .ok()?
+            .sub(&rn.mul(&ld, lim).ok()?, lim)
+            .ok()?;
+        let step = b.push_step(L0Rule::Assume(a_idx));
+        b.eq_steps.entry(diff).or_insert(step);
+    }
+    if (!original.denominators().is_empty() || !used_rational_assumps.is_empty())
+        && (!b.guard_all_denominators_with(p, &g.lhs, &mut guard_helper)
+            || !b.guard_all_denominators_with(p, &g.rhs, &mut guard_helper)
+            || !b.guard_all_denominators_with(p, &reduced, &mut guard_helper))
+    {
+        return None;
+    }
+    let (qn, qd) = Poly::rational_from_expr(&reduced, lim).ok()?;
+    let q_neg = if qd == Poly::one() {
+        false
+    } else {
+        b.negative_product(&qd, &Poly::one())?
+    };
+    let q = if q_neg { qn.neg() } else { qn };
     let base = if matches!(g.op, RelOp::Gt | RelOp::Lt) {
-        b.sign(&reduced, Sign::Positive)?
-    } else if let Some(id) = b.sign(&reduced, Sign::Nonnegative) {
+        if qd == Poly::one() {
+            b.sign(&reduced, Sign::Positive)
+                .or_else(|| b.sign(&q.to_expr(), Sign::Positive))?
+        } else {
+            b.sign(&q.to_expr(), Sign::Positive)?
+        }
+    } else if let Some(id) = (qd == Poly::one())
+        .then(|| b.sign(&reduced, Sign::Nonnegative))
+        .flatten()
+        .or_else(|| b.sign(&q.to_expr(), Sign::Nonnegative))
+    {
+        id
+    } else if let Some(id) = block_proof(&mut b, &q, cfg) {
         id
     } else {
-        block_proof(&mut b, &q, cfg)?
+        let child_assumps: Vec<Relation> = p
+            .assumptions
+            .iter()
+            .map(|a| {
+                if a.lhs.denominators().is_empty()
+                    && a.rhs.denominators().is_empty()
+                    && !a.lhs.has_radicals()
+                    && !a.rhs.has_radicals()
+                    && a.lhs.free_vars().is_disjoint(&eliminated)
+                    && a.rhs.free_vars().is_disjoint(&eliminated)
+                {
+                    a.clone()
+                } else {
+                    Relation {
+                        lhs: Expr::int(0),
+                        op: RelOp::Eq,
+                        rhs: Expr::int(0),
+                    }
+                }
+            })
+            .collect();
+        let ob = proof::DomainObligation {
+            problem: Problem {
+                variables: p.variables.clone(),
+                assumptions: child_assumps,
+                goal: Relation {
+                    lhs: q.to_expr(),
+                    op: RelOp::Ge,
+                    rhs: Expr::int(0),
+                },
+            },
+            required_sign: Sign::Nonnegative,
+        };
+        let cert = sos::prove_inequality_sos_no_homog(
+            &ob.problem,
+            cfg.max_multiplier_degree.max(2),
+            cfg.max_sos_degree,
+            cfg.max_sos_vars,
+            lim,
+        )?;
+        b.import_domain_cert(&ob, &cert)?
     };
-    let target = Poly::from_expr(&original, lim).ok()?;
-    let delta = target.sub(&q, lim).ok()?;
+    let (tn, td) = Poly::rational_from_expr(&original, lim).ok()?;
+    let t_neg = if td == Poly::one() {
+        false
+    } else {
+        b.negative_product(&td, &Poly::one())?
+    };
+    let target = if t_neg { tn.neg() } else { tn };
+    // Match `target * qd_pos` against `q * td_pos` modulo the polynomial equality ideal.
+    let qd_pos = if q_neg { qd.neg() } else { qd };
+    let td_pos = if t_neg { td.neg() } else { td };
+    let (lhs_poly, rhs_poly, base_step) = if qd_pos == Poly::one() && td_pos == Poly::one() {
+        (target.clone(), q, base)
+    } else {
+        let qd_step = b.sign(&qd_pos.to_expr(), Sign::Positive)?;
+        let td_step = b.sign(&td_pos.to_expr(), Sign::Positive)?;
+        let _ = qd_step;
+        let scaled_base = if td_pos == Poly::one() {
+            base
+        } else {
+            b.push_step(L0Rule::MulNonNeg(base, td_step))
+        };
+        (
+            target.mul(&qd_pos, lim).ok()?,
+            q.mul(&td_pos, lim).ok()?,
+            scaled_base,
+        )
+    };
+    let delta = lhs_poly.sub(&rhs_poly, lim).ok()?;
     let r = b.reduce_ideal(&delta, true)?;
     if !r.remainder.is_zero() {
         return None;
     }
     let id = b.push_step(L0Rule::PolyIdentity {
-        target: target.to_expr(),
-        base: Some(base),
+        target: lhs_poly.to_expr(),
+        base: Some(base_step),
         ideal_terms: r.terms,
     });
-    let cert = b.finish(id);
+    let final_id = if qd_pos == Poly::one() {
+        id
+    } else {
+        let qd_pos_step = b.sign(&qd_pos.to_expr(), Sign::Positive)?;
+        b.push_step(L0Rule::DivPosFactor {
+            product_step: id,
+            pos_factor_step: qd_pos_step,
+            quotient: target.to_expr(),
+        })
+    };
+    let cert = b.finish(final_id);
     p.check_proof(&cert, lim).ok()?;
     Some(cert)
 }

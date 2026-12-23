@@ -367,6 +367,9 @@ pub(crate) fn solve_weighted_sos(
     Vec<(Option<usize>, Vec<(BigRational, Poly)>)>,
     Vec<(Poly, usize)>,
 )> {
+    if crate::search::deadline_exceeded() {
+        return None;
+    }
     // Normalize badly-scaled targets (`||target||_inf > 4` or `< 1/4`) to `||target||_inf = 1`
     // so Clarabel SDP and rational snapping operate at optimal numerical conditioning,
     // then scale the exact rational SOS weights back by `max_abs` (100% exact!).
@@ -536,6 +539,9 @@ fn solve_weighted_sos_unscaled(
     Vec<(Option<usize>, Vec<(BigRational, Poly)>)>,
     Vec<(Poly, usize)>,
 )> {
+    if crate::search::deadline_exceeded() {
+        return None;
+    }
     // Exact Facial Reduction at any rational symmetric point `(c, ..., c)` (`c > 0`):
     // Handles homogeneous (`c = 1`), `sum x_i = 1` (`c = 1/n`), `sum x_i = K` (`c = K/n`),
     // AND per-block reduction when some weight blocks vanish at `(c, ..., c)` (e.g. WLOG `a - b >= 0`).

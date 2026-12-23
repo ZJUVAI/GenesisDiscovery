@@ -222,39 +222,105 @@ fn numerical_opt_bound_with_min(problem: &Problem, is_ge: bool, min_pos: f64) ->
                 *v *= sc;
             }
         } else if let Some(eq) = generic_eq {
-            // General 1D radial scaling projection `x -> t * x` via bisection on `t > 0`.
-            // Handles `ab+bc+ca = K`, `a+b+c = abc`, `1/a+1/b+1/c = K`, `a^3+b^3+c^3 = K`, etc.
+            // 1. Try 1D radial scaling projection `x -> t * x` via bisection on `t > 0`.
+            // 2. Fallback: 8-step finite-difference Gauss-Newton manifold projection.
+            let mut radial_ok = false;
             let mut lo = 1e-3f64;
             let mut hi = 1e2f64;
-            let Some(mut f_lo) = eval_eq_scaled(eq, vals, lo) else {
-                return false;
-            };
-            let Some(f_hi) = eval_eq_scaled(eq, vals, hi) else {
-                return false;
-            };
-            if f_lo * f_hi > 0.0 {
-                return false;
+            if let (Some(mut f_lo), Some(f_hi)) =
+                (eval_eq_scaled(eq, vals, lo), eval_eq_scaled(eq, vals, hi))
+                && f_lo.is_finite()
+                && f_hi.is_finite()
+                && f_lo * f_hi <= 0.0
+            {
+                let mut eval_failed = false;
+                for _ in 0..36 {
+                    let mid = (lo * hi).sqrt();
+                    let Some(f_mid) = eval_eq_scaled(eq, vals, mid) else {
+                        eval_failed = true;
+                        break;
+                    };
+                    if !f_mid.is_finite() {
+                        eval_failed = true;
+                        break;
+                    }
+                    if f_mid.abs() < 1e-10 {
+                        lo = mid;
+                        hi = mid;
+                        break;
+                    }
+                    if f_lo * f_mid <= 0.0 {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                        f_lo = f_mid;
+                    }
+                }
+                let t = (lo * hi).sqrt();
+                if !eval_failed
+                    && t.is_finite()
+                    && eval_eq_scaled(eq, vals, t).is_some_and(|r| r.is_finite() && r.abs() < 1e-5)
+                {
+                    for v in vals.iter_mut() {
+                        *v *= t;
+                    }
+                    radial_ok = true;
+                }
             }
-            for _ in 0..36 {
-                let mid = (lo * hi).sqrt();
-                let Some(f_mid) = eval_eq_scaled(eq, vals, mid) else {
-                    return false;
+            if !radial_ok {
+                let eval_h = |xs: &[f64]| -> Option<f64> {
+                    let env: BTreeMap<String, f64> = problem
+                        .variables
+                        .iter()
+                        .cloned()
+                        .zip(xs.iter().copied())
+                        .collect();
+                    let v = eq.lhs.eval_f64(&env)? - eq.rhs.eval_f64(&env)?;
+                    v.is_finite().then_some(v)
                 };
-                if f_mid.abs() < 1e-10 {
-                    lo = mid;
-                    hi = mid;
-                    break;
+                let eps = 1e-6f64;
+                for _ in 0..8 {
+                    let Some(h) = eval_h(vals) else {
+                        return false;
+                    };
+                    if h.abs() < 1e-9 {
+                        break;
+                    }
+                    let mut grad = vec![0.0f64; n];
+                    let mut g2 = 0.0f64;
+                    for d in 0..n {
+                        let orig = vals[d];
+                        vals[d] = orig + eps;
+                        let hp = eval_h(vals);
+                        vals[d] = orig;
+                        let Some(hp_v) = hp else {
+                            return false;
+                        };
+                        let gd = (hp_v - h) / eps;
+                        if !gd.is_finite() {
+                            return false;
+                        }
+                        grad[d] = gd;
+                        g2 += gd * gd;
+                    }
+                    if !g2.is_finite() || g2 < 1e-16 {
+                        return false;
+                    }
+                    let step = (h / g2).clamp(-2.0, 2.0);
+                    for d in 0..n {
+                        vals[d] -= step * grad[d];
+                        if is_unit {
+                            vals[d] = vals[d].clamp(min_pos, 1.0 - min_pos);
+                        } else if is_pos {
+                            vals[d] = vals[d].max(min_pos);
+                        } else if is_nonneg {
+                            vals[d] = vals[d].max(0.0);
+                        }
+                    }
                 }
-                if f_lo * f_mid <= 0.0 {
-                    hi = mid;
-                } else {
-                    lo = mid;
-                    f_lo = f_mid;
+                if !eval_h(vals).is_some_and(|r| r.abs() < 1e-5) {
+                    return false;
                 }
-            }
-            let t = (lo * hi).sqrt();
-            for v in vals.iter_mut() {
-                *v *= t;
             }
         }
         true
@@ -616,6 +682,7 @@ pub fn solve_bound(
     strategy: &dyn Strategy,
     config: &ProverConfig,
 ) -> BoundOutcome {
+    let _deadline = crate::search::DeadlineGuard::enter(config.timeout);
     if problem.goal.lhs.has_transcendental() || problem.goal.rhs.has_transcendental() {
         return BoundOutcome {
             constant: None,
@@ -992,6 +1059,7 @@ pub fn solve_relation(
     strategy: &dyn Strategy,
     config: &ProverConfig,
 ) -> RelationOutcome {
+    let _deadline = crate::search::DeadlineGuard::enter(config.timeout);
     if problem.goal.lhs.has_transcendental() || problem.goal.rhs.has_transcendental() {
         return RelationOutcome {
             relation: None,

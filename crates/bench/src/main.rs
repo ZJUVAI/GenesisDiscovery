@@ -27,6 +27,9 @@ enum Commands {
         out_dir: Option<PathBuf>,
         #[arg(long, default_value_t = 16)]
         threads: usize,
+        /// Per-problem cooperative time budget in seconds (`0` disables the budget).
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
     },
     /// Print crate versions and exit.
     Doctor,
@@ -46,6 +49,9 @@ enum Commands {
         solutions_dir: Option<PathBuf>,
         #[arg(long)]
         minimal_leaf: bool,
+        /// Per-problem cooperative time budget in seconds (`0` disables the budget).
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
     },
     /// Independently replay every saved certificate in a `<suite>_solution.jsonl[.gz]` file through `verify`.
     Replay { solution_file: PathBuf },
@@ -125,7 +131,8 @@ fn main() -> ExitCode {
             path,
             out_dir,
             threads,
-        } => match suites::run(&path, out_dir.as_deref(), threads) {
+            timeout,
+        } => match suites::run(&path, out_dir.as_deref(), threads, timeout) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("Suites: {e}");
@@ -201,6 +208,7 @@ fn main() -> ExitCode {
             traces,
             solutions_dir,
             minimal_leaf,
+            timeout,
         } => {
             let items = match runner::load_items(&path) {
                 Ok(v) => v,
@@ -213,12 +221,17 @@ fn main() -> ExitCode {
                 eprintln!("Validation error: {e}");
                 return ExitCode::FAILURE;
             }
-            let solver = if minimal_leaf {
-                runner::minimal_solve
-            } else {
-                runner::baseline_solve
+            let cfg = prover::ProverConfig {
+                timeout,
+                ..Default::default()
             };
-            let outcomes = match runner::run_benchmark(&items, threads, solver) {
+            let outcomes = match runner::run_benchmark(&items, threads, |item| {
+                if minimal_leaf {
+                    runner::solve_with_strategy_config(item, &prover::MinimalLeafStrategy, &cfg)
+                } else {
+                    runner::solve_with_strategy_config(item, &prover::BaselineStrategy, &cfg)
+                }
+            }) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("Run error: {e}");

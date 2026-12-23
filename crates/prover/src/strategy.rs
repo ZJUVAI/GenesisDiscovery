@@ -10,8 +10,8 @@ fn default_multistep_depth() -> u8 {
     2
 }
 
-fn default_solve_time_ms() -> u64 {
-    60_000
+fn default_timeout() -> u64 {
+    60
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,10 +22,10 @@ pub struct ProverConfig {
     pub max_sos_vars: usize,
     #[serde(default = "default_multistep_depth")]
     pub max_multistep_depth: u8,
-    /// Cooperative per-problem total time budget in milliseconds (`0` disables the budget).
+    /// Cooperative per-problem total time budget in seconds (`0` disables the budget).
     /// When exceeded, remaining tactics are skipped cleanly without hard interruption.
-    #[serde(default = "default_solve_time_ms")]
-    pub max_solve_time_ms: u64,
+    #[serde(default = "default_timeout")]
+    pub timeout: u64,
 }
 
 impl Default for ProverConfig {
@@ -36,7 +36,7 @@ impl Default for ProverConfig {
             max_sos_degree: 8,
             max_sos_vars: 6,
             max_multistep_depth: 2,
-            max_solve_time_ms: default_solve_time_ms(),
+            timeout: default_timeout(),
         }
     }
 }

@@ -58,7 +58,7 @@ fn write_rows(
     out.flush().map_err(|e| e.to_string())
 }
 
-fn real(path: &Path, out: Option<&Path>, threads: usize) -> Result<Summary, String> {
+fn real(path: &Path, out: Option<&Path>, threads: usize, timeout: u64) -> Result<Summary, String> {
     let items = runner::load_items(path)?;
     runner::validate_items(&items)?;
     let mut summary = Summary::default();
@@ -103,7 +103,13 @@ fn real(path: &Path, out: Option<&Path>, threads: usize) -> Result<Summary, Stri
         }
     }
     if let Some(dir) = out {
-        let rows = runner::run_benchmark(&items, threads, runner::baseline_solve)?;
+        let cfg = prover::ProverConfig {
+            timeout,
+            ..Default::default()
+        };
+        let rows = runner::run_benchmark(&items, threads, |item| {
+            runner::solve_with_strategy_config(item, &prover::BaselineStrategy, &cfg)
+        })?;
         for r in &rows {
             summary.record(r.evidence, r.false_proof);
         }
@@ -166,7 +172,7 @@ fn constants(path: &Path, out: Option<&Path>, threads: usize) -> Result<Summary,
     Ok(summary)
 }
 
-pub fn run(path: &Path, out: Option<&Path>, threads: usize) -> Result<(), String> {
+pub fn run(path: &Path, out: Option<&Path>, threads: usize, timeout: u64) -> Result<(), String> {
     let mut report = BTreeMap::new();
     if let Some(dir) = out {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -193,7 +199,7 @@ pub fn run(path: &Path, out: Option<&Path>, threads: usize) -> Result<(), String
         let summary = if i == 3 {
             constants(file, out, threads)?
         } else {
-            real(file, out, threads)?
+            real(file, out, threads, timeout)?
         };
         if summary.items == 0 {
             return Err(format!("empty suite {i}"));

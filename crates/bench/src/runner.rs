@@ -188,17 +188,27 @@ fn bound_constants_equal(
 
 /// Solve a benchmark item using `BaselineStrategy` and independently re-verify every
 /// `Proved` / `Disproved` certificate through `verify`.
+#[allow(dead_code)]
 pub fn baseline_solve(item: &BenchItem) -> ItemOutcome {
     solve_with_strategy(item, &BaselineStrategy)
 }
 
 /// Solve a benchmark item using `MinimalLeafStrategy` and independently re-verify every
 /// `Proved` / `Disproved` certificate through `verify`.
+#[allow(dead_code)]
 pub fn minimal_solve(item: &BenchItem) -> ItemOutcome {
     solve_with_strategy(item, &MinimalLeafStrategy)
 }
 
 pub fn solve_with_strategy<S: Strategy>(item: &BenchItem, strategy: &S) -> ItemOutcome {
+    solve_with_strategy_config(item, strategy, &ProverConfig::default())
+}
+
+pub fn solve_with_strategy_config<S: Strategy>(
+    item: &BenchItem,
+    strategy: &S,
+    config: &ProverConfig,
+) -> ItemOutcome {
     let started = Instant::now();
     let problem = match item.to_problem() {
         Ok(p) => p,
@@ -221,7 +231,7 @@ pub fn solve_with_strategy<S: Strategy>(item: &BenchItem, strategy: &S) -> ItemO
         }
     };
 
-    let config = ProverConfig::default();
+    let config = config.clone();
     let limits = PolyLimits::default();
 
     match item.task {

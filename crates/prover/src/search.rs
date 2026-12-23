@@ -16,10 +16,10 @@ thread_local! {
 
 struct DeadlineGuard(Option<Instant>);
 impl DeadlineGuard {
-    fn enter(max_ms: u64) -> Self {
+    fn enter(timeout_secs: u64) -> Self {
         let prev = SOLVE_DEADLINE.with(Cell::get);
-        if max_ms > 0 {
-            let proposed = Instant::now() + Duration::from_millis(max_ms);
+        if timeout_secs > 0 {
+            let proposed = Instant::now() + Duration::from_secs(timeout_secs);
             let effective = match prev {
                 Some(existing) if existing < proposed => existing,
                 _ => proposed,
@@ -244,7 +244,7 @@ pub(crate) fn search(
     mut trace: Option<&mut Vec<Attempt>>,
 ) -> SolveOutcome {
     let limits = PolyLimits::default();
-    let _deadline_guard = DeadlineGuard::enter(config.max_solve_time_ms);
+    let _deadline_guard = DeadlineGuard::enter(config.timeout);
     let s = Search {
         problem,
         config,

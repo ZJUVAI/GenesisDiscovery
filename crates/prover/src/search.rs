@@ -5,8 +5,39 @@ use crate::{
 };
 use expr::{Expr, PolyLimits, RelOp};
 use proof::prove_equality_cert;
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 use verify::{Problem, ProofCert};
+
+thread_local! {
+    /// Cooperative per-problem deadline inherited by nested recursive tactic calls.
+    static SOLVE_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+struct DeadlineGuard(Option<Instant>);
+impl DeadlineGuard {
+    fn enter(max_ms: u64) -> Self {
+        let prev = SOLVE_DEADLINE.with(Cell::get);
+        if max_ms > 0 {
+            let proposed = Instant::now() + Duration::from_millis(max_ms);
+            let effective = match prev {
+                Some(existing) if existing < proposed => existing,
+                _ => proposed,
+            };
+            SOLVE_DEADLINE.with(|c| c.set(Some(effective)));
+        }
+        Self(prev)
+    }
+}
+impl Drop for DeadlineGuard {
+    fn drop(&mut self) {
+        SOLVE_DEADLINE.with(|c| c.set(self.0));
+    }
+}
+
+fn deadline_exceeded() -> bool {
+    SOLVE_DEADLINE.with(|c| c.get().is_some_and(|d| Instant::now() >= d))
+}
 
 struct Search<'a> {
     problem: &'a Problem,
@@ -121,6 +152,9 @@ const PORTFOLIO: &[Tactic] = &[
     tactic!(cauchy::prove_e2_3_recip_quad_sum, direct),
     tactic!(buffalo::prove_via_buffalo_way, false),
     tactic!(sos::prove_inequality_sos, degree),
+    tactic!(crate::sparse_sos::prove_via_highvar_quadratic_sos, direct),
+    tactic!(crate::sparse_sos::prove_via_chordal_sos, direct),
+    tactic!(crate::sparse_sos::prove_via_symmetry_sos, direct),
     tactic!(buffalo::prove_via_buffalo_way, true),
     tactic!(casesplit::prove_via_pigeonhole_one, configured),
     tactic!(subst::prove_via_prod_one_recip, degree),
@@ -139,6 +173,8 @@ const PORTFOLIO: &[Tactic] = &[
         constraint_homog::prove_via_real_prod_one_sq_amgm,
         configured
     ),
+    tactic!(crate::step_env::prove_via_ravi_subst, recursive),
+    tactic!(crate::local_bound::prove_via_local_bounds, direct),
 ];
 
 /// Optional top-level trace. Recursion is charged to its parent tactic.
@@ -208,6 +244,7 @@ pub(crate) fn search(
     mut trace: Option<&mut Vec<Attempt>>,
 ) -> SolveOutcome {
     let limits = PolyLimits::default();
+    let _deadline_guard = DeadlineGuard::enter(config.max_solve_time_ms);
     let s = Search {
         problem,
         config,
@@ -221,6 +258,9 @@ pub(crate) fn search(
         return unknown("transcendental_unsupported");
     }
     let mut attempt = |t: &Tactic| {
+        if deadline_exceeded() {
+            return None;
+        }
         let start = trace
             .as_ref()
             .map(|_| (Instant::now(), crate::diagnostics::snapshot()));
@@ -317,6 +357,9 @@ pub(crate) fn search(
     }
     if let Some(out) = PORTFOLIO.iter().find_map(attempt) {
         return out;
+    }
+    if deadline_exceeded() {
+        return unknown("time_budget_exceeded");
     }
     unknown(
         if problem.goal.lhs.has_radicals() || problem.goal.rhs.has_radicals() {

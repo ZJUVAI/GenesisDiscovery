@@ -3,7 +3,7 @@
 use crate::CertBuilder;
 use expr::{Expr, Monomial, Poly, PolyLimits};
 use num_rational::BigRational;
-use num_traits::{One, Zero};
+use num_traits::{One, Signed, Zero};
 use std::collections::BTreeMap;
 use verify::{L0Rule, ProofCert};
 
@@ -105,6 +105,14 @@ pub(crate) fn combination(
             return Some(builder.finish(id));
         }
     }
+    // Positive radical equality: split `target = A - B` into positive-coefficient parts.
+    // If `A > 0` and `B > 0`, factor `A^k - B^k = (A - B) * S_k(A, B)` with `S_k(A, B) > 0`,
+    // prove `A^k - B^k = 0` modulo the radical ideal, and cancel `S_k(A, B)` via `DivPosFactor`.
+    if !builder.radical_lifts.is_empty()
+        && let Some(id) = prove_positive_radical_eq(&mut builder, target, limits)
+    {
+        return Some(builder.finish(id));
+    }
     let eqs = &builder.eq_steps;
     // Bounded Macaulay matrix. Products can cancel above the degree of
     // the target, so also try higher degrees for linear conclusions.
@@ -199,6 +207,86 @@ fn finish(
         ideal_terms,
     });
     builder.finish(conclusion)
+}
+
+/// Prove `target = 0` when `target = A - B` with `A > 0` and `B > 0` by factoring
+/// `A^k - B^k = (A - B) * S_k(A, B)` for `k in {2, 3, 4}`, proving `S_k(A, B) > 0`
+/// and `A^k - B^k = 0` modulo the lifted radical ideal, and applying `DivPosFactor`.
+fn prove_positive_radical_eq(
+    builder: &mut CertBuilder,
+    target: &Poly,
+    limits: PolyLimits,
+) -> Option<usize> {
+    if target.is_zero() || target.num_terms() > 16 || target.degree() > 4 {
+        return None;
+    }
+    let mut pos_terms = BTreeMap::new();
+    let mut neg_terms = BTreeMap::new();
+    for (m, c) in target.terms() {
+        if c.is_positive() {
+            pos_terms.insert(m.clone(), c.clone());
+        } else if c.is_negative() {
+            neg_terms.insert(m.clone(), -c);
+        }
+    }
+    if pos_terms.is_empty() || neg_terms.is_empty() {
+        return None;
+    }
+    let a = Poly::from_terms(pos_terms);
+    let b = Poly::from_terms(neg_terms);
+    if builder.prove_pos(&a.to_expr()).is_none() || builder.prove_pos(&b.to_expr()).is_none() {
+        return None;
+    }
+    for k in [2u32, 3, 4] {
+        let mut s_k = Poly::zero();
+        let mut ok = true;
+        for j in 0..k {
+            let Some(aj) = a.pow(j, limits).ok() else {
+                ok = false;
+                break;
+            };
+            let Some(bk) = b.pow(k - 1 - j, limits).ok() else {
+                ok = false;
+                break;
+            };
+            let Some(term) = aj.mul(&bk, limits).ok() else {
+                ok = false;
+                break;
+            };
+            let Some(next) = s_k.add(&term, limits).ok() else {
+                ok = false;
+                break;
+            };
+            s_k = next;
+        }
+        if !ok || s_k.num_terms() > 128 || s_k.degree() > limits.max_degree {
+            continue;
+        }
+        let Ok(product) = s_k.mul(target, limits) else {
+            continue;
+        };
+        if product.num_terms() > 128 || product.degree() > limits.max_degree {
+            continue;
+        }
+        let checkpoint = builder.steps.len();
+        if let Some(r) = builder.reduce_ideal(&product, true)
+            && r.remainder.is_zero()
+            && let Some(pos_factor_step) = builder.prove_pos(&s_k.to_expr())
+        {
+            let product_step = builder.push_step(L0Rule::PolyIdentity {
+                target: product.to_expr(),
+                base: None,
+                ideal_terms: r.terms,
+            });
+            return Some(builder.push_step(L0Rule::DivPosFactor {
+                product_step,
+                pos_factor_step,
+                quotient: target.to_expr(),
+            }));
+        }
+        builder.steps.truncate(checkpoint);
+    }
+    None
 }
 
 #[cfg(test)]

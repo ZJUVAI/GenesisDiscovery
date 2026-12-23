@@ -1341,6 +1341,9 @@ pub fn prove_via_square_lift(
         false
     };
     if !lhs_rad && !rhs_rad && !parity_deg2_lift {
+        if let Some(cert) = prove_via_parity_rearrange(problem, strategy, config, limits) {
+            return Some(cert);
+        }
         return None;
     }
     let (lhs_sq, _) = extract_rhs_sq(&problem.goal.lhs)?;
@@ -1368,6 +1371,117 @@ pub fn prove_via_square_lift(
     lift_case_split_cert(problem, &sq_cert, limits, &|leaf_prob, leaf_cert| {
         assemble_square_lift_cert(leaf_prob, &sq_prob, leaf_cert, strategy, config, limits)
     })
+}
+
+/// Parity rearrangement for polynomial goals under a degree-2 equality constraint
+/// (e.g., `a*b + b*c + c*a = 1` or `a^2 + b^2 + c^2 = 1`).
+/// Splits the target `lhs - rhs` (negated for `<=`/`<`) into `even_part + odd_part >= 0`,
+/// tests `A >= B` where `(A, B)` is `(even_part, -odd_part)` or `(odd_part, -even_part)`,
+/// proves `A >= 0` and `B >= 0` explicitly in L0, solves `A^2 >= B^2` (purely even degree),
+/// and applies `NonNegSquareDiff` + `PolyIdentity` to certify the original goal.
+fn prove_via_parity_rearrange(
+    problem: &Problem,
+    strategy: &dyn Strategy,
+    config: &ProverConfig,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    if !problem.goal.lhs.denominators().is_empty() || !problem.goal.rhs.denominators().is_empty() {
+        return None;
+    }
+    let has_deg2_eq = problem.assumptions.iter().any(|a| {
+        a.op == RelOp::Eq
+            && a.lhs.denominators().is_empty()
+            && a.rhs.denominators().is_empty()
+            && Poly::from_expr(&a.lhs, limits).is_ok_and(|p| p.is_homogeneous() == Some(2))
+            && Poly::from_expr(&a.rhs, limits).is_ok_and(|p| p.degree() == 0)
+    });
+    if !has_deg2_eq {
+        return None;
+    }
+    let lp = Poly::from_expr(&problem.goal.lhs, limits).ok()?;
+    let rp = Poly::from_expr(&problem.goal.rhs, limits).ok()?;
+    let raw = lp.sub(&rp, limits).ok()?;
+    let is_strict = matches!(problem.goal.op, RelOp::Gt | RelOp::Lt);
+    let target = match problem.goal.op {
+        RelOp::Ge | RelOp::Gt => raw,
+        RelOp::Le | RelOp::Lt => raw.neg(),
+        _ => return None,
+    };
+    if target.num_terms() > 64 || target.degree() > 6 {
+        return None;
+    }
+    let mut even_terms = std::collections::BTreeMap::new();
+    let mut odd_terms = std::collections::BTreeMap::new();
+    for (m, c) in target.terms() {
+        if m.degree() % 2 == 0 {
+            even_terms.insert(m.clone(), c.clone());
+        } else {
+            odd_terms.insert(m.clone(), c.clone());
+        }
+    }
+    if even_terms.is_empty() || odd_terms.is_empty() {
+        return None;
+    }
+    let even_p = Poly::from_terms(even_terms);
+    let odd_p = Poly::from_terms(odd_terms);
+
+    for (a_poly, b_poly) in [(&even_p, &odd_p.neg()), (&odd_p, &even_p.neg())] {
+        let mut probe = CertBuilder::new(limits);
+        probe.seed_assumptions(problem);
+        let a_expr = a_poly.to_expr();
+        let b_expr = b_poly.to_expr();
+        if probe.prove_nonneg(&a_expr).is_none() || probe.prove_nonneg(&b_expr).is_none() {
+            continue;
+        }
+        let a_sq = a_poly.mul(a_poly, limits).ok()?;
+        let b_sq = b_poly.mul(b_poly, limits).ok()?;
+        let sq_prob = Problem {
+            variables: problem.variables.clone(),
+            assumptions: problem.assumptions.clone(),
+            goal: Relation {
+                lhs: a_sq.to_expr(),
+                op: if is_strict { RelOp::Gt } else { RelOp::Ge },
+                rhs: b_sq.to_expr(),
+            },
+        };
+        let SolveOutcome::Proved(sq_cert) = strategy.solve(&sq_prob, config) else {
+            continue;
+        };
+        if !sq_cert.radical_lifts.is_empty()
+            || sq_cert.homogenization.is_some()
+            || sq_cert.case_split.is_some()
+            || !sq_cert.denom_guards.is_empty()
+        {
+            continue;
+        }
+        if sq_prob.check_proof(&sq_cert, limits).is_err() {
+            continue;
+        }
+        let mut builder = CertBuilder::new(limits);
+        builder.seed_assumptions(problem);
+        let lhs_nn = builder.prove_nonneg(&a_expr)?;
+        let rhs_nn = builder.prove_nonneg(&b_expr)?;
+        let offset = builder.steps.len();
+        for r in &sq_cert.steps {
+            builder.push_step(proof::relocate::shift_rule(r, offset));
+        }
+        let sq_diff = offset + sq_cert.conclusion;
+        let diff_step = builder.push_step(L0Rule::NonNegSquareDiff {
+            lhs_nonneg: lhs_nn,
+            rhs_nonneg: rhs_nn,
+            sq_diff,
+        });
+        let concl = builder.push_step(L0Rule::PolyIdentity {
+            target: target.to_expr(),
+            base: Some(diff_step),
+            ideal_terms: vec![],
+        });
+        let cert = builder.finish(concl);
+        if problem.check_proof(&cert, limits).is_ok() {
+            return Some(cert);
+        }
+    }
+    None
 }
 
 fn assemble_square_lift_cert(
@@ -2225,6 +2339,7 @@ pub(crate) fn step_compose_square_lift(
         max_sos_degree: 4,
         max_sos_vars: 4,
         max_multistep_depth: 0,
+        ..Default::default()
     };
     lift_case_split_cert(problem, child_cert, limits, &|leaf_prob, leaf_cert| {
         assemble_square_lift_cert(
@@ -2352,12 +2467,16 @@ pub fn prove_recip_cuberoot_via_holder(
         limits,
     ) {
         c
+    } else if let Some(c) = crate::sparse_sos::prove_via_symmetry_sos(&reduced_prob, limits) {
+        c
+    } else if let Some(c) = crate::sparse_sos::prove_via_chordal_sos(&reduced_prob, limits) {
+        c
     } else if let SolveOutcome::Proved(c) = strategy.solve(&reduced_prob, config) {
         c
     } else {
         return None;
     };
-    if !reduced_cert.radical_lifts.is_empty() {
+    if !reduced_cert.radical_lifts.is_empty() || reduced_cert.homogenization.is_some() {
         return None;
     }
     lift_case_split_cert(problem, &reduced_cert, limits, &|leaf_prob, leaf_cert| {
@@ -2381,9 +2500,12 @@ fn assemble_recip_cuberoot_leaf(
     let k = terms.len();
     let mut builder = CertBuilder::new(limits);
     builder.seed_assumptions(problem);
-    if !builder.guard_all_denominators(&problem.goal.lhs)
-        || !builder.guard_all_denominators(&problem.goal.rhs)
-    {
+    let other_side = match problem.goal.op {
+        RelOp::Ge => &problem.goal.rhs,
+        RelOp::Le => &problem.goal.lhs,
+        _ => return None,
+    };
+    if !builder.guard_all_denominators(other_side) {
         return None;
     }
     let mut t_vars: Vec<String> = Vec::with_capacity(k);

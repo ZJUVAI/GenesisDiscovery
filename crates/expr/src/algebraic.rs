@@ -269,6 +269,61 @@ impl Algebraic {
         }
         None
     }
+
+    /// Evaluate a closed constant algebraic expression into an exact `Algebraic` number.
+    /// Returns `None` on free variables, division by zero, negative radicands, or budget exhaustion.
+    pub fn from_constant_expr(e: &crate::Expr) -> Option<Self> {
+        use crate::Expr;
+        use num_traits::ToPrimitive;
+        match e {
+            Expr::Num(q) => Self::rational(q.clone()),
+            Expr::Var(_) => None,
+            Expr::Neg(a) => Self::from_constant_expr(a)?.neg(),
+            Expr::Add(a, b) => Self::from_constant_expr(a)?.add(&Self::from_constant_expr(b)?),
+            Expr::Sub(a, b) => Self::from_constant_expr(a)?.sub(&Self::from_constant_expr(b)?),
+            Expr::Mul(a, b) => Self::from_constant_expr(a)?.mul(&Self::from_constant_expr(b)?),
+            Expr::Div(a, b) => Self::from_constant_expr(a)?.div(&Self::from_constant_expr(b)?),
+            Expr::Call(name, args) => match (name.as_str(), args.as_slice()) {
+                ("sqrt", [x]) => Self::from_constant_expr(x)?.root(2),
+                ("square", [x]) => {
+                    let a = Self::from_constant_expr(x)?;
+                    a.mul(&a)
+                }
+                ("root", [x, Expr::Num(k)]) if k.is_integer() => {
+                    let deg = k.to_integer().to_usize()?;
+                    if !(2..=8).contains(&deg) {
+                        return None;
+                    }
+                    Self::from_constant_expr(x)?.root(deg)
+                }
+                _ => None,
+            },
+            Expr::Pow(base, exp) => {
+                let Expr::Num(r) = exp.as_ref() else {
+                    return None;
+                };
+                let num = r.numer().to_i32()?;
+                let den = r.denom().to_usize()?;
+                if den == 0 || den > 8 || num.abs() > 8 {
+                    return None;
+                }
+                let b = Self::from_constant_expr(base)?;
+                let rooted = if den == 1 { b } else { b.root(den)? };
+                if num == 0 {
+                    // Reject 0^0.
+                    if rooted.sign()? == Ordering::Equal {
+                        return None;
+                    }
+                    return Self::rational(Q::one());
+                }
+                let mut acc = Self::rational(Q::one())?;
+                for _ in 0..num.unsigned_abs() {
+                    acc = acc.mul(&rooted)?;
+                }
+                if num < 0 { acc.reciprocal() } else { Some(acc) }
+            }
+        }
+    }
 }
 fn shift(v: &P, p: &[Q], stride: usize, groups: usize) -> P {
     let mut out = vec![Q::zero(); v.len()];

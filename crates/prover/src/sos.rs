@@ -12,22 +12,21 @@ use expr::{Expr, Monomial, Poly, PolyLimits, RelOp};
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{One, Signed, ToPrimitive, Zero};
-use proof::relocate::shift_rule;
 use std::collections::{BTreeMap, BTreeSet};
 use verify::{Homogenization, L0Rule, Problem, ProofCert, verify_proof};
 
 type SosBlocks = Vec<(Option<usize>, Vec<(BigRational, Poly)>)>;
 
 #[derive(Clone)]
-struct WeightBlock {
-    poly: Poly,
+pub(crate) struct WeightBlock {
+    pub(crate) poly: Poly,
     /// `None` means weight `1`; `Some(step_id)` is a verified `Ge`/`Gt` step for `poly`.
-    step_id: Option<usize>,
-    basis: Vec<Monomial>,
+    pub(crate) step_id: Option<usize>,
+    pub(crate) basis: Vec<Monomial>,
 }
 
 /// Generate all monomials in `vars` with total degree in `min_deg..=max_deg`.
-fn gen_monomials(vars: &[String], min_deg: u32, max_deg: u32) -> Vec<Monomial> {
+pub(crate) fn gen_monomials(vars: &[String], min_deg: u32, max_deg: u32) -> Vec<Monomial> {
     let mut out = Vec::new();
     let mut cur = vec![0u32; vars.len()];
     fn rec(
@@ -139,7 +138,7 @@ fn rational_ldlt_polys(
 
 /// Pivoted exact rational LDL^T decomposition of a symmetric matrix `q` (n x n).
 /// Handles zero eigenvalues on the PSD boundary natively without square roots.
-fn rational_ldlt(
+pub(crate) fn rational_ldlt(
     q: &[Vec<BigRational>],
     basis: &[Monomial],
     limits: PolyLimits,
@@ -357,7 +356,7 @@ fn homogenize_with_homog_eq(
 /// pivoted rational LDL^T, returning `(weighted_sos_terms, eq_multipliers)` where
 /// `target == sum_k w_k * (sum_r d_{kr} l_{kr}^2) + sum_e h_e * eq_e`.
 #[allow(clippy::type_complexity)]
-fn solve_weighted_sos(
+pub(crate) fn solve_weighted_sos(
     target: &Poly,
     sos_deg: u32,
     weights: &[WeightBlock],
@@ -799,7 +798,7 @@ fn solve_weighted_sos_unscaled(
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn extract_exact_rational_sos(
+pub(crate) fn extract_exact_rational_sos(
     target: &Poly,
     weights: &[WeightBlock],
     eq_constraints: &[(Poly, usize)],
@@ -2603,7 +2602,7 @@ fn build_weight_blocks(
 }
 
 /// Emit L0 DAG steps for a solved weighted SOS decomposition, returning the step ID for `boosted >= 0` (or `> 0`).
-fn emit_sos_steps(
+pub(crate) fn emit_sos_steps(
     cert_steps: &mut Vec<L0Rule>,
     boosted: &Poly,
     sos_blocks: SosBlocks,
@@ -2708,6 +2707,7 @@ pub fn prove_inequality_sos(
         max_sos_vars,
         limits,
         true,
+        true,
     )
 }
 
@@ -2727,7 +2727,33 @@ pub fn prove_inequality_sos_no_homog(
         max_sos_vars,
         limits,
         false,
+        true,
     )
+}
+
+/// Depth-1 bounded helper for `proof::DomainObligation` escalation.
+/// Disables homogenization, case splitting, and nested escalation.
+pub(crate) fn prove_domain_obligation(
+    obligation: &proof::DomainObligation,
+    budget: &mut usize,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    if *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    let prob = &obligation.problem;
+    if prob.variables.len() > 4 {
+        return None;
+    }
+    if !matches!(prob.goal.op, RelOp::Gt | RelOp::Ge) || prob.goal.rhs != Expr::int(0) {
+        return None;
+    }
+    let gp = Poly::from_expr(&prob.goal.lhs, limits).ok()?;
+    if gp.degree() > 4 || gp.num_terms() > 64 {
+        return None;
+    }
+    prove_inequality_sos_inner(prob, 1, 4, 4, limits, false, false)
 }
 
 fn prove_inequality_sos_inner(
@@ -2737,6 +2763,7 @@ fn prove_inequality_sos_inner(
     max_sos_vars: usize,
     limits: PolyLimits,
     allow_homog: bool,
+    allow_escalation: bool,
 ) -> Option<ProofCert> {
     if !matches!(
         problem.goal.op,
@@ -2748,7 +2775,12 @@ fn prove_inequality_sos_inner(
         return None;
     }
 
-    let (mut builder, lifted_lhs, lifted_rhs) = proof::lift_roots(problem, limits, true)?;
+    let mut guard_budget = if allow_escalation { 8usize } else { 0usize };
+    let mut guard_helper = |obligation: &proof::DomainObligation| {
+        prove_domain_obligation(obligation, &mut guard_budget, limits)
+    };
+    let (mut builder, lifted_lhs, lifted_rhs) =
+        proof::lift_roots_with(problem, limits, true, &mut guard_helper)?;
     let lifted_any_radical = !builder.radical_lifts.is_empty();
     let mut all_vars = problem.variables.clone();
     all_vars.extend(builder.radical_lifts.iter().map(|r| r.var.clone()));
@@ -2761,47 +2793,10 @@ fn prove_inequality_sos_inner(
         return None;
     }
 
-    // Guard all denominators strictly (`Q > 0` or `Q < 0`).
-    // If a polynomial denominator (e.g., `b^2 - 2*b + 3` or `1 - x*y` under `x+y+z=1`) fails
-    // structural `prove_pos`, try a fast 1-level recursive SOS proof of `Q > 0`!
-    for side in [&lifted_lhs, &lifted_rhs] {
-        for d in side.denominators() {
-            if builder.prove_pos(&d).is_none()
-                && !d.has_radicals()
-                && d.denominators().is_empty()
-                && let Ok(dp) = Poly::from_expr(&d, limits)
-                && dp.degree() <= 3
-                && !problem.goal.lhs.denominators().is_empty()
-                && problem.goal.op != RelOp::Eq
-            {
-                let d_prob = Problem {
-                    variables: problem.variables.clone(),
-                    assumptions: problem.assumptions.clone(),
-                    goal: expr::Relation {
-                        lhs: d.clone(),
-                        op: RelOp::Gt,
-                        rhs: Expr::int(0),
-                    },
-                };
-                if let Some(d_cert) = prove_inequality_sos(&d_prob, 1, 4, max_sos_vars, limits)
-                    && d_cert.homogenization.is_none()
-                    && d_cert.radical_lifts.is_empty()
-                    && d_cert.case_split.is_none()
-                {
-                    let off = builder.steps.len();
-                    for r in &d_cert.steps {
-                        builder.push_step(shift_rule(r, off));
-                    }
-                    let d_step = d_cert.conclusion + off;
-                    builder.pos_steps.insert(dp.clone(), d_step);
-                    builder.nonneg_steps.insert(dp.clone(), d_step);
-                    builder.nz_steps.insert(dp, d_step);
-                    builder.denom_guards.push((d.clone(), d_step));
-                }
-            }
-        }
-    }
-    if !builder.guard_all_denominators(&lifted_lhs) || !builder.guard_all_denominators(&lifted_rhs)
+    // Guard all syntactic denominators strictly (`Q > 0` or `Q < 0`), escalating polynomial
+    // denominators to depth-1 bounded SOS when structural/linear rules cannot establish `Q != 0`.
+    if !builder.guard_all_denominators_with(problem, &lifted_lhs, &mut guard_helper)
+        || !builder.guard_all_denominators_with(problem, &lifted_rhs, &mut guard_helper)
     {
         crate::diagnostics::record(|e| e.missing_guard += 1);
         return None;
@@ -2809,13 +2804,16 @@ fn prove_inequality_sos_inner(
 
     let (n1, d1) = Poly::rational_from_expr(&lifted_lhs, limits).ok()?;
     let (n2, d2) = Poly::rational_from_expr(&lifted_rhs, limits).ok()?;
+    // Flip target only when the denominator product is proved negative; expanded products of
+    // individually-positive syntactic denominators stay positive and are re-verified by `verify`.
+    let negative_denom = builder.negative_product(&d1, &d2).unwrap_or(false);
     let lhs_cleared = n1.mul(&d2, limits).ok()?;
     let rhs_cleared = n2.mul(&d1, limits).ok()?;
     let raw_diff = lhs_cleared.sub(&rhs_cleared, limits).ok()?;
-    let target_poly = match problem.goal.op {
-        RelOp::Ge | RelOp::Gt => raw_diff,
-        RelOp::Le | RelOp::Lt => raw_diff.neg(),
-        _ => return None,
+    let target_poly = if matches!(problem.goal.op, RelOp::Le | RelOp::Lt) ^ negative_denom {
+        raw_diff.neg()
+    } else {
+        raw_diff
     };
 
     if target_poly.is_zero() && matches!(problem.goal.op, RelOp::Ge | RelOp::Le) {

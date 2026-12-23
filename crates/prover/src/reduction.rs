@@ -112,8 +112,14 @@ pub fn prove_reduced(p: &Problem, cfg: &ProverConfig, lim: PolyLimits) -> Option
     if g.op == RelOp::Eq && !roots {
         return None;
     }
-    let (mut b, l, r) = proof::lift_roots(p, lim, true)?;
-    if !b.guard_all_denominators(&l) || !b.guard_all_denominators(&r) {
+    let mut guard_budget = 8usize;
+    let mut guard_helper = |obligation: &proof::DomainObligation| {
+        sos::prove_domain_obligation(obligation, &mut guard_budget, lim)
+    };
+    let (mut b, l, r) = proof::lift_roots_with(p, lim, true, &mut guard_helper)?;
+    if !b.guard_all_denominators_with(p, &l, &mut guard_helper)
+        || !b.guard_all_denominators_with(p, &r, &mut guard_helper)
+    {
         return None;
     }
     let (a, d) = Poly::rational_from_expr(&l, lim).ok()?;
@@ -130,7 +136,7 @@ pub fn prove_reduced(p: &Problem, cfg: &ProverConfig, lim: PolyLimits) -> Option
         return None;
     }
     if roots {
-        b.bound_constant_roots()?;
+        b.bound_constant_roots_for(Some(&target))?;
     }
     let strict = matches!(g.op, RelOp::Lt | RelOp::Gt | RelOp::Ne);
     let mut reduced = target.clone();

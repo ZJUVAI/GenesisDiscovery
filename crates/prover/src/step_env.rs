@@ -1072,6 +1072,7 @@ fn prove_cyclic_terms_bridge_cert(
             max_sos_degree: 4,
             max_sos_vars: 4,
             max_multistep_depth: 0,
+            ..Default::default()
         }
     } else {
         ProverConfig {
@@ -1080,6 +1081,7 @@ fn prove_cyclic_terms_bridge_cert(
             max_sos_degree: 6,
             max_sos_vars: 6,
             max_multistep_depth: 0,
+            ..Default::default()
         }
     };
 
@@ -1423,6 +1425,63 @@ fn build_ravi_subgoal(
         },
         maps,
     ))
+}
+
+/// Pure-L0 Ravi substitution tactic for `BaselineStrategy`.
+/// Triggers only on 3-variable problems with at least two triangle inequalities
+/// (`a+b > c` or `>=`), converts the child certificate back onto original variables
+/// via `replay_ravi_cert`, and independently verifies against `problem`.
+pub(crate) fn prove_via_ravi_subst(
+    problem: &Problem,
+    strategy: &dyn Strategy,
+    config: &ProverConfig,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    if problem.variables.len() != 3 || problem.variables == ["rx", "ry", "rz"] {
+        return None;
+    }
+    let (child, maps) = build_ravi_subgoal(problem, limits).ok()?;
+    let halved = maps
+        .iter()
+        .filter(|m| matches!(m, RaviAssumpMap::Halved(..)))
+        .count();
+    if halved < 2 {
+        return None;
+    }
+    let SolveOutcome::Proved(child_cert) = strategy.solve(&child, config) else {
+        return None;
+    };
+    let (va, vb, vc) = (
+        &problem.variables[0],
+        &problem.variables[1],
+        &problem.variables[2],
+    );
+    let two = Expr::int(2);
+    let mut inv = BTreeMap::new();
+    inv.insert(
+        "rx".to_string(),
+        Expr::mk_div(
+            Expr::mk_sub(Expr::mk_add(Expr::var(vb), Expr::var(vc)), Expr::var(va)),
+            two.clone(),
+        ),
+    );
+    inv.insert(
+        "ry".to_string(),
+        Expr::mk_div(
+            Expr::mk_sub(Expr::mk_add(Expr::var(vc), Expr::var(va)), Expr::var(vb)),
+            two.clone(),
+        ),
+    );
+    inv.insert(
+        "rz".to_string(),
+        Expr::mk_div(
+            Expr::mk_sub(Expr::mk_add(Expr::var(va), Expr::var(vb)), Expr::var(vc)),
+            two,
+        ),
+    );
+    let cert = replay_ravi_cert(problem, &child_cert, &inv, &maps);
+    problem.check_proof(&cert, limits).ok()?;
+    Some(cert)
 }
 
 fn replay_ravi_cert(
@@ -2782,6 +2841,7 @@ fn try_direct_bound_action(
         max_sos_degree: max_deg,
         max_sos_vars: max_vars,
         max_multistep_depth: 0,
+        ..Default::default()
     };
     let strat: &dyn Strategy = if minimal_leaf {
         &crate::MinimalLeafStrategy
@@ -3021,6 +3081,7 @@ pub fn handle_step_request(req: StepRequest) -> StepResponse {
                     max_sos_degree,
                     max_sos_vars: 6,
                     max_multistep_depth,
+                    ..Default::default()
                 };
                 return match BaselineStrategy.solve(&prob, &cfg) {
                     SolveOutcome::Proved(cert) => {
@@ -3179,6 +3240,7 @@ pub fn handle_step_request(req: StepRequest) -> StepResponse {
                         max_sos_degree: 4,
                         max_sos_vars: 4,
                         max_multistep_depth: 0,
+                        ..Default::default()
                     }
                 } else {
                     ProverConfig {
@@ -3187,6 +3249,7 @@ pub fn handle_step_request(req: StepRequest) -> StepResponse {
                         max_sos_degree: 6,
                         max_sos_vars: 5,
                         max_multistep_depth: 0,
+                        ..Default::default()
                     }
                 };
                 let outcome = if minimal_leaf {
@@ -3259,6 +3322,7 @@ pub fn handle_step_request(req: StepRequest) -> StepResponse {
                         max_sos_degree: 4,
                         max_sos_vars: 4,
                         max_multistep_depth: 0,
+                        ..Default::default()
                     }
                 } else {
                     ProverConfig {
@@ -3267,6 +3331,7 @@ pub fn handle_step_request(req: StepRequest) -> StepResponse {
                         max_sos_degree: 6,
                         max_sos_vars: 5,
                         max_multistep_depth: 0,
+                        ..Default::default()
                     }
                 };
                 for (idx, sp) in sub_probs.iter().enumerate() {

@@ -437,6 +437,7 @@ fn minimal_cfg() -> ProverConfig {
         max_sos_degree: 4,
         max_sos_vars: 4,
         max_multistep_depth: 0,
+        ..Default::default()
     }
 }
 
@@ -447,6 +448,7 @@ fn baseline_audit_cfg() -> ProverConfig {
         max_sos_degree: 6,
         max_sos_vars: 4,
         max_multistep_depth: 1,
+        ..Default::default()
     }
 }
 

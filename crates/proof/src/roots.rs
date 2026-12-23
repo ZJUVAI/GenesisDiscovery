@@ -1,15 +1,27 @@
 //! Shared polynomial lowering for equalities and SOS. Keep the original
 //! statement for replay. Each new variable needs a domain proof.
-use crate::CertBuilder;
+use crate::{CertBuilder, DomainObligation, Sign};
 use expr::{Expr, Poly, PolyLimits, RelOp};
 use std::collections::BTreeSet;
-use verify::{L0Rule, Problem, RadicalLift};
+use verify::{L0Rule, Problem, ProofCert, RadicalLift};
 
 pub fn lift_roots(
     problem: &Problem,
     limits: PolyLimits,
     include_assumptions: bool,
 ) -> Option<(CertBuilder, Expr, Expr)> {
+    lift_roots_with(problem, limits, include_assumptions, &mut |_| None)
+}
+
+pub fn lift_roots_with<F>(
+    problem: &Problem,
+    limits: PolyLimits,
+    include_assumptions: bool,
+    helper: &mut F,
+) -> Option<(CertBuilder, Expr, Expr)>
+where
+    F: FnMut(&DomainObligation) -> Option<ProofCert>,
+{
     let mut builder = CertBuilder::new(limits);
     builder.seed_assumptions(problem);
 
@@ -52,7 +64,7 @@ pub fn lift_roots(
             continue;
         }
         // Guard denominators inside `rad` (e.g., `sqrt((a^2+b^2)/2)` or `sqrt(a/b)`).
-        if !builder.guard_all_denominators(&rad) {
+        if !builder.guard_all_denominators_with(problem, &rad, helper) {
             return None;
         }
         let (rad_n, rad_d) = Poly::rational_from_expr(&rad, limits).ok()?;
@@ -62,12 +74,16 @@ pub fn lift_roots(
             (rad_n, rad_d)
         };
         let rad_n_expr = rad_n.to_expr();
-        let (nonneg_step, is_strict_pos) =
-            if let Some(ps) = builder.sign(&rad_n_expr, crate::Sign::Positive) {
-                (ps, true)
-            } else {
-                (builder.sign(&rad_n_expr, crate::Sign::Nonnegative)?, false)
-            };
+        let (nonneg_step, is_strict_pos) = if let Some(ps) =
+            builder.resolve_sign_with(problem, &rad_n_expr, Sign::Positive, helper)
+        {
+            (ps, true)
+        } else {
+            (
+                builder.resolve_sign_with(problem, &rad_n_expr, Sign::Nonnegative, helper)?,
+                false,
+            )
+        };
         let fresh_var = loop {
             let v = format!("__r{lift_idx}");
             lift_idx += 1;

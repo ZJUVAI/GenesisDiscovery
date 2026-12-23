@@ -6,12 +6,86 @@
 
 use crate::counterexample::{find_counterexample, snap_rational};
 use crate::strategy::{BoundOutcome, ProverConfig, RelationOutcome, SolveOutcome, Strategy};
-use expr::{Expr, RelOp, Relation};
+use expr::{Algebraic, Expr, RelOp, Relation};
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{Signed, ToPrimitive, Zero};
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use verify::{EvidenceLevel, Problem};
+
+/// Verify that `pt` is an exact admissible equality witness for `problem.goal.lhs == cand`:
+/// every assumption (including strict inequalities) holds, every syntactic denominator of
+/// `problem.goal.lhs` is nonzero at `pt`, and `lhs(pt) == cand` via exact rational or
+/// `expr::Algebraic` comparison.
+fn is_exact_equality_witness(
+    problem: &Problem,
+    cand: &Expr,
+    pt: &BTreeMap<String, BigRational>,
+) -> bool {
+    let sub: BTreeMap<String, Expr> = pt
+        .iter()
+        .map(|(k, v)| (k.clone(), Expr::Num(v.clone())))
+        .collect();
+    for a in &problem.assumptions {
+        let al = a.lhs.substitute(&sub);
+        let ar = a.rhs.substitute(&sub);
+        let ord = if let (Ok(lv), Ok(rv)) = (
+            al.eval_rational(&BTreeMap::new()),
+            ar.eval_rational(&BTreeMap::new()),
+        ) {
+            lv.cmp(&rv)
+        } else if let (Some(la), Some(ra)) = (
+            Algebraic::from_constant_expr(&al),
+            Algebraic::from_constant_expr(&ar),
+        ) {
+            let Some(o) = la.compare(&ra) else {
+                return false;
+            };
+            o
+        } else {
+            return false;
+        };
+        let ok = match a.op {
+            RelOp::Eq => ord == Ordering::Equal,
+            RelOp::Ge => ord != Ordering::Less,
+            RelOp::Gt => ord == Ordering::Greater,
+            RelOp::Le => ord != Ordering::Greater,
+            RelOp::Lt => ord == Ordering::Less,
+            RelOp::Ne => ord != Ordering::Equal,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    for d in problem.goal.lhs.denominators() {
+        let ds = d.substitute(&sub);
+        let nz = if let Ok(v) = ds.eval_rational(&BTreeMap::new()) {
+            !v.is_zero()
+        } else if let Some(da) = Algebraic::from_constant_expr(&ds) {
+            da.sign().is_some_and(|o| o != Ordering::Equal)
+        } else {
+            false
+        };
+        if !nz {
+            return false;
+        }
+    }
+    let lhs_at_pt = problem.goal.lhs.substitute(&sub);
+    if let (Ok(lv), Ok(cv)) = (
+        lhs_at_pt.eval_rational(&BTreeMap::new()),
+        cand.eval_rational(&BTreeMap::new()),
+    ) {
+        return lv == cv;
+    }
+    if let (Some(la), Some(ca)) = (
+        Algebraic::from_constant_expr(&lhs_at_pt),
+        Algebraic::from_constant_expr(cand),
+    ) {
+        return la.compare(&ca) == Some(Ordering::Equal);
+    }
+    false
+}
 
 struct Rng(u64);
 impl Rng {
@@ -402,6 +476,9 @@ fn snap_algebraic_constants(v: f64) -> Vec<Expr> {
     if !v.is_finite() {
         return vec![];
     }
+    if v.abs() < 2e-6 {
+        return vec![Expr::int(0)];
+    }
     // 1. Clean rational first (keep denom <= 100 before `sqrt`/`cbrt` so irrationals like `1/sqrt(3)`
     // are never snapped to convergents like `2131/3691`; larger denoms like `256/3125` are checked after radicals!).
     if let Some(snapped) = snap_rational(v, 100)
@@ -595,7 +672,16 @@ pub fn solve_bound(
         if !val.is_finite() {
             return;
         }
-        if let Some(existing) = cands.iter_mut().find(|(_, ev, _)| (*ev - val).abs() < 1e-7) {
+        if let Some(existing) = cands.iter_mut().find(|(ex, ev, _)| {
+            if let (Some(a), Some(b)) = (
+                Algebraic::from_constant_expr(ex),
+                Algebraic::from_constant_expr(&expr),
+            ) && let Some(ord) = a.compare(&b)
+            {
+                return ord == Ordering::Equal;
+            }
+            (*ev - val).abs() < 1e-7
+        }) {
             // Prefer witness-backed or rational candidate if same numerical value.
             if existing.2.is_none() && witness.is_some() {
                 existing.2 = witness;
@@ -705,10 +791,12 @@ pub fn solve_bound(
             },
         };
         if let Some(cert) = checked_proof(strategy, &inst_problem, config) {
+            let verified_witness =
+                witness.filter(|pt| is_exact_equality_witness(problem, &cand_expr, pt));
             return BoundOutcome {
                 constant: Some(cand_expr),
                 proof: Some(cert),
-                witness,
+                witness: verified_witness,
                 evidence: EvidenceLevel::Proved,
                 reason: None,
             };
@@ -774,7 +862,16 @@ pub fn propose_bound_candidates(problem: &Problem) -> Vec<String> {
         if !val.is_finite() {
             return;
         }
-        if let Some(existing) = cands.iter_mut().find(|(_, ev, _)| (*ev - val).abs() < 1e-7) {
+        if let Some(existing) = cands.iter_mut().find(|(ex, ev, _)| {
+            if let (Some(a), Some(b)) = (
+                Algebraic::from_constant_expr(ex),
+                Algebraic::from_constant_expr(&expr),
+            ) && let Some(ord) = a.compare(&b)
+            {
+                return ord == Ordering::Equal;
+            }
+            (*ev - val).abs() < 1e-7
+        }) {
             if !existing.2 && has_witness {
                 existing.2 = true;
             }

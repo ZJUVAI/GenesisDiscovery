@@ -132,6 +132,11 @@ impl Poly {
         &self.terms
     }
 
+    pub fn from_terms(mut terms: BTreeMap<Monomial, BigRational>) -> Self {
+        terms.retain(|_, c| !c.is_zero());
+        Self { terms }
+    }
+
     pub fn is_zero(&self) -> bool {
         self.terms.is_empty()
     }

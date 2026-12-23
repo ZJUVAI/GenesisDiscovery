@@ -635,6 +635,19 @@ pub fn replay_solutions(solution_path: &Path) -> Result<(usize, usize), String> 
             },
         };
 
+        if let Some(witness) = &rec.witness {
+            let values = witness
+                .iter()
+                .map(|(k, v)| {
+                    v.parse::<num_rational::BigRational>()
+                        .map(|q| (k.clone(), q))
+                        .map_err(|_| format!("{}: invalid witness", rec.id))
+                })
+                .collect::<Result<BTreeMap<_, _>, _>>()?;
+            if rec.task != TaskKind::Bound || !verify::verify_attainment(&problem, &values) {
+                return Err(format!("{}: invalid attainment", rec.id));
+            }
+        }
         let ok = match rec.evidence {
             EvidenceLevel::Proved => {
                 !rec.proofs.is_empty()

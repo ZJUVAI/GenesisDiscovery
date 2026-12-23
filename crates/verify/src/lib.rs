@@ -7,6 +7,7 @@ pub mod checker;
 pub mod model;
 pub mod pcf;
 
+pub use checker::{DomainViolationCert, verify_attainment, verify_domain_violation};
 pub use checker::{VerifyError, verify_counterexample, verify_proof};
 pub use model::{
     CaseSplitCert, CounterexampleCert, EvidenceLevel, Homogenization, L0Rule, Problem, ProofCert,

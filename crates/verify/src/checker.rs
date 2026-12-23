@@ -1006,3 +1006,70 @@ pub fn verify_counterexample(
     }
     Ok(())
 }
+
+/// A domain violation is separate from a false, defined relation.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DomainViolationCert {
+    pub assignment: BTreeMap<String, BigRational>,
+    pub requirement: expr::Requirement,
+}
+
+fn point_holds(r: &Relation, values: &BTreeMap<String, BigRational>) -> bool {
+    use std::cmp::Ordering::*;
+    let cmp = match (r.lhs.eval_rational(values), r.rhs.eval_rational(values)) {
+        (Ok(a), Ok(b)) => a.cmp(&b),
+        _ => {
+            let env = values
+                .iter()
+                .map(|(k, v)| (k.clone(), Expr::Num(v.clone())))
+                .collect();
+            let exact = |e: &Expr| expr::Algebraic::from_constant_expr(&e.substitute(&env));
+            let Some(order) = exact(&r.lhs).and_then(|a| a.compare(&exact(&r.rhs)?)) else {
+                return false;
+            };
+            order
+        }
+    };
+    match r.op {
+        RelOp::Eq => cmp == Equal,
+        RelOp::Ne => cmp != Equal,
+        RelOp::Ge => cmp != Less,
+        RelOp::Le => cmp != Greater,
+        RelOp::Gt => cmp == Greater,
+        RelOp::Lt => cmp == Less,
+    }
+}
+
+fn admissible(p: &Problem, values: &BTreeMap<String, BigRational>) -> bool {
+    validate_variables(p).is_ok()
+        && values.len() == p.variables.len()
+        && p.variables.iter().all(|k| values.contains_key(k))
+        && p.assumptions.iter().all(|r| point_holds(r, values))
+}
+
+pub fn verify_domain_violation(p: &Problem, c: &DomainViolationCert) -> bool {
+    use expr::Requirement::*;
+    admissible(p, &c.assignment)
+        && [&p.goal.lhs, &p.goal.rhs]
+            .iter()
+            .any(|e| e.requirements().contains(&c.requirement))
+        && match &c.requirement {
+            Nonzero(e) => e.eval_rational(&c.assignment).is_ok_and(|v| v.is_zero()),
+            Nonnegative(e) => e
+                .eval_rational(&c.assignment)
+                .is_ok_and(|v| v.is_negative()),
+        }
+}
+
+/// The caller must also check the bound proof against this same concrete problem.
+pub fn verify_attainment(p: &Problem, values: &BTreeMap<String, BigRational>) -> bool {
+    matches!(p.goal.op, RelOp::Ge | RelOp::Le | RelOp::Eq)
+        && admissible(p, values)
+        && point_holds(
+            &Relation {
+                op: RelOp::Eq,
+                ..p.goal.clone()
+            },
+            values,
+        )
+}

@@ -16,6 +16,12 @@ struct Input {
     task: Option<String>,
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let planner_only = match std::env::args().nth(1).as_deref() {
+        Some("--planner-only") => true,
+        None => false,
+        _ => return Err("usage: trace_search [--planner-only]".into()),
+    };
+    let options = prover::planner::Options::from_env();
     for line in io::stdin().lock().lines() {
         let row: Input = serde_json::from_str(&line?)?;
         if !matches!(
@@ -33,6 +39,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .collect::<Result<_, _>>()?,
             goal: parse_relation(&row.goal)?,
         };
+        if planner_only {
+            let start = std::time::Instant::now();
+            let (cert, stats) = prover::planner::prove(&p, &ProverConfig::default(), &options);
+            let elapsed = start.elapsed().as_micros();
+            if let Some(c) = &cert {
+                p.check_proof(c, PolyLimits::default())?;
+            }
+            println!(
+                "{}",
+                json!({"id":row.id,"stats":stats,"elapsed_us":elapsed,
+                "evidence":if cert.is_some(){"proved"}else{"unknown"}})
+            );
+            continue;
+        }
         let (out, trace) = BaselineStrategy.solve_traced(&p, &ProverConfig::default());
         let mut reason = None;
         match &out {
@@ -49,9 +69,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|t| {
                 let e = t.sos_events;
                 json!({"tactic":t.tactic,"elapsed_us":t.elapsed.as_micros(),"accepted":t.accepted,
-                "rejected_candidate":t.rejected_candidate,"sos":{"size_limit":e.size_limit,
-                "missing_guard":e.missing_guard,"numerical_failure":e.numerical_failure,
-                "exact_reconstruction_failure":e.exact_reconstruction_failure}})
+                "rejected_candidate":t.rejected_candidate,"sos":e})
             })
             .collect();
         println!(

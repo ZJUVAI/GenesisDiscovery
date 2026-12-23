@@ -33,6 +33,7 @@ backend provides equality saturation and Datalog rules.
 ```text
 crates/
   expr/      # Safe AST (no eval), parser, canonical printing, BigRational, rational intervals, sparse polynomials
+  algebra/   # Exact linear algebra, polynomial reduction, Newton support and Bernstein coefficients
   proof/     # Certificate construction, root lifting, index relocation and exact elimination
   egraph/    # Native egglog integration, equality and order rules, proof compatibility exports
   verify/    # 100% pure-Rust minimal trusted L0 DAG certificate & counterexample verifier
@@ -43,9 +44,16 @@ ai/          # Optional neuro-symbolic search harness and vLLM client over StepE
 benchmarks/  # Unified JSONL suites (Suites 0-6, 5,000 items); local *_solution.jsonl.gz are git-ignored
 ```
 
-## Verified Benchmark Results (5,000 Items)
+## V5 benchmark
 
-All 5,000 items are globally deduplicated across suites with zero parse errors and zero
+The [V5 results](PLAN.md#4-v5-proof-engine) cover 5,000 inputs. The engine proved
+3,496 statements, disproved 377 and left 1,127 unknown. All 3,873 certificates
+passed independent replay. The 40-thread baseline gained 60 proofs with no losses.
+The 42 verified domain violations remain in the unknown group.
+
+## Archived V4 Benchmark Results (5,000 Items)
+
+All 5,000 input records passed validation with zero parse errors and zero
 interval-probe failures. Every solved item below carries a locally generated certificate in
 `benchmarks/*_solution.jsonl.gz` (git-ignored) that passes 100% independent replay through
 `crates/verify` with **0 false proofs** (`--timeout 60`, 32 threads).
@@ -93,6 +101,25 @@ can still require a proof outside the algebraic rules.
 each child under its own assumptions and replays the result on the parent.
 `Problem::check_proof` returns a read-only pair of statement and certificate.
 The same interface is available for `PcfGoal`. Check certificates again after loading.
+
+### V5 fallback and diagnostics
+
+The planner tries bounded algebraic reductions after the main portfolio. It shares
+polynomial views within a problem and checks each composed proof against the parent.
+The trusted kernel still accepts only the original proof rules.
+
+Suite rows include search counters, certificate size, bound attainment and optional
+domain evidence. A row with reason `undefined_at_witness` has a point that satisfies
+the assumptions and makes a required operation undefined. Its evidence stays
+`unknown`. Run `audit_unknown` to check each such point against the source JSONL.
+For proved bounds, `attained: false` means that no exact witness was saved.
+
+Use `V5_DISABLE=all` for the legacy search and repair schedule. To test one feature,
+set the variable to a comma-separated list of `planner`, `exact`, `boxes`, `ideal`,
+`newton`, `roots`, `scale`, `multiplier`, `split`, `bridge`, `transform` or `repair`.
+Domain and certificate checks stay active. The `trace_search --planner-only` example
+reads proof goals from standard input and prints JSONL search statistics.
+See [the V5 plan](PLAN.md#4-v5-proof-engine) for comparison and ablation commands.
 
 ## Quick Start
 

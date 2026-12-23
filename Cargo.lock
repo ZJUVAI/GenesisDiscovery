@@ -18,6 +18,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "algebra"
+version = "0.1.0"
+dependencies = [
+ "expr",
+ "num-rational",
+ "num-traits",
+]
+
+[[package]]
 name = "allocator-api2"
 version = "0.2.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1600,6 +1609,7 @@ dependencies = [
 name = "prover"
 version = "0.1.0"
 dependencies = [
+ "algebra",
  "clarabel",
  "expr",
  "num-bigint",

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 expr.workspace = true
+algebra.workspace = true
 proof.workspace = true
 verify.workspace = true
 clarabel.workspace = true

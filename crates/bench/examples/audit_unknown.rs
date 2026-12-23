@@ -18,6 +18,8 @@ struct Row {
     id: String,
     evidence: String,
     task: String,
+    reason: Option<String>,
+    domain_violation: Option<verify::DomainViolationCert>,
 }
 
 fn stage(p: &Problem, task: &str, forms: &Forms) -> &'static str {
@@ -71,6 +73,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let inputs = PathBuf::from(args.next().ok_or("missing input directory")?);
     let results = PathBuf::from(args.next().ok_or("missing results directory")?);
     let mut real_rows = 0usize;
+    let mut domain_replayed = 0usize;
     let mut counts = BTreeMap::new();
     let mut features = BTreeMap::new();
     let mut cases = BTreeMap::new();
@@ -100,6 +103,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let s: Statement = serde_json::from_str(line)?;
             let row = rows.remove(&s.id).ok_or("missing result")?;
             real_rows += 1;
+            if (row.reason.as_deref() == Some("undefined_at_witness"))
+                != row.domain_violation.is_some()
+                || (row.domain_violation.is_some() && row.evidence != "unknown")
+            {
+                return Err(format!("{}: inconsistent domain evidence", s.id).into());
+            }
             if row.evidence != "unknown" {
                 continue;
             }
@@ -112,6 +121,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .collect::<Result<_, _>>()?,
                 goal: parse_relation(&s.goal)?,
             };
+            if let Some(c) = row.domain_violation {
+                if !verify::verify_domain_violation(&p, &c) {
+                    return Err(format!("{}: invalid domain evidence", s.id).into());
+                }
+                domain_replayed += 1;
+            }
             let mut forms = Forms::default();
             let mut denominator = false;
             for r in p.assumptions.iter().chain([&p.goal]) {
@@ -157,7 +172,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "{}",
         serde_json::to_string_pretty(
-            &serde_json::json!({"total":cases.len(),"features":features,"stages":counts,"cases":cases})
+            &serde_json::json!({"total":cases.len(),"domain_replayed":domain_replayed,"features":features,"stages":counts,"cases":cases})
         )?
     );
     Ok(())

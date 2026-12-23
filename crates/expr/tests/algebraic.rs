@@ -59,3 +59,29 @@ fn mixed_degree_isolating_intervals_contain_the_right_root() -> Result<(), &'sta
     assert!(Algebraic::isolate(p, q(1), q(2)).is_none());
     Ok(())
 }
+
+#[test]
+fn scalar_pool_shares_syntax_without_canceling_undefined_terms()
+-> Result<(), Box<dyn std::error::Error>> {
+    use expr::{ExpressionPool, PolyLimits, Shape};
+    let mut pool = ExpressionPool::new(PolyLimits::default());
+    let e = expr::parse("(x+y)*(x+y)")?;
+    let a = pool
+        .polynomial(&e, Shape::Scalar)
+        .ok()
+        .flatten()
+        .ok_or("first")?;
+    let b = pool
+        .polynomial(&e, Shape::Scalar)
+        .ok()
+        .flatten()
+        .ok_or("second")?;
+    assert!(std::sync::Arc::ptr_eq(&a, &b));
+    assert_eq!(pool.unique_nodes(), 4);
+    assert!(pool.polynomial(&e, Shape::Matrix(2, 2)).is_err());
+    assert!(
+        pool.polynomial(&expr::parse("x/x")?, Shape::Scalar)
+            .is_ok_and(|v| v.is_none())
+    );
+    Ok(())
+}

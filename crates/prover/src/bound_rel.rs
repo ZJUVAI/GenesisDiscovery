@@ -675,6 +675,50 @@ fn checked_proof(
     Some(cert)
 }
 
+/// Search only after the bound is proved. A failed probe says nothing about sharpness.
+fn attainment_grid(p: &Problem) -> Option<BTreeMap<String, BigRational>> {
+    let n = p.variables.len();
+    if n == 0 || n > 6 {
+        return None;
+    }
+    let values = [
+        (0, 1),
+        (1, 1),
+        (-1, 1),
+        (1, 2),
+        (2, 1),
+        (1, 3),
+        (3, 1),
+        (1, 4),
+        (-2, 1),
+        (1, 5),
+    ];
+    for (a, b) in values {
+        for exceptional in 0..=n {
+            if crate::search::deadline_exceeded() {
+                return None;
+            }
+            let pt = p
+                .variables
+                .iter()
+                .enumerate()
+                .map(|(i, x)| {
+                    let v = if i == exceptional {
+                        BigRational::from_integer(1.into())
+                    } else {
+                        BigRational::new(a.into(), b.into())
+                    };
+                    (x.clone(), v)
+                })
+                .collect();
+            if verify::verify_attainment(p, &pt) {
+                return Some(pt);
+            }
+        }
+    }
+    None
+}
+
 /// Solve a `bound` discovery problem where `goal` has unknown symbol `C` on the RHS
 /// (e.g., `a/(b+c) + b/(c+a) + c/(a+b) >= C`).
 pub fn solve_bound(
@@ -858,8 +902,12 @@ pub fn solve_bound(
             },
         };
         if let Some(cert) = checked_proof(strategy, &inst_problem, config) {
-            let verified_witness =
-                witness.filter(|pt| is_exact_equality_witness(problem, &cand_expr, pt));
+            let verified_witness = witness
+                .filter(|pt| {
+                    is_exact_equality_witness(problem, &cand_expr, pt)
+                        && verify::verify_attainment(&inst_problem, pt)
+                })
+                .or_else(|| attainment_grid(&inst_problem));
             return BoundOutcome {
                 constant: Some(cand_expr),
                 proof: Some(cert),

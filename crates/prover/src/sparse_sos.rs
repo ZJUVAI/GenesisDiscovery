@@ -34,7 +34,7 @@ const MAX_TOTAL_GRAM_ENTRIES: usize = 50_000;
 
 /// Lower a real inequality problem to its cleared polynomial target and seeded `CertBuilder`
 /// without homogenization, using depth-1 domain guard escalation.
-fn lower_poly_target(
+pub(crate) fn lower_poly_target(
     problem: &Problem,
     limits: PolyLimits,
 ) -> Option<(CertBuilder, Poly, Vec<String>, bool)> {
@@ -88,7 +88,10 @@ fn lower_poly_target(
 }
 
 /// Build the unique symmetric rational Gram matrix for a degree-2 polynomial over `basis = [1, x_1, ..., x_n]`.
-fn quadratic_gram_matrix(target: &Poly, basis: &[Monomial]) -> Option<Vec<Vec<BigRational>>> {
+pub(crate) fn quadratic_gram_matrix(
+    target: &Poly,
+    basis: &[Monomial],
+) -> Option<Vec<Vec<BigRational>>> {
     let m = basis.len();
     let half = BigRational::new(1.into(), 2.into());
     let mut q = vec![vec![BigRational::zero(); m]; m];

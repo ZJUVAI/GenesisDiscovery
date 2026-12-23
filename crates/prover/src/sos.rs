@@ -15,6 +15,57 @@ use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::collections::{BTreeMap, BTreeSet};
 use verify::{Homogenization, L0Rule, Problem, ProofCert, verify_proof};
 
+/// A backend returns untrusted primal coordinates. All exact repair is shared.
+pub trait SdpBackend {
+    fn solve(
+        &self,
+        p: &CscMatrix<f64>,
+        q: &[f64],
+        a: &CscMatrix<f64>,
+        b: &[f64],
+        cones: &[SupportedConeT<f64>],
+        settings: DefaultSettings<f64>,
+    ) -> Option<Vec<f64>>;
+}
+pub struct Clarabel;
+impl SdpBackend for Clarabel {
+    fn solve(
+        &self,
+        p: &CscMatrix<f64>,
+        q: &[f64],
+        a: &CscMatrix<f64>,
+        b: &[f64],
+        cones: &[SupportedConeT<f64>],
+        settings: DefaultSettings<f64>,
+    ) -> Option<Vec<f64>> {
+        let mut solver = DefaultSolver::new(p, q, a, b, cones, settings).ok()?;
+        solver.solve();
+        if !matches!(
+            solver.solution.status,
+            SolverStatus::Solved | SolverStatus::AlmostSolved
+        ) {
+            crate::diagnostics::record(|e| e.numerical_failure += 1);
+            return None;
+        }
+        crate::diagnostics::record(|e| e.numerical_success += 1);
+        Some(solver.solution.x)
+    }
+}
+
+fn repair_modes(sol: &[f64], facial: bool) -> impl Iterator<Item = i64> {
+    let defaults: &[i64] = if facial {
+        &[120, 1000, 10000]
+    } else {
+        &[-8, -12, -16, 120, 2520, 10000]
+    };
+    let extra = sol.len() <= 96 && crate::planner::Options::from_env().enabled("repair");
+    defaults.iter().copied().chain(
+        [-20, -24, 65536]
+            .into_iter()
+            .take(if extra { 3 } else { 0 }),
+    )
+}
+
 type SosBlocks = Vec<(Option<usize>, Vec<(BigRational, Poly)>)>;
 
 #[derive(Clone)]
@@ -60,81 +111,7 @@ pub(crate) fn gen_monomials(vars: &[String], min_deg: u32, max_deg: u32) -> Vec<
     out
 }
 
-/// Pivoted exact rational LDL^T decomposition of a symmetric matrix `q` (n x n)
-/// with respect to an arbitrary polynomial basis `basis`.
-fn rational_ldlt_polys(
-    q: &[Vec<BigRational>],
-    basis: &[Poly],
-    limits: PolyLimits,
-) -> Option<Vec<(BigRational, Poly)>> {
-    let n = q.len();
-    let mut a: Vec<Vec<BigRational>> = q.to_vec();
-    let mut perm: Vec<usize> = (0..n).collect();
-    let mut terms = Vec::new();
-
-    for k in 0..n {
-        let mut pivot = k;
-        let mut best = a[k][k].clone();
-        for (i, row) in a.iter().enumerate().skip(k + 1) {
-            if row[i] > best {
-                best = row[i].clone();
-                pivot = i;
-            }
-        }
-        if best.is_negative() {
-            return None;
-        }
-        if pivot != k {
-            a.swap(k, pivot);
-            for row in &mut a {
-                row.swap(k, pivot);
-            }
-            perm.swap(k, pivot);
-        }
-        let d = a[k][k].clone();
-        if d.numer().bits() > 2048 || d.denom().bits() > 2048 {
-            return None;
-        }
-        if d.is_zero() {
-            for entry in a[k].iter().skip(k + 1) {
-                if !entry.is_zero() {
-                    return None;
-                }
-            }
-            continue;
-        }
-        let mut l_poly = basis[perm[k]].clone();
-        let mut col_ratios: Vec<BigRational> = vec![BigRational::zero(); n];
-        for j in (k + 1)..n {
-            if !a[k][j].is_zero() {
-                let r = &a[k][j] / &d;
-                col_ratios[j] = r.clone();
-                l_poly = l_poly.add(&basis[perm[j]].scale(&r), limits).ok()?;
-            }
-        }
-        terms.push((d.clone(), l_poly));
-        for i in (k + 1)..n {
-            if col_ratios[i].is_zero() {
-                continue;
-            }
-            let a_ki = a[k][i].clone();
-            for j in i..n {
-                if col_ratios[j].is_zero() {
-                    continue;
-                }
-                let delta = &a_ki * &col_ratios[j];
-                a[i][j] -= &delta;
-                if a[i][j].numer().bits() > 2048 || a[i][j].denom().bits() > 2048 {
-                    return None;
-                }
-                if i != j {
-                    a[j][i] = a[i][j].clone();
-                }
-            }
-        }
-    }
-    Some(terms)
-}
+use algebra::rational_ldlt_polys;
 
 /// Pivoted exact rational LDL^T decomposition of a symmetric matrix `q` (n x n).
 /// Handles zero eigenvalues on the PSD boundary natively without square roots.
@@ -769,21 +746,11 @@ fn solve_weighted_sos_unscaled(
         tol_feas: 1e-9,
         ..Default::default()
     };
-    let mut solver = DefaultSolver::new(&p_mat, &q_vec, &a_mat, &b, &cones, settings).ok()?;
-    solver.solve();
-    if !matches!(
-        solver.solution.status,
-        SolverStatus::Solved | SolverStatus::AlmostSolved
-    ) {
-        crate::diagnostics::record(|e| e.numerical_failure += 1);
-        return None;
-    }
-
-    let sol = &solver.solution.x;
+    let sol = &Clarabel.solve(&p_mat, &q_vec, &a_mat, &b, &cones, settings)?;
     // Try clean dyadic (power-of-2) snapping first so all Gram entries share a single
     // denominator `2^k` (eliminating prime-factor explosion in exact rational LDL^T!),
     // then fall back to continued-fraction `snap_rational`.
-    for max_denom in [-8i64, -12, -16, 120, 2_520, 10_000] {
+    for max_denom in repair_modes(sol, false) {
         if let Some(res) = extract_exact_rational_sos(
             target,
             weights,
@@ -1408,21 +1375,11 @@ fn solve_weighted_sos_facial(
         tol_feas: 1e-9,
         ..Default::default()
     };
-    let mut solver = DefaultSolver::new(&p_mat, &q_vec, &a_mat, &b, &cones, settings).ok()?;
-    solver.solve();
-    if !matches!(
-        solver.solution.status,
-        SolverStatus::Solved | SolverStatus::AlmostSolved
-    ) {
-        crate::diagnostics::record(|e| e.numerical_failure += 1);
-        return None;
-    }
-
-    let sol = &solver.solution.x;
+    let sol = &Clarabel.solve(&p_mat, &q_vec, &a_mat, &b, &cones, settings)?;
     // Try clean dyadic (power-of-2) snapping first so all Gram entries share a single
     // denominator `2^k` (eliminating prime-factor explosion in exact rational LDL^T!),
     // then fall back to continued-fraction `snap_rational`.
-    for max_denom in [-8i64, -12, -16, 120, 2_520, 10_000] {
+    for max_denom in repair_modes(sol, false) {
         if let Some(res) = extract_exact_rational_sos_facial(
             target,
             weights,
@@ -1684,56 +1641,7 @@ fn eval_poly_at_pt(p: &Poly, vars: &[String], pt: &[BigRational]) -> BigRational
     sum
 }
 
-/// Compute an exact rational basis for the right nullspace `{v : M * v = 0}` via RREF.
-fn rational_nullspace_basis(
-    mut mat: Vec<Vec<BigRational>>,
-    n_cols: usize,
-) -> Vec<Vec<BigRational>> {
-    let n_rows = mat.len();
-    let mut pivot_cols: Vec<(usize, usize)> = Vec::new();
-    let mut row = 0usize;
-    for col in 0..n_cols {
-        if row >= n_rows {
-            break;
-        }
-        let Some(piv) = (row..n_rows).find(|&r| !mat[r][col].is_zero()) else {
-            continue;
-        };
-        mat.swap(row, piv);
-        let pv = mat[row][col].clone();
-        for cell in mat[row].iter_mut().take(n_cols).skip(col) {
-            *cell = &*cell / &pv;
-        }
-        for r in 0..n_rows {
-            if r != row && !mat[r][col].is_zero() {
-                let factor = mat[r][col].clone();
-                for c in col..n_cols {
-                    let sub = &factor * &mat[row][c];
-                    mat[r][c] -= sub;
-                }
-            }
-        }
-        pivot_cols.push((row, col));
-        row += 1;
-    }
-
-    let pivot_set: BTreeSet<usize> = pivot_cols.iter().map(|&(_, c)| c).collect();
-    let mut basis = Vec::new();
-    for fc in 0..n_cols {
-        if pivot_set.contains(&fc) {
-            continue;
-        }
-        let mut v = vec![BigRational::zero(); n_cols];
-        v[fc] = BigRational::one();
-        for &(pr, pc) in &pivot_cols {
-            if !mat[pr][fc].is_zero() {
-                v[pc] = -mat[pr][fc].clone();
-            }
-        }
-        basis.push(v);
-    }
-    basis
-}
+use algebra::rational_nullspace_basis;
 
 /// Multi-point Exact Rational Facial Reduction at exact rational boundary/pair-symmetric zeros.
 #[allow(clippy::type_complexity)]
@@ -2034,7 +1942,7 @@ fn solve_weighted_sos_facial_at_points(
                         .collect()
                 })
                 .collect();
-            let null_vecs = rational_nullspace_basis(mat, wb.basis.len());
+            let null_vecs = rational_nullspace_basis(mat, wb.basis.len())?;
             if null_vecs.len() < wb.basis.len() {
                 any_reduced = true;
             }
@@ -2211,18 +2119,8 @@ fn solve_weighted_sos_facial_at_points(
         tol_feas: 1e-9,
         ..Default::default()
     };
-    let mut solver = DefaultSolver::new(&p_mat, &q_obj, &a_mat, &full_b, &cones, settings).ok()?;
-    solver.solve();
-    if !matches!(
-        solver.solution.status,
-        SolverStatus::Solved | SolverStatus::AlmostSolved
-    ) {
-        crate::diagnostics::record(|e| e.numerical_failure += 1);
-        return None;
-    }
-
-    let sol = &solver.solution.x;
-    for max_denom in [120i64, 1000, 10000] {
+    let sol = &Clarabel.solve(&p_mat, &q_obj, &a_mat, &full_b, &cones, settings)?;
+    for max_denom in repair_modes(sol, true) {
         let mut r_mats: Vec<Vec<Vec<BigRational>>> = Vec::with_capacity(weights.len());
         let mut snap_ok = true;
         for &(offset, rm) in &block_offsets {

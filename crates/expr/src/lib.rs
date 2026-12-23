@@ -4,11 +4,15 @@
 mod algebraic;
 pub use algebraic::Algebraic;
 pub mod ast;
+mod domain;
+pub use domain::Requirement;
 mod forms;
 pub use forms::Forms;
 pub mod interval;
 pub mod parser;
 pub mod poly;
+mod pool;
+pub use pool::{ExpressionPool, Shape};
 
 pub use ast::{EvalError, Expr};
 pub use interval::{Interval, IntervalError};

@@ -333,3 +333,37 @@ pub fn find_counterexample(problem: &Problem, max_samples: usize) -> Option<Coun
     }
     None
 }
+
+/// Probe a small exact grid. A point is diagnostic only.
+pub fn domain_violation(p: &verify::Problem) -> Option<verify::DomainViolationCert> {
+    let mut requirements = p.goal.lhs.requirements();
+    requirements.extend(p.goal.rhs.requirements());
+    if requirements.is_empty() {
+        return None;
+    }
+    for seed in 0..(3usize.saturating_pow(p.variables.len() as u32).min(27)) {
+        let mut code = seed;
+        let assignment = p
+            .variables
+            .iter()
+            .map(|name| {
+                let v = [0, 1, -1][code % 3];
+                code /= 3;
+                (
+                    name.clone(),
+                    num_rational::BigRational::from_integer(v.into()),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        for requirement in &requirements {
+            let cert = verify::DomainViolationCert {
+                assignment: assignment.clone(),
+                requirement: requirement.clone(),
+            };
+            if verify::verify_domain_violation(p, &cert) {
+                return Some(cert);
+            }
+        }
+    }
+    None
+}

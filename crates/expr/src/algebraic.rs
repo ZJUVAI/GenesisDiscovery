@@ -304,7 +304,7 @@ impl Algebraic {
                 };
                 let num = r.numer().to_i32()?;
                 let den = r.denom().to_usize()?;
-                if den == 0 || den > 8 || num.abs() > 8 {
+                if den == 0 || den > 8 || num.unsigned_abs() > 8 {
                     return None;
                 }
                 let b = Self::from_constant_expr(base)?;

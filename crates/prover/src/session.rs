@@ -92,7 +92,7 @@ impl SearchSession {
             self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return SolveOutcome::Proved(cert);
         }
-        let out = crate::search::search(self, p, config, false, trace);
+        let out = crate::search::search(self, p, config, false, false, trace);
         if let SolveOutcome::Proved(c) = &out
             && let Ok(v) = p.check_proof(c, PolyLimits::default())
             && let Ok(mut f) = self.facts.lock()

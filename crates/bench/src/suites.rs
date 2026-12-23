@@ -21,6 +21,8 @@ struct Summary {
     evidence: BTreeMap<String, usize>,
     false_proofs: usize,
     replayed: usize,
+    domain_violations: usize,
+    attained_bounds: usize,
 }
 
 impl Summary {
@@ -107,14 +109,48 @@ fn real(path: &Path, out: Option<&Path>, threads: usize, timeout: u64) -> Result
             timeout,
             ..Default::default()
         };
+        let events = std::sync::Mutex::new(BTreeMap::new());
         let rows = runner::run_benchmark(&items, threads, |item| {
-            runner::solve_with_strategy_config(item, &prover::BaselineStrategy, &cfg)
+            let before = prover::diagnostics::snapshot();
+            let row = runner::solve_with_strategy_config(item, &prover::BaselineStrategy, &cfg);
+            let counts = before.elapsed();
+            events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(row.id.clone(), counts);
+            row
         })?;
         for r in &rows {
             summary.record(r.evidence, r.false_proof);
         }
+        let events = events.into_inner().map_err(|_| "diagnostic lock failed")?;
+        let mut domains = BTreeMap::new();
+        for (item, row) in items.iter().zip(&rows) {
+            if row.evidence == verify::EvidenceLevel::Unknown
+                && matches!(
+                    item.task,
+                    crate::schema::TaskKind::Prove
+                        | crate::schema::TaskKind::Disprove
+                        | crate::schema::TaskKind::Equiv
+                )
+                && let Some(c) = prover::counterexample::domain_violation(&item.to_problem()?)
+            {
+                domains.insert(row.id.as_str(), c);
+            }
+        }
+        summary.domain_violations = domains.len();
+        summary.attained_bounds = rows
+            .iter()
+            .filter(|r| {
+                r.solution.as_ref().is_some_and(|s| {
+                    s.task == crate::schema::TaskKind::Bound && s.witness.is_some()
+                })
+            })
+            .count();
         write_rows(dir,path,rows.iter().map(|r|serde_json::json!({
-            "id":r.id, "task":r.task, "evidence":r.evidence, "reason":r.reason,
+            "id":r.id, "task":r.task, "evidence":r.evidence, "reason":if domains.contains_key(r.id.as_str()){Some("undefined_at_witness")}else{r.reason.as_deref()},
+            "events":events.get(&r.id),"domain_violation":domains.get(r.id.as_str()),"certificate_steps":r.cert_steps,
+            "attained":r.solution.as_ref().filter(|s|s.task==crate::schema::TaskKind::Bound).map(|s|s.witness.is_some()),
             "elapsed_ms":r.elapsed_ms, "power":powers.get(r.id.as_str()),
             "interval_probe":!summary.probe_failures.contains_key(&r.id), "false_proof":r.false_proof,
         })))?;

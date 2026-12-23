@@ -29,6 +29,7 @@ Archives: Python v1 constants engine on `legacy-python-2026-12` (`b68a60f`); pre
 ```text
 crates/
   expr/      # Safe AST (no eval), parser, BigRational, rational intervals, algebraic numbers, sparse polynomials
+  algebra/   # Untrusted exact matrix and polynomial algorithms for proof search
   proof/     # Certificate builder, root lifting, index relocation, exact linear/order/ideal elimination
   egraph/    # Optional egglog 3.0.0 bridge, demand-gated L0 rules, proof compatibility exports
   verify/    # 100% pure-Rust minimal L0 DAG & PCF verifier, VerifiedProof bindings
@@ -43,7 +44,7 @@ results/     # Scoreboards, audits, and traces (git-ignored)
 
 ---
 
-## 2. Current Verified Status (Benchmark v4: 3,812 / 5,000)
+## 2. Archived V4 Results (3,812 / 5,000)
 
 All 5,000 items pass syntax and interval-probe validation with zero errors. All 3,812 local
 certificates (`benchmarks/*_solution.jsonl.gz`, git-ignored) pass 100% independent replay in
@@ -74,7 +75,89 @@ certificates (`benchmarks/*_solution.jsonl.gz`, git-ignored) pass 100% independe
 
 ---
 
-## 4. Future Tracks
+## 4. V5 proof engine
+
+The final run on 5,000 inputs took 522.314 seconds with 40 workers and a cooperative
+60-second budget. All 3,873 certificates passed replay. No false proofs or regressions
+were detected. The last two complete runs solved the same items.
+
+| Suite | Proved | Disproved | Unknown | Added proofs |
+| --- | ---: | ---: | ---: | ---: |
+| 0 | 0 | 295 | 5 | 0 |
+| 1 | 300 | 0 | 0 | 0 |
+| 2 | 1,370 | 0 | 480 | 14 |
+| 3 | 320 | 80 | 0 | 0 |
+| 4 | 619 | 2 | 179 | 0 |
+| 5 | 599 | 0 | 201 | 45 |
+| 6 | 288 | 0 | 262 | 1 |
+| Total | 3,496 | 377 | 1,127 | 60 |
+
+The solved fraction is 77.46%. The targets of 80% overall and 60% on Suite 6
+remain open. Of 197 proved bounds, 167 have verified equality witnesses.
+All 42 domain diagnostics passed independent replay against the original inputs.
+Five are from Suite 0, 36 from Suite 2 and one from Suite 4.
+
+V5 preserves the original portfolio. The baseline strategy calls the bounded planner when
+the portfolio leaves a non-strict inequality open. The minimal leaf strategy does not use
+the planner. The discovery crate and the benchmark inputs remain unchanged.
+
+| Component | Implemented behavior | Current limit |
+| --- | --- | --- |
+| Expressions | Share syntax nodes and polynomial views within a search. Keep original domain conditions. | Scalar lowering only. Other shapes return an error. |
+| Domain | Replay a rational assignment that violates a necessary domain condition. | Probe at most 27 grid points. Absence of a witness gives no domain guarantee. |
+| Algebra | Exact division, GCD, square factors, rank, nullspace, rational and real algebraic LDL decomposition. | General algebraic matrix results are search candidates. Proofs still need L0 reconstruction. |
+| Nonnegativity | Complete squares with lifted roots, compare nonnegative sides, cancel strictly positive factors, and use Bernstein coefficients on rational boxes. | The box basis has at most 256 terms. Each closed branch must replay. |
+| SOS | Use a shared numerical backend interface, bounded extra rational repair attempts, projected Newton support and a reduced Gram basis under equalities. | The Newton filter uses axis and pair projections. The quotient method uses explicit equality multipliers. |
+| Planning | Try checked reductions, substitutions, bounds, case splits and leaf proofs with a shared budget. | Default depth 4, width 8 and 128 states. The verifier limits nested case splits to 6. |
+| Bounds | Check stored equality witnesses during solution replay and probe a rational grid after proof. | A bound without a witness has no certified attainment. Limit sequences are deferred. |
+
+All successful transformations must produce a certificate for the original problem.
+The verifier has no dependency on the algebra crate or the SDP backend. A domain
+violation keeps the evidence level `unknown`. It never counts as a counterexample.
+
+### Reproduction
+
+Use a separate output directory for each run. Keep OpenBLAS and OpenMP at one thread.
+
+```sh
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+cargo build --release -p bench --bin bench --example audit_unknown --example trace_search
+target/release/bench suites benchmarks --threads 40 --timeout 60 --out-dir results/v5/verified
+target/release/examples/audit_unknown benchmarks results/v5/verified > results/v5/verified-audit.json
+python3 tools/compare_runs.py results/review-2f41435-173828 results/v5/verified
+python3 tools/ablate_planner.py results/review-2f41435-173828/audit.json
+```
+
+The comparison needs the local baseline rows. It checks the suite, item ID, task,
+evidence counts and replay totals. Use the same input revision for both runs.
+The ablation script runs the planner alone on the baseline's open proof tasks.
+It then disables one feature at a time on the successful subset. The subsets overlap.
+
+### Controlled checks
+
+The 40-thread V4 baseline on revision `2f41435` produced 3,436 proofs, 377 disproofs
+and 1,187 unknown results. The current verifier replayed all 3,813 saved results.
+This baseline differs by one proof from the older 32-thread archive above.
+
+The isolated planner proved 54 of 1,003 previously open `prove` tasks. The original
+portfolio and outer bound and relation selection were inactive in this test.
+Of those 54 proofs, 42 failed without box reasoning, 24 failed without splitting,
+four failed without radical comparison and three failed without positive multipliers.
+The three multiplier cases are equivalent forms of the Motzkin polynomial.
+
+On the 60 newly proved inputs of the second full run, the original portfolio with
+extra SOS repair proved four. The portfolio with the planner and original SOS
+repair proved 56. These sets were disjoint. With both changes disabled all 60
+remained unknown. The paired tests measure only the gains in this run.
+
+### Remaining work
+
+Track performance on independent problem families. Quantify the effect of each new
+reduction before removing a legacy strategy. Extend the certificate path for arbitrary
+algebraic pivots, full real-root sign partitions and proofs of unattained bounds.
+Keep discovery work outside the V5 proof engine.
+
+## 5. Deferred tracks
 
 - **L1 Lemma Closed-Loop Reuse**: Inject read-only replayed `library/l1_lemmas.jsonl` into `prover` (without `prover -> discover` dependency), retrieve by structure, instantiate, and inline L0 certificates.
 - **Beyond Fixed-Arity Algebra**: Formal L0 rules and negative tests for symbolic exponents, transcendental functions ($\exp, \ln, \sin$), and arbitrary-dimension quantifiers.

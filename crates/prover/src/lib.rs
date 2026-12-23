@@ -29,6 +29,8 @@ pub use pcf::{DiscoveredPcf, PcfDiscoveryBudget, PcfSolveOutcome, discover_pcfs,
 pub use step_env::{StepAction, StepProblem, StepRequest, StepResponse, handle_step_request};
 pub use strategy::{BoundOutcome, ProverConfig, RelationOutcome, SolveOutcome, Strategy};
 
+mod exact;
+pub mod planner;
 pub mod reduction;
 pub mod search;
 pub mod session;

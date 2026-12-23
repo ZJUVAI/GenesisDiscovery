@@ -231,7 +231,7 @@ fn structural_sign(problem: &Problem, limits: PolyLimits) -> Option<ProofCert> {
 
 fn fixed_power<const MINIMAL: bool>(s: &Search<'_>) -> Option<ProofCert> {
     let reduced = s.problem.fixed_power_goal()?;
-    match search(s.strategy, &reduced, s.config, MINIMAL, None) {
+    match search(s.strategy, &reduced, s.config, MINIMAL, false, None) {
         SolveOutcome::Proved(cert) => Some(cert),
         _ => None,
     }
@@ -242,6 +242,7 @@ pub(crate) fn search(
     problem: &Problem,
     config: &ProverConfig,
     minimal: bool,
+    root: bool,
     mut trace: Option<&mut Vec<Attempt>>,
 ) -> SolveOutcome {
     let limits = PolyLimits::default();
@@ -356,7 +357,10 @@ pub(crate) fn search(
         return attempt(&tactic!(prove_equality_cert, direct))
             .unwrap_or_else(|| unknown("equality_not_proved"));
     }
-    if let Some(out) = PORTFOLIO.iter().find_map(attempt) {
+    if let Some(out) = PORTFOLIO.iter().find_map(&mut attempt) {
+        return out;
+    }
+    if root && let Some(out) = attempt(&tactic!(crate::planner::fallback, configured)) {
         return out;
     }
     if deadline_exceeded() {
@@ -378,8 +382,14 @@ impl BaselineStrategy {
         config: &ProverConfig,
     ) -> (SolveOutcome, Vec<Attempt>) {
         let mut trace = Vec::new();
-        let result =
-            crate::session::SearchSession::default().run(problem, config, Some(&mut trace));
+        let result = search(
+            &crate::session::SearchSession::default(),
+            problem,
+            config,
+            false,
+            true,
+            Some(&mut trace),
+        );
         (result, trace)
     }
 }
@@ -394,6 +404,7 @@ impl Strategy for BaselineStrategy {
             problem,
             config,
             false,
+            true,
             None,
         )
     }
@@ -403,7 +414,7 @@ impl Strategy for MinimalLeafStrategy {
         "minimal_l0_leaf"
     }
     fn solve(&self, problem: &Problem, config: &ProverConfig) -> SolveOutcome {
-        search(self, problem, config, true, None)
+        search(self, problem, config, true, false, None)
     }
 }
 

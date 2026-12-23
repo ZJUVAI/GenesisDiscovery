@@ -168,7 +168,7 @@ fn main() -> ExitCode {
         Commands::Replay { solution_file } => match runner::replay_solutions(&solution_file) {
             Ok((passed, total)) => {
                 println!(
-                    "Replayed {passed}/{total} solutions in {} (100% verified by L0 kernel)",
+                    "Replayed {passed}/{total} solutions in {} (100% independently verified)",
                     solution_file.display()
                 );
                 ExitCode::SUCCESS

@@ -714,38 +714,7 @@ fn extract_div_kth_root(e: &Expr) -> Option<(Expr, Expr, u32)> {
     }
 }
 
-#[allow(dead_code)]
-fn extract_div_sqrt(e: &Expr) -> Option<(Expr, Expr)> {
-    match e {
-        Expr::Div(num, den) if !num.has_radicals() => {
-            if let Expr::Call(name, args) = den.as_ref()
-                && name == "sqrt"
-                && args.len() == 1
-                && !args[0].has_radicals()
-            {
-                return Some((num.as_ref().clone(), args[0].clone()));
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
-fn flatten_add(e: &Expr, out: &mut Vec<Expr>) {
-    match e {
-        Expr::Add(a, b) => {
-            flatten_add(a, out);
-            flatten_add(b, out);
-        }
-        Expr::Mul(a, b) if a.eval_rational(&BTreeMap::new()).is_ok_and(|c| c.is_one()) => {
-            flatten_add(b, out);
-        }
-        Expr::Mul(a, b) if b.eval_rational(&BTreeMap::new()).is_ok_and(|c| c.is_one()) => {
-            flatten_add(a, out);
-        }
-        _ => out.push(e.clone()),
-    }
-}
+use crate::terms::flatten_add;
 
 fn extract_pos_coeff_sqrt(e: &Expr) -> Option<(BigRational, Expr)> {
     match e {

@@ -1,0 +1,8 @@
+{
+  "map": {
+    "parameter":"n", "domain":"Nat",
+    "body":{"Div":[{"Num":[[1,[1]],[1,[1]]]},{"Var":"n"}]}
+  },
+  "at":"PositiveInfinity",
+  "target":{"Finite":{"Num":[[0,[]],[1,[1]]]}}
+}

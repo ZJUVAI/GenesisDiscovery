@@ -72,6 +72,8 @@ pub struct SolutionRecord {
     pub predicted: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub proofs: Vec<ProofCert>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition: Option<verify::partition::Partition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub counterexamples: Vec<CounterexampleCert>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

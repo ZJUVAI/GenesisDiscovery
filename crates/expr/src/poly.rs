@@ -27,6 +27,8 @@ impl Default for PolyLimits {
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum PolyError {
+    #[error("power exceeds the coefficient size limit")]
+    PowerLimitExceeded,
     #[error("polynomial degree {0} exceeds limit {1}")]
     DegreeLimitExceeded(u32, u32),
     #[error("monomial count {0} exceeds limit {1}")]
@@ -85,7 +87,10 @@ impl Monomial {
         let mut acc = BigRational::one();
         for (v, &e) in &self.0 {
             let val = env.get(v)?;
-            acc *= val.pow(e as i32);
+            if !crate::ast::power_fits(val, e) {
+                return None;
+            }
+            acc *= val.pow(i32::try_from(e).ok()?);
         }
         Some(acc)
     }
@@ -255,6 +260,9 @@ impl Poly {
                 target_deg,
                 limits.max_degree,
             ));
+        }
+        if self.terms.values().any(|q| !crate::ast::power_fits(q, exp)) {
+            return Err(PolyError::PowerLimitExceeded);
         }
         let mut result = Self::one();
         let mut base = self.clone();

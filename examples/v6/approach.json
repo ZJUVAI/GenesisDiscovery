@@ -1,0 +1,7 @@
+{
+  "Approach": {
+    "epsilon": "eps",
+    "values": {"x":{"Div":[{"Var":"eps"},{"Num":[[1,[2]],[1,[1]]]}]}},
+    "strict": true
+  }
+}

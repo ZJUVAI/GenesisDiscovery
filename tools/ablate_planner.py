@@ -32,7 +32,7 @@ def measure(args):
             [args.binary, "--planner-only"],
             input="".join(json.dumps(row) + "\n" for row in rows),
             text=True, stdout=subprocess.PIPE, check=True,
-            env=dict(os.environ, V5_DISABLE=mode, RAYON_NUM_THREADS="1",
+            env=dict(os.environ, V6_DISABLE=mode, RAYON_NUM_THREADS="1",
                      OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1"),
         )
         output = list(map(json.loads, process.stdout.splitlines()))

@@ -67,3 +67,17 @@ impl PcfGoal {
         })
     }
 }
+
+impl logic::Certificate {
+    /// Bind the verified proof to the expected statement for scoped reuse.
+    pub fn checked<'a>(
+        &'a self,
+        statement: &'a expr::logic::Statement,
+    ) -> Option<Checked<'a, expr::logic::Statement, Self>> {
+        self.check(statement)?;
+        Some(Checked {
+            goal: statement,
+            certificate: self,
+        })
+    }
+}

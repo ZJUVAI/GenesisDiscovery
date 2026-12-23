@@ -15,10 +15,9 @@
 
 use crate::sos::{
     WeightBlock, emit_sos_steps, extract_exact_rational_sos, gen_monomials,
-    prove_domain_obligation, rational_ldlt, solve_weighted_sos,
+    prove_domain_obligation, rational_ldlt, solve_sdp, solve_weighted_sos,
 };
-use clarabel::algebra::CscMatrix;
-use clarabel::solver::{DefaultSettings, DefaultSolver, IPSolver, SolverStatus, SupportedConeT};
+use clarabel::solver::SupportedConeT;
 use expr::{Monomial, Poly, PolyLimits, RelOp};
 use num_rational::BigRational;
 use num_traits::{One, Signed, ToPrimitive, Zero};
@@ -970,54 +969,8 @@ pub fn prove_via_symmetry_sos(problem: &Problem, limits: PolyLimits) -> Option<P
         b.resize(cur_row, 0.0);
     }
 
-    let mut colptr = Vec::with_capacity(num_orbits + 1);
-    let mut rowval = Vec::new();
-    let mut nzval = Vec::new();
-    colptr.push(0);
-    for entries in &mut col_entries {
-        entries.sort_by_key(|(r, _)| *r);
-        let mut merged: Vec<(usize, f64)> = Vec::new();
-        for &(r, v) in entries.iter() {
-            if let Some(last) = merged.last_mut()
-                && last.0 == r
-            {
-                last.1 += v;
-                continue;
-            }
-            merged.push((r, v));
-        }
-        for (r, v) in merged {
-            if v.abs() > 1e-15 {
-                rowval.push(r);
-                nzval.push(v);
-            }
-        }
-        colptr.push(rowval.len());
-    }
-
-    let p_mat = CscMatrix::zeros((num_orbits, num_orbits));
-    let q_vec = vec![0.0f64; num_orbits];
-    let a_mat = CscMatrix::new(cur_row, num_orbits, colptr, rowval, nzval);
-    let settings = DefaultSettings {
-        verbose: false,
-        max_iter: 120,
-        time_limit: 1.5,
-        tol_gap_abs: 1e-9,
-        tol_gap_rel: 1e-9,
-        tol_feas: 1e-9,
-        ..Default::default()
-    };
-    let mut solver = DefaultSolver::new(&p_mat, &q_vec, &a_mat, &b, &cones, settings).ok()?;
-    solver.solve();
-    if !matches!(
-        solver.solution.status,
-        SolverStatus::Solved | SolverStatus::AlmostSolved
-    ) {
-        return None;
-    }
-
-    // Expand the orbit solution back to the full svec vector in the original monomial basis!
-    let orbit_sol = &solver.solution.x;
+    let orbit_sol = solve_sdp(col_entries, &b, &cones, &vec![0.0; num_orbits], 120, 1e-15)?;
+    // Expand each orbit into the entries of the original Gram matrix.
     let full_sol: Vec<f64> = entry_to_orbit.iter().map(|&oid| orbit_sol[oid]).collect();
     let eq_constraints: Vec<(Poly, usize)> = vec![];
     let eq_bases: Vec<Vec<Monomial>> = vec![];

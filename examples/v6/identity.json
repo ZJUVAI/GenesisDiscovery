@@ -1,0 +1,6 @@
+{
+  "variables": [["A", {"Matrix":[2,3]}]],
+  "assumptions": [],
+  "lhs": {"Transpose":{"Transpose":{"Symbol":"A"}}},
+  "rhs": {"Symbol":"A"}
+}

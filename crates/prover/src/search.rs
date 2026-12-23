@@ -1,7 +1,8 @@
 //! Deterministic proof search. Each tactic returns a candidate for the original goal.
+use crate::engine::{Action, arithmetic};
 use crate::{
     ProverConfig, SolveOutcome, Strategy, amgm, buffalo, casesplit, cauchy, constraint_homog,
-    find_counterexample, holder, l1_apply, multistep, rad_env, rad_lower, sos, subst, tangent,
+    holder, l1_apply, multistep, rad_env, rad_lower, sos, subst, tangent,
 };
 use expr::{Expr, PolyLimits, RelOp};
 use proof::prove_equality_cert;
@@ -93,90 +94,8 @@ macro_rules! tactic {
     };
 }
 
-// Preserve the order of the existing portfolio. The first verified candidate wins.
-const PORTFOLIO: &[Tactic] = &[
-    tactic!(tangent::prove_via_tangent_line, direct),
-    tactic!(tangent::prove_via_cyclic_telescoping, direct),
-    tactic!(tangent::prove_via_constrained_pairwise_tangent, direct),
-    tactic!(tangent::prove_via_abcd_pairwise_collapse, direct),
-    tactic!(l1_apply::prove_radical_sum_via_l1, degree),
-    tactic!(l1_apply::prove_recip_radical_sum_via_l1, degree),
-    tactic!(l1_apply::prove_kth_root_sum_via_l1, degree),
-    tactic!(l1_apply::prove_cuberoot_sum_via_power_mean, degree),
-    tactic!(amgm::prove_via_factor_amgm, direct),
-    tactic!(cauchy::prove_via_cyclic_recip_pair, direct),
-    tactic!(amgm::prove_via_univar_factor_bound, recursive),
-    tactic!(subst::prove_via_even_power_subst, degree),
-    tactic!(cauchy::prove_via_titu_cauchy, degree),
-    tactic!(cauchy::prove_via_complement_titu, degree),
-    tactic!(cauchy::prove_via_reverse_am_gm, degree),
-    tactic!(cauchy::prove_via_denom_pow_amgm, degree),
-    tactic!(cauchy::prove_radical_sum_via_cauchy, degree),
-    tactic!(holder::prove_recip_radical_via_holder, recursive),
-    tactic!(holder::prove_recip_cuberoot_via_holder, recursive),
-    tactic!(holder::prove_recip_radical_upper_via_cauchy, recursive),
-    tactic!(holder::prove_via_square_lift, recursive),
-    tactic!(holder::prove_via_sixth_power_lift, recursive),
-    tactic!(rad_lower::prove_sqrt_sum_via_linear_lower, recursive),
-    tactic!(rad_lower::prove_via_assump_sqrt_amgm, recursive),
-    tactic!(rad_lower::prove_mixed_denom_sqrt_cauchy, recursive),
-    tactic!(rad_lower::prove_radical_sum_via_amgm, recursive),
-    tactic!(rad_lower::prove_via_e2_sqrt_factor, recursive),
-    tactic!(rad_lower::prove_via_sqrt3_e2_bound, direct),
-    tactic!(rad_lower::prove_sqrt_ratio_strict_amgm, direct),
-    tactic!(rad_lower::prove_carleman_mixed_root, direct),
-    tactic!(rad_lower::prove_cbrt_avg_upper_bound, direct),
-    tactic!(rad_lower::prove_strict_2var_sqrt_amgm, direct),
-    tactic!(rad_lower::prove_holder_e2_ge_3_sqrt, direct),
-    tactic!(casesplit::prove_sphere_cubic_bound, direct),
-    tactic!(casesplit::prove_s3_cubic_sqrt3_bound, direct),
-    tactic!(casesplit::prove_real_s3_quad_sqrt3, direct),
-    tactic!(casesplit::prove_quad_shift_casesplit, direct),
-    tactic!(cauchy::prove_denom_quad_lower_cauchy, direct),
-    tactic!(amgm::prove_s_p_ge_e2_recip_bound, direct),
-    tactic!(amgm::prove_e2_weighted_recip_amgm, direct),
-    tactic!(cauchy::prove_recip_sum_ge_1_cauchy, direct),
-    tactic!(cauchy::prove_shifted_weighted_nesbitt, direct),
-    tactic!(cauchy::prove_4var_cyclic_cubic_denom, direct),
-    tactic!(rad_lower::prove_unit_sum_xy_sqrt_third, direct),
-    tactic!(rad_lower::prove_sqrt_sum_xy_lower, direct),
-    tactic!(rad_lower::prove_sqrt_pair_sum_ge, direct),
-    tactic!(rad_lower::prove_sqrt_ratio_cube_lower, direct),
-    tactic!(rad_lower::prove_unit_sum_sqrt3_abc, direct),
-    tactic!(amgm::prove_unit_sum_deg5_factor_sos, direct),
-    tactic!(amgm::prove_abc_ge_1_cyclic_linear_shift, direct),
-    tactic!(amgm::prove_4var_cyclic_cube_prod, direct),
-    tactic!(amgm::prove_2var_quad_shift_prod, direct),
-    tactic!(amgm::prove_abc_ge_1_recip_prod_27_8, direct),
-    tactic!(cauchy::prove_5var_cyclic_unit_prod_cauchy, direct),
-    tactic!(cauchy::prove_abc_ge_1_recip_pow432, direct),
-    tactic!(cauchy::prove_e2_3_recip_quad_sum, direct),
-    tactic!(buffalo::prove_via_buffalo_way, false),
-    tactic!(sos::prove_inequality_sos, degree),
-    tactic!(crate::sparse_sos::prove_via_highvar_quadratic_sos, direct),
-    tactic!(crate::sparse_sos::prove_via_chordal_sos, direct),
-    tactic!(crate::sparse_sos::prove_via_symmetry_sos, direct),
-    tactic!(buffalo::prove_via_buffalo_way, true),
-    tactic!(casesplit::prove_via_pigeonhole_one, configured),
-    tactic!(subst::prove_via_prod_one_recip, degree),
-    tactic!(subst::prove_via_prod_one_param, degree),
-    tactic!(casesplit::prove_via_wlog_split, configured),
-    tactic!(crate::sign_search::prove_sign_tree, configured),
-    tactic!(multistep::prove_multistep, recursive),
-    tactic!(rad_env::prove_via_rational_sqrt_envelope, recursive),
-    tactic!(
-        constraint_homog::prove_via_drop_unused_constraints,
-        recursive
-    ),
-    tactic!(constraint_homog::prove_via_ineq_homog, recursive),
-    tactic!(constraint_homog::prove_via_rat_eq_homog, recursive),
-    tactic!(
-        constraint_homog::prove_via_real_prod_one_sq_amgm,
-        configured
-    ),
-    tactic!(crate::step_env::prove_via_ravi_subst, recursive),
-    tactic!(crate::local_bound::prove_via_local_bounds, direct),
-];
+mod theories;
+pub use theories::{ArithmeticTheory, THEORIES};
 
 /// Optional top-level trace. Recursion is charged to its parent tactic.
 #[derive(Debug)]
@@ -229,150 +148,69 @@ fn structural_sign(problem: &Problem, limits: PolyLimits) -> Option<ProofCert> {
     Some(builder.finish(id))
 }
 
-fn fixed_power<const MINIMAL: bool>(s: &Search<'_>) -> Option<ProofCert> {
+fn fixed_power(s: &Search<'_>) -> Option<ProofCert> {
     let reduced = s.problem.fixed_power_goal()?;
-    match search(s.strategy, &reduced, s.config, MINIMAL, false, None) {
+    match s.strategy.solve(&reduced, s.config) {
         SolveOutcome::Proved(cert) => Some(cert),
         _ => None,
     }
 }
 
-pub(crate) fn search(
-    strategy: &dyn Strategy,
+/// The schedule is data. The engine runs, traces and checks each action.
+pub(crate) fn schedule(
     problem: &Problem,
-    config: &ProverConfig,
     minimal: bool,
     root: bool,
-    mut trace: Option<&mut Vec<Attempt>>,
-) -> SolveOutcome {
-    let limits = PolyLimits::default();
-    let _deadline_guard = DeadlineGuard::enter(config.timeout);
-    let s = Search {
-        problem,
-        config,
-        strategy,
-        limits,
-    };
-    let unknown = |reason: &str| SolveOutcome::Unknown {
-        reason: reason.to_owned(),
-    };
-    if problem.goal.lhs.has_transcendental() || problem.goal.rhs.has_transcendental() {
-        return unknown("transcendental_unsupported");
-    }
-    let mut attempt = |t: &Tactic| {
-        if deadline_exceeded() {
-            return None;
-        }
-        let start = trace
-            .as_ref()
-            .map(|_| (Instant::now(), crate::diagnostics::snapshot()));
-        let candidate = (t.run)(&s);
-        let proposed = candidate.is_some();
-        let cert = candidate.filter(|c| problem.check_proof(c, limits).is_ok());
-        if let (Some(log), Some((start, events))) = (&mut trace, start) {
-            log.push(Attempt {
-                tactic: t.name,
-                elapsed: start.elapsed(),
-                accepted: cert.is_some(),
-                rejected_candidate: proposed && cert.is_none(),
-                sos_events: events.elapsed(),
-            });
-        }
-        cert.map(SolveOutcome::Proved)
-    };
-    // Equality and sign proofs use exact arithmetic. Keep abs splits ahead
-    // of equality when the problem needs piecewise reasoning.
+) -> impl Iterator<Item = Action> {
+    // Only the short prefix is materialized. Large groups are visited lazily.
+    let mut actions = Vec::with_capacity(8);
     let equality = problem.goal.op == RelOp::Eq;
-    let direct_eq = equality
-        && !problem.goal.lhs.has_abs()
-        && !problem.goal.rhs.has_abs()
+    let direct = equality
         && !problem
             .assumptions
             .iter()
-            .any(|a| a.lhs.has_abs() || a.rhs.has_abs());
-    if direct_eq && let Some(out) = attempt(&tactic!(prove_equality_cert, direct)) {
-        return out;
+            .chain([&problem.goal])
+            .any(|r| r.lhs.has_abs() || r.rhs.has_abs());
+    if direct {
+        actions.push(Action::Named("prove_equality_cert"))
     }
-    if !minimal
-        && !equality
-        && let Some(out) = attempt(&tactic!(structural_sign, direct))
-    {
-        return out;
+    if !equality {
+        if !minimal {
+            actions.push(Action::Named("structural_sign"))
+        }
+        actions.push(Action::Named("proof::prove_order_cert"))
     }
-    if !equality && let Some(out) = attempt(&tactic!(proof::prove_order_cert, direct)) {
-        return out;
+    actions.push(Action::Named(if minimal {
+        "fixed_power_minimal"
+    } else {
+        "fixed_power_goal"
+    }));
+    actions.push(Action::Refute);
+    if problem.assumptions.iter().any(|r| r.op == RelOp::Eq) {
+        actions.push(Action::Named("crate::reduction::substitute"))
     }
-    if let Some(out) = attempt(&Tactic {
-        name: "fixed_power_goal",
-        run: if minimal {
-            fixed_power::<true>
+    actions.push(Action::Named("crate::reduction::prove_reduced"));
+    if !direct {
+        if minimal {
+            actions.push(Action::Named(MINIMAL.name));
         } else {
-            fixed_power::<false>
-        },
-    }) {
-        return out;
+            actions.push(Action::Named(SPLIT_ABS.name));
+            if equality {
+                actions.push(Action::Named("prove_equality_cert"));
+            }
+        }
     }
-    if let Some(ce) = find_counterexample(problem, config.max_counterexample_samples) {
-        return SolveOutcome::Disproved(ce);
-    }
-    if problem.assumptions.iter().any(|a| a.op == RelOp::Eq)
-        && let Some(out) = attempt(&tactic!(crate::reduction::substitute, configured))
-    {
-        return out;
-    }
-    if let Some(out) = attempt(&tactic!(crate::reduction::prove_reduced, configured)) {
-        return out;
-    }
-    if direct_eq {
-        return unknown("equality_not_proved");
-    }
-    if minimal {
-        return attempt(&Tactic {
-            name: "minimal",
-            run: |s| {
-                leaf(
-                    s.problem,
-                    1,
-                    s.config.max_sos_degree.min(4),
-                    s.config.max_sos_vars.min(4),
-                    s.limits,
-                )
-            },
-        })
-        .unwrap_or_else(|| {
-            unknown(if problem.goal.op == RelOp::Eq {
-                "equality_not_proved"
-            } else {
-                "minimal_leaf_not_proved"
-            })
-        });
-    }
-    if let Some(out) = attempt(&Tactic {
-        name: "split_abs",
-        run: |s| casesplit::prove_via_abs_split(s.problem, s.strategy, s.config, s.limits, 0),
-    }) {
-        return out;
-    }
-    if problem.goal.op == RelOp::Eq {
-        return attempt(&tactic!(prove_equality_cert, direct))
-            .unwrap_or_else(|| unknown("equality_not_proved"));
-    }
-    if let Some(out) = PORTFOLIO.iter().find_map(&mut attempt) {
-        return out;
-    }
-    if root && let Some(out) = attempt(&tactic!(crate::planner::fallback, configured)) {
-        return out;
-    }
-    if deadline_exceeded() {
-        return unknown("time_budget_exceeded");
-    }
-    unknown(
-        if problem.goal.lhs.has_radicals() || problem.goal.rhs.has_radicals() {
-            "radical_not_sos"
-        } else {
-            "non_sos_or_high_degree"
-        },
-    )
+    let full = !minimal && !equality;
+    actions
+        .into_iter()
+        .chain(
+            THEORIES
+                .iter()
+                .take(if full { THEORIES.len() } else { 0 })
+                .flat_map(ArithmeticTheory::names)
+                .map(Action::Named),
+        )
+        .chain((full && root).then_some(Action::Transform))
 }
 
 impl BaselineStrategy {
@@ -382,7 +220,7 @@ impl BaselineStrategy {
         config: &ProverConfig,
     ) -> (SolveOutcome, Vec<Attempt>) {
         let mut trace = Vec::new();
-        let result = search(
+        let result = arithmetic(
             &crate::session::SearchSession::default(),
             problem,
             config,
@@ -395,11 +233,14 @@ impl BaselineStrategy {
 }
 
 impl Strategy for BaselineStrategy {
+    fn decide(&self, problem: &Problem, config: &ProverConfig) -> crate::strategy::Decision {
+        crate::engine::decide(problem, config)
+    }
     fn name(&self) -> &'static str {
-        "baseline_l0_v0"
+        "v6"
     }
     fn solve(&self, problem: &Problem, config: &ProverConfig) -> SolveOutcome {
-        search(
+        arithmetic(
             &crate::session::SearchSession::default(),
             problem,
             config,
@@ -411,11 +252,77 @@ impl Strategy for BaselineStrategy {
 }
 impl Strategy for MinimalLeafStrategy {
     fn name(&self) -> &'static str {
-        "minimal_l0_leaf"
+        "v6_minimal"
     }
     fn solve(&self, problem: &Problem, config: &ProverConfig) -> SolveOutcome {
-        search(self, problem, config, true, false, None)
+        arithmetic(
+            &crate::session::SearchSession::default(),
+            problem,
+            config,
+            true,
+            false,
+            None,
+        )
     }
+}
+
+const MINIMAL: Tactic = Tactic {
+    name: "minimal",
+    run: |s| {
+        leaf(
+            s.problem,
+            1,
+            s.config.max_sos_degree.min(4),
+            s.config.max_sos_vars.min(4),
+            s.limits,
+        )
+    },
+};
+const SPLIT_ABS: Tactic = Tactic {
+    name: "split_abs",
+    run: |s| casesplit::prove_via_abs_split(s.problem, s.strategy, s.config, s.limits, 0),
+};
+const AUXILIARY: &[Tactic] = &[
+    tactic!(prove_equality_cert, direct),
+    tactic!(structural_sign, direct),
+    tactic!(proof::prove_order_cert, direct),
+    Tactic {
+        name: "fixed_power_goal",
+        run: fixed_power,
+    },
+    tactic!(crate::reduction::substitute, configured),
+    tactic!(crate::reduction::prove_reduced, configured),
+    MINIMAL,
+    SPLIT_ABS,
+    Tactic {
+        name: "fixed_power_minimal",
+        run: fixed_power,
+    },
+];
+fn adapters() -> impl Iterator<Item = &'static Tactic> {
+    AUXILIARY.iter().chain(theories::tactics())
+}
+/// Named adapters use the same implementations as the arithmetic policy.
+pub fn portfolio_names() -> impl Iterator<Item = &'static str> {
+    adapters().map(|t| t.name)
+}
+pub(crate) fn named(
+    name: &str,
+    problem: &Problem,
+    config: &ProverConfig,
+    strategy: &dyn Strategy,
+) -> Option<ProofCert> {
+    use std::{collections::HashMap, sync::OnceLock};
+    static INDEX: OnceLock<HashMap<&'static str, &'static Tactic>> = OnceLock::new();
+    let tactic = INDEX
+        .get_or_init(|| adapters().map(|t| (t.name, t)).collect())
+        .get(name)?;
+    (tactic.run)(&Search {
+        problem,
+        config,
+        strategy,
+        limits: PolyLimits::default(),
+    })
 }
 
 #[cfg(test)]
@@ -467,7 +374,10 @@ mod tests {
     }
     #[test]
     fn portfolio_identifiers_are_unique() {
-        let names: std::collections::BTreeSet<_> = PORTFOLIO.iter().map(|t| t.name).collect();
-        assert_eq!(names.len(), PORTFOLIO.len());
+        let names: std::collections::BTreeSet<_> = adapters().map(|t| t.name).collect();
+        assert_eq!(names.len(), adapters().count());
+        let groups: std::collections::BTreeSet<_> = THEORIES.iter().map(|g| g.name).collect();
+        assert_eq!(groups.len(), THEORIES.len());
+        assert!(THEORIES.iter().all(|g| g.names().next().is_some()));
     }
 }

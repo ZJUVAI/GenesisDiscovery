@@ -5,10 +5,7 @@ use expr::{Expr, PolyLimits, Relation};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-use prover::{
-    BaselineStrategy, MinimalLeafStrategy, ProverConfig, SolveOutcome, Strategy, solve_bound,
-    solve_relation,
-};
+use prover::{ProverConfig, SolveOutcome, Strategy, solve_bound, solve_relation};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -186,24 +183,6 @@ fn bound_constants_equal(
     false
 }
 
-/// Solve a benchmark item using `BaselineStrategy` and independently re-verify every
-/// `Proved` / `Disproved` certificate through `verify`.
-#[allow(dead_code)]
-pub fn baseline_solve(item: &BenchItem) -> ItemOutcome {
-    solve_with_strategy(item, &BaselineStrategy)
-}
-
-/// Solve a benchmark item using `MinimalLeafStrategy` and independently re-verify every
-/// `Proved` / `Disproved` certificate through `verify`.
-#[allow(dead_code)]
-pub fn minimal_solve(item: &BenchItem) -> ItemOutcome {
-    solve_with_strategy(item, &MinimalLeafStrategy)
-}
-
-pub fn solve_with_strategy<S: Strategy>(item: &BenchItem, strategy: &S) -> ItemOutcome {
-    solve_with_strategy_config(item, strategy, &ProverConfig::default())
-}
-
 pub fn solve_with_strategy_config<S: Strategy>(
     item: &BenchItem,
     strategy: &S,
@@ -302,6 +281,7 @@ pub fn solve_with_strategy_config<S: Strategy>(
             let cert_steps = res.proof.as_ref().map(|p| p.step_count());
             let solution = if write_sol {
                 Some(SolutionRecord {
+                    partition: None,
                     id: item.id.clone(),
                     suite: item.suite.clone(),
                     task: item.task,
@@ -377,6 +357,7 @@ pub fn solve_with_strategy_config<S: Strategy>(
             let cert_steps = res.proofs.first().map(|p| p.step_count());
             let solution = if matches!(evidence, EvidenceLevel::Proved | EvidenceLevel::Disproved) {
                 Some(SolutionRecord {
+                    partition: None,
                     id: item.id.clone(),
                     suite: item.suite.clone(),
                     task: item.task,
@@ -416,8 +397,68 @@ pub fn solve_with_strategy_config<S: Strategy>(
             }
         }
         TaskKind::Prove | TaskKind::Disprove | TaskKind::Equiv | TaskKind::Discover => {
-            match strategy.solve(&problem, &config) {
-                SolveOutcome::Proved(cert) => {
+            use prover::strategy::Decision;
+            use verify::partition::Verdict;
+            match strategy.decide(&problem, &config) {
+                Decision::Cells(c, v) => {
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    let valid = c.check(&problem).as_ref() == Some(&v);
+                    let (evidence, predicted, false_proof) = match v {
+                        Verdict::Valid => (
+                            EvidenceLevel::Proved,
+                            Some("proved".to_string()),
+                            matches!(item.expected.as_str(), "disproved" | "unknown_or_disproved"),
+                        ),
+                        Verdict::Refuted(_) => (
+                            EvidenceLevel::Disproved,
+                            Some("disproved".to_string()),
+                            item.expected == "proved",
+                        ),
+                        Verdict::Undefined(_) => (EvidenceLevel::Unknown, None, false),
+                    };
+                    let solution =
+                        (valid && evidence != EvidenceLevel::Unknown).then(|| SolutionRecord {
+                            id: item.id.clone(),
+                            suite: item.suite.clone(),
+                            task: item.task,
+                            variables: item.variables.clone(),
+                            assumptions: item.assumptions.clone(),
+                            goal: item.goal.clone(),
+                            evidence,
+                            predicted: predicted.clone(),
+                            proofs: vec![],
+                            partition: Some(c),
+                            counterexamples: vec![],
+                            witness: None,
+                            elapsed_ms,
+                        });
+                    ItemOutcome {
+                        id: item.id.clone(),
+                        suite: item.suite.clone(),
+                        domain: item.domain,
+                        task: item.task,
+                        tags: item.tags.clone(),
+                        expected: item.expected.clone(),
+                        evidence: if valid {
+                            evidence
+                        } else {
+                            EvidenceLevel::Unknown
+                        },
+                        predicted,
+                        false_proof: false_proof || !valid,
+                        reason: if !valid {
+                            Some("verify_rejected".into())
+                        } else if evidence == EvidenceLevel::Unknown {
+                            Some("undefined_on_cell".into())
+                        } else {
+                            None
+                        },
+                        elapsed_ms,
+                        cert_steps: None,
+                        solution,
+                    }
+                }
+                Decision::Arithmetic(SolveOutcome::Proved(cert)) => {
                     let elapsed_ms = started.elapsed().as_millis() as u64;
                     let verified_ok = problem.check_proof(&cert, limits).is_ok();
                     let false_proof = !verified_ok
@@ -425,6 +466,7 @@ pub fn solve_with_strategy_config<S: Strategy>(
                         || item.expected == "unknown_or_disproved";
                     let steps = cert.step_count();
                     let solution = verified_ok.then(|| SolutionRecord {
+                        partition: None,
                         id: item.id.clone(),
                         suite: item.suite.clone(),
                         task: item.task,
@@ -462,11 +504,12 @@ pub fn solve_with_strategy_config<S: Strategy>(
                         solution,
                     }
                 }
-                SolveOutcome::Disproved(ce) => {
+                Decision::Arithmetic(SolveOutcome::Disproved(ce)) => {
                     let elapsed_ms = started.elapsed().as_millis() as u64;
                     let verified_ok = problem.check_counterexample(&ce).is_ok();
                     let false_proof = !verified_ok || item.expected == "proved";
                     let solution = verified_ok.then(|| SolutionRecord {
+                        partition: None,
                         id: item.id.clone(),
                         suite: item.suite.clone(),
                         task: item.task,
@@ -504,7 +547,7 @@ pub fn solve_with_strategy_config<S: Strategy>(
                         solution,
                     }
                 }
-                SolveOutcome::Unknown { reason } => ItemOutcome {
+                Decision::Arithmetic(SolveOutcome::Unknown { reason }) => ItemOutcome {
                     id: item.id.clone(),
                     suite: item.suite.clone(),
                     domain: item.domain,
@@ -556,7 +599,7 @@ pub fn write_solutions_by_suite(
 /// Independently replay every saved `SolutionRecord` in a `xxx_solution.jsonl[.gz]` file through `verify`.
 pub fn replay_solutions(solution_path: &Path) -> Result<(usize, usize), String> {
     let text = read_text_auto(solution_path)?;
-    let limits = PolyLimits::default();
+
     let mut total = 0usize;
     let mut passed = 0usize;
     for (line_no, line) in text.lines().enumerate() {
@@ -635,6 +678,29 @@ pub fn replay_solutions(solution_path: &Path) -> Result<(usize, usize), String> 
             },
         };
 
+        if let Some(c) = &rec.partition {
+            use verify::partition::Verdict;
+            if !matches!(
+                rec.task,
+                TaskKind::Prove | TaskKind::Equiv | TaskKind::Disprove | TaskKind::Discover
+            ) || !rec.proofs.is_empty()
+                || !rec.counterexamples.is_empty()
+                || rec.witness.is_some()
+                || !matches!(
+                    (rec.evidence, c.check(&problem), rec.predicted.as_deref()),
+                    (EvidenceLevel::Proved, Some(Verdict::Valid), Some("proved"))
+                        | (
+                            EvidenceLevel::Disproved,
+                            Some(Verdict::Refuted(_)),
+                            Some("disproved")
+                        )
+                )
+            {
+                return Err(format!("invalid partition for {}", rec.id));
+            }
+            passed += 1;
+            continue;
+        }
         if let Some(witness) = &rec.witness {
             let values = witness
                 .iter()
@@ -650,11 +716,13 @@ pub fn replay_solutions(solution_path: &Path) -> Result<(usize, usize), String> 
         }
         let ok = match rec.evidence {
             EvidenceLevel::Proved => {
+                let statement = expr::logic::Statement::from(&problem);
                 !rec.proofs.is_empty()
-                    && rec
-                        .proofs
-                        .iter()
-                        .all(|cert| problem.check_proof(cert, limits).is_ok())
+                    && rec.proofs.into_iter().all(|cert| {
+                        verify::logic::Certificate::from(cert)
+                            .check(&statement)
+                            .is_some()
+                    })
             }
             EvidenceLevel::Disproved => {
                 if rec.task == TaskKind::Relation
@@ -826,10 +894,71 @@ mod tests {
         assert!(!super::bound_constants_equal(
             &a,
             &b,
-            &super::MinimalLeafStrategy,
+            &prover::MinimalLeafStrategy,
             &super::ProverConfig::default(),
             expr::PolyLimits::default()
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn partition_archives_bind_the_verdict_and_goal() -> Result<(), Box<dyn std::error::Error>> {
+        use super::{EvidenceLevel, SolutionRecord, TaskKind, replay_solutions};
+        use crate::schema::{BenchItem, Domain};
+        let path =
+            std::env::temp_dir().join(format!("genesis_cells_{}.jsonl.gz", std::process::id()));
+        let mut item = BenchItem {
+            id: "partition".into(),
+            domain: Domain::Inequality,
+            task: TaskKind::Prove,
+            variables: vec!["x".into()],
+            assumptions: vec![],
+            goal: "(x^2-2)^2>0".into(),
+            expected: "disproved".into(),
+            tags: vec![],
+            source: "test".into(),
+            suite: "cells".into(),
+        };
+        let mut rec = SolutionRecord {
+            id: item.id.clone(),
+            suite: item.suite.clone(),
+            task: item.task,
+            variables: item.variables.clone(),
+            assumptions: vec![],
+            goal: item.goal.clone(),
+            evidence: EvidenceLevel::Disproved,
+            predicted: Some("disproved".into()),
+            proofs: vec![],
+            partition: Some(
+                prover::partition::decide(&item.to_problem()?)
+                    .ok_or("no table")?
+                    .0,
+            ),
+            counterexamples: vec![],
+            witness: None,
+            elapsed_ms: 0,
+        };
+        let check = |rec: &SolutionRecord| -> Result<bool, Box<dyn std::error::Error>> {
+            write_text_auto(&path, &serde_json::to_string(rec)?)?;
+            Ok(replay_solutions(&path) == Ok((1, 1)))
+        };
+        assert!(check(&rec)?);
+        rec.evidence = EvidenceLevel::Proved;
+        rec.predicted = Some("proved".into());
+        assert!(!check(&rec)?);
+        rec.goal = "(x^2-2)^2>=0".into();
+        assert!(check(&rec)?);
+        rec.partition.as_mut().ok_or("missing table")?.0.pop();
+        assert!(!check(&rec)?);
+        item.goal = "x/x=1".into();
+        rec.goal = item.goal.clone();
+        rec.partition = Some(
+            prover::partition::decide(&item.to_problem()?)
+                .ok_or("missing pole")?
+                .0,
+        );
+        assert!(!check(&rec)?);
+        std::fs::remove_file(path)?;
         Ok(())
     }
 

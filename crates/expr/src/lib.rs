@@ -2,13 +2,17 @@
 //! rational intervals, and sparse multivariate polynomials.
 
 mod algebraic;
-pub use algebraic::Algebraic;
+pub use algebraic::{Algebraic, Sturm, compare_constants};
 pub mod ast;
 mod domain;
 pub use domain::Requirement;
 mod forms;
 pub use forms::Forms;
+pub mod analysis;
+pub mod cad;
 pub mod interval;
+pub mod logic;
+pub mod objects;
 pub mod parser;
 pub mod poly;
 mod pool;

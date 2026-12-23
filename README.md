@@ -1,22 +1,25 @@
 # GenesisDiscovery
 
-A pure-Rust engine for **proving** and **discovering** mathematical equations and inequalities,
-with an independent L0 verifier. The optional [`egglog`](https://github.com/egraphs-good/egglog)
+A Rust engine for **proving** and **discovering** mathematical equations and inequalities.
+The independent verifier uses only Rust. The optional [`egglog`](https://github.com/egraphs-good/egglog)
 backend provides equality saturation and Datalog rules.
 
-> See [PLAN.md](PLAN.md) for the Rust migration and measurements. The archived Python v1 constants engine
+> See [PLAN.md](PLAN.md) for the current architecture and measurements. The archived Python v1 constants engine
 > (PCF / CMF / 3F2) is on branch `legacy-python-2026-12` (commit `b68a60f`).
+
+See the [V6 examples](examples/v6/README.md) for scoped proofs, algebraic matrices, real quantifier
+elimination, limits, sharp bounds and independent replay.
 
 ## Core Architecture
 
-- **Minimal Trusted Kernel (`crates/verify`)**: 100% pure Rust with zero C dependencies and zero
-  FFI. It replays L0 DAG proof certificates built from ordered-field axioms, $x^2 \ge 0$, exact
-  `BigRational` / interval / polynomial arithmetic, denominator well-definedness guards
-  ($Q \neq 0$), `RadicalLift`, `Homogenize` (with origin check), and `CaseSplitCert`.
-- **Strict `prover` / `verify` Separation**: `prover` (including `clarabel` SDP, heuristics,
-  and future AI models) is untrusted. Every `proved` or `disproved` result must pass independent
-  replay in `verify`. A rejected certificate cannot establish a result.
-- **Pure-Symbolic Proving Engine (`crates/prover`)**: combines exact-snapped counterexample
+- **Verification** uses exact rational, interval and polynomial arithmetic.
+  `verify` checks ordered-field proofs (L0), scoped logic and real decision
+  procedures. Each scoped proof reports the strongest checks it used.
+  Polynomial continued fractions (PCF) have a separate verifier.
+- **Proof search** proposes certificates. The solver, numerical libraries and
+  policies have no authority to accept a claim. Replay checks the certificate
+  against the expected statement.
+- **Arithmetic** combines rational counterexample
   search, exact polynomial and guarded-rational elimination, pure-L0 SOS (`clarabel` SDP + Facial
   Reduction + exact rational $LDL^\top$ + high-var quadratic / chordal / $S_n$ / $C_n$ / paired
   $S_k^{\text{pair}}$ symmetry SOS), rational radical envelopes, Hölder / Cauchy-Schwarz / Titu /
@@ -32,52 +35,37 @@ backend provides equality saturation and Datalog rules.
 
 ```text
 crates/
-  expr/      # Safe AST (no eval), parser, canonical printing, BigRational, rational intervals, sparse polynomials
-  algebra/   # Exact linear algebra, polynomial reduction, Newton support and Bernstein coefficients
-  proof/     # Certificate construction, root lifting, index relocation and exact elimination
+  expr/      # Typed terms, scoped logic, structured objects, exact arithmetic and sign cells
+  algebra/   # Exact fields, real extensions, matrix factors and polynomial reduction
+  proof/     # Scoped proof DAG builder, L0 construction, root lifting and index relocation
   egraph/    # Native egglog integration, equality and order rules, proof compatibility exports
-  verify/    # 100% pure-Rust minimal trusted L0 DAG certificate & counterexample verifier
-  prover/    # Untrusted pure-symbolic solver, Strategy trait, and StepEnv JSON-RPC server
+  verify/    # Independent logic, arithmetic, sign cell and counterexample replay in Rust
+  prover/    # Search engine, theory registry, arithmetic actions and StepEnv JSON-RPC server
   discover/  # Leak-free L1 lemma, parametric sharp-constant, evolutionary, and synthetic data engines
-  bench/     # CLI, parallel benchmark runner (rayon, <= 48 threads), and independent L0 replay
+  bench/     # CLI, parallel benchmark runner (rayon, <= 48 threads), and archive replay
 ai/          # Optional neuro-symbolic search harness and vLLM client over StepEnv
 benchmarks/  # Unified JSONL suites (Suites 0-6, 5,000 items); local *_solution.jsonl.gz are git-ignored
 ```
 
-## V5 benchmark
+## V6 benchmark
 
-The [V5 results](PLAN.md#4-v5-proof-engine) cover 5,000 inputs. The engine proved
-3,496 statements, disproved 377 and left 1,127 unknown. All 3,873 certificates
-passed independent replay. The 40-thread baseline gained 60 proofs with no losses.
-The 42 verified domain violations remain in the unknown group.
-
-## Archived V4 Benchmark Results (5,000 Items)
-
-All 5,000 input records passed validation with zero parse errors and zero
-interval-probe failures. Every solved item below carries a locally generated certificate in
-`benchmarks/*_solution.jsonl.gz` (git-ignored) that passes 100% independent replay through
-`crates/verify` with **0 false proofs** (`--timeout 60`, 32 threads).
-
-| Suite | Description | Problems | Pure Symbolic Solved |
-| --- | --- | ---: | ---: |
-| **Suite 0** | Soundness & Counterexample Traps | 300 | 295 disproved (98.3%) |
-| **Suite 1** | Algebraic Identities & Equivalence | 300 | 300 proved (100.0%) |
-| **Suite 2** | Competition Inequalities (IneqMath) | 1,850 | 1,356 proved (73.3%) |
-| **Suite 3** | Constants & Polynomial Continued Fractions | 400 | 320 proved + 80 disproved (100.0%) |
-| **Suite 4** | National & International Olympiad Inequalities (incl. Bottema) | 800 | 619 proved (77.4%) + 2 disproved |
-| **Suite 5** | Research-Level & Literature Inequalities | 800 | 553 proved (69.1%) |
-| **Suite 6** | LIPS (`lips_iclr2025`: 161, 110 proved) + `567NEQ` PDF originals (`567_neq_pdf`: 389, 177 proved) | 550 | 287 proved (52.2%) |
-| **Total** | **All Suites (0–6)** | **5,000** | **3,812 verified (3,435 proved + 377 disproved, 76.2%)** |
+The [validation record](PLAN.md#validation) covers seven suites with
+5,000 inputs. The engine proved 3,529 statements and disproved 377.
+It left 1,094 unknown. These include 42 checked domain failures. Replay checks
+proofs and counterexamples separately from domain failures.
 
 ## Evidence Levels
 
-Every result carries exactly one mutually exclusive evidence level:
-- `proved`: exact L0 DAG certificate replayed by `verify`.
-- `disproved`: exact rational or rational-interval counterexample replayed by `verify`.
-- `numeric`: numerical evidence at stated precision (not a proof).
-- `known`: exact equivalence certificate to a known entry.
-- `checked`: literature search completed (records sources; not a proof).
-- `unknown`: neither proved nor disproved within budget.
+Every result has one evidence level. The kernel profile is a separate field.
+
+| Level | Meaning |
+| --- | --- |
+| `proved` | The verifier accepted a proof of the claim. |
+| `disproved` | The verifier accepted a counterexample or a disproof. |
+| `numeric` | A numerical calculation supports the claim at the stated precision. |
+| `known` | An exact certificate relates the claim to a known entry. |
+| `checked` | The specified check completed, such as a literature search. |
+| `unknown` | The run established neither a proof nor a disproof. |
 
 ## Expressions and proof search
 
@@ -102,11 +90,18 @@ each child under its own assumptions and replays the result on the parent.
 `Problem::check_proof` returns a read-only pair of statement and certificate.
 The same interface is available for `PcfGoal`. Check certificates again after loading.
 
-### V5 fallback and diagnostics
+### V6 search and diagnostics
 
-The planner tries bounded algebraic reductions after the main portfolio. It shares
-polynomial views within a problem and checks each composed proof against the parent.
-The trusted kernel still accepts only the original proof rules.
+The [engine](crates/prover/src/engine.rs) owns one traversal for logic,
+arithmetic and transformations. Use `engine::evaluate` to inspect all outcomes.
+Use `engine::prove` to request a scoped proof. Use `Strategy::solve` to request
+L0 arithmetic proofs. `Strategy::decide` can also return sign partitions.
+Extend the input language through `Lower`. Register a `Theory` with `Registry`
+to add actions. See the [module test](crates/prover/tests/modules.rs) and the
+[built-in groups](crates/prover/src/search/theories.rs).
+
+Scoped certificates now use version 2. Regenerate old scoped certificates from
+their sources. See the [format and replay guide](examples/v6/README.md).
 
 Suite rows include search counters, certificate size, bound attainment and optional
 domain evidence. A row with reason `undefined_at_witness` has a point that satisfies
@@ -114,12 +109,13 @@ the assumptions and makes a required operation undefined. Its evidence stays
 `unknown`. Run `audit_unknown` to check each such point against the source JSONL.
 For proved bounds, `attained: false` means that no exact witness was saved.
 
-Use `V5_DISABLE=all` for the legacy search and repair schedule. To test one feature,
+The process reads `V6_DISABLE` once. Set it before starting the program.
+Use `V6_DISABLE=all` to disable optional reductions and repair. To test one feature,
 set the variable to a comma-separated list of `planner`, `exact`, `boxes`, `ideal`,
 `newton`, `roots`, `scale`, `multiplier`, `split`, `bridge`, `transform` or `repair`.
 Domain and certificate checks stay active. The `trace_search --planner-only` example
 reads proof goals from standard input and prints JSONL search statistics.
-See [the V5 plan](PLAN.md#4-v5-proof-engine) for comparison and ablation commands.
+See [Quick Start](#quick-start) for the suite commands.
 
 ## Quick Start
 
@@ -144,9 +140,10 @@ cargo run --release -p bench -- suites benchmarks --threads 32 --timeout 60 --ou
 # Classify unknown real statements from this run.
 cargo run --release -p bench --example audit_unknown -- benchmarks results/suites
 
-# Replay one archived file
-cargo run --release -p bench -- replay benchmarks/suite6_lips_solution.jsonl.gz
-cargo run --release -p bench -- pcf-replay benchmarks/suite3_constants_solution.jsonl.gz
+# Match the saved results to the input statements and replay two archives.
+python3 -B tools/audit_sources.py benchmarks results/suites --profiles
+cargo run --release -p bench -- replay results/suites/suite6_lips_solution.jsonl.gz
+cargo run --release -p bench -- pcf-replay results/suites/suite3_constants_solution.jsonl.gz
 ```
 
 The `suites` command checks variable declarations and the scope of the bound
@@ -185,16 +182,13 @@ echo '{"id":"demo","variables":["a","b","c","x"],"assumptions":["a*x^2+b*x+c=0"]
 
 ### Compare benchmark runs
 
-The `suites` command uses each solver's internal budgets. The comparison script
-adds a 20-second process limit per row. To reproduce a paired run, save the old
-and new release binaries as `results/v3/before/bench` and `results/v3/after/bench`.
-Run `python tools/suite_compare.py before`, then `after` and `report` with the same
-script. Set `SUITE_RESULTS` to change the parent directory. The script records
-the input and executable digests, exact results, timeouts and process errors.
-Use `retry` to run the new binary again on timed-out rows with a 60-second limit.
-The script saves those results separately in `longer/`.
+Run `python3 -B tools/compare_runs.py BEFORE AFTER` on two complete suite
+directories. It checks the task and evidence for each input. It fails if a
+result changes to unknown or the two runs disagree on a conclusion.
+Use `tools/profile_tail.py` with the same baseline directory on both builds
+to compare a fixed set of slow tasks. These timings include process startup.
 
-See [PLAN.md](PLAN.md) for architecture, milestones, and experiment results, and
+See [PLAN.md](PLAN.md) for architecture and experiment results, and
 [AGENTS.md](AGENTS.md) for engineering rules.
 
 ## License

@@ -5,6 +5,31 @@ use num_rational::BigRational as Q;
 use num_traits::{One, Signed, Zero};
 use std::cmp::Ordering;
 
+/// Compare closed terms. Overlap alone cannot establish equality.
+pub fn compare_constants(a: &crate::Expr, b: &crate::Expr) -> Option<Ordering> {
+    if let (Ok(x), Ok(y)) = (
+        a.eval_rational(&Default::default()),
+        b.eval_rational(&Default::default()),
+    ) {
+        return Some(x.cmp(&y));
+    }
+    if let (Ok(x), Ok(y)) = (
+        a.eval_interval(&Default::default(), 128),
+        b.eval_interval(&Default::default(), 128),
+    ) {
+        if x.hi() < y.lo() {
+            return Some(Ordering::Less);
+        }
+        if x.lo() > y.hi() {
+            return Some(Ordering::Greater);
+        }
+        if a == b || (x.lo() == x.hi() && x == y) {
+            return Some(Ordering::Equal);
+        }
+    }
+    Algebraic::from_constant_expr(a)?.compare(&Algebraic::from_constant_expr(b)?)
+}
+
 type P = Vec<Q>;
 const MAX: usize = 24;
 fn trim(p: &mut P) {
@@ -341,6 +366,33 @@ fn shift(v: &P, p: &[Q], stride: usize, groups: usize) -> P {
     }
     out
 }
+/// Count distinct roots. The endpoints must be outside the zero set.
+pub struct Sturm(Vec<P>);
+impl Sturm {
+    pub fn new(p: Vec<Q>) -> Option<Self> {
+        sturm(p).map(Self)
+    }
+    pub fn count(&self, a: &Q, b: &Q) -> Option<usize> {
+        if a >= b
+            || !bounded(&vec![a.clone(), b.clone()])
+            || eval(&self.0[0], a).is_zero()
+            || eval(&self.0[0], b).is_zero()
+        {
+            return None;
+        }
+        changes(&self.0, a).checked_sub(changes(&self.0, b))
+    }
+    pub fn radius(&self) -> Q {
+        let p = &self.0[0];
+        let lead = p[p.len() - 1].abs();
+        Q::one() + p.iter().map(|x| x.abs() / &lead).max().unwrap_or_default()
+    }
+    pub fn total(&self) -> Option<usize> {
+        let r = self.radius();
+        self.count(&(-&r), &r)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

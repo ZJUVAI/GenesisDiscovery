@@ -13,6 +13,13 @@ const TRANSCENDENTAL_FNS: &[&str] = &[
     "ln", "log", "exp", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh",
 ];
 
+/// A constant power has polynomial degree zero. Bound the size of its
+/// numerator and denominator before exact exponentiation.
+pub(crate) fn power_fits(q: &BigRational, exponent: u32) -> bool {
+    let bits = q.numer().bits().max(q.denom().bits());
+    bits <= 1 || bits.saturating_mul(u64::from(exponent)) <= 65_536
+}
+
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum EvalError {
     #[error("unbound variable: {0}")]
@@ -496,6 +503,9 @@ impl Expr {
                 }
                 if b.is_zero() && ei < 0 {
                     return Err(EvalError::DivisionByZero);
+                }
+                if !power_fits(&b, ei.unsigned_abs()) {
+                    return Err(EvalError::NonRational("power size limit".into()));
                 }
                 Ok(b.pow(ei))
             }

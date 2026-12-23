@@ -21,11 +21,17 @@ struct Summary {
     evidence: BTreeMap<String, usize>,
     false_proofs: usize,
     replayed: usize,
+    kernel_profiles: BTreeMap<&'static str, usize>,
     domain_violations: usize,
     attained_bounds: usize,
 }
 
 impl Summary {
+    fn profile(&mut self, profile: Option<&'static str>) {
+        if let Some(kind) = profile {
+            *self.kernel_profiles.entry(kind).or_default() += 1;
+        }
+    }
     fn task(&mut self, name: &str) {
         self.items += 1;
         *self.tasks.entry(name.into()).or_default() += 1;
@@ -58,6 +64,18 @@ fn write_rows(
         writeln!(out, "{row}").map_err(|e| e.to_string())?;
     }
     out.flush().map_err(|e| e.to_string())
+}
+
+// Derive the label from the archived evidence. A label never grants acceptance.
+fn profile(row: &crate::schema::ItemOutcome) -> Option<&'static str> {
+    let record = row.solution.as_ref()?;
+    Some(if record.partition.is_some() {
+        "real_closed_field"
+    } else if !record.counterexamples.is_empty() {
+        "exact_counterexample"
+    } else {
+        "minimal_l0"
+    })
 }
 
 fn real(path: &Path, out: Option<&Path>, threads: usize, timeout: u64) -> Result<Summary, String> {
@@ -122,6 +140,7 @@ fn real(path: &Path, out: Option<&Path>, threads: usize, timeout: u64) -> Result
         })?;
         for r in &rows {
             summary.record(r.evidence, r.false_proof);
+            summary.profile(profile(r));
         }
         let events = events.into_inner().map_err(|_| "diagnostic lock failed")?;
         let mut domains = BTreeMap::new();
@@ -149,6 +168,7 @@ fn real(path: &Path, out: Option<&Path>, threads: usize, timeout: u64) -> Result
             .count();
         write_rows(dir,path,rows.iter().map(|r|serde_json::json!({
             "id":r.id, "task":r.task, "evidence":r.evidence, "reason":if domains.contains_key(r.id.as_str()){Some("undefined_at_witness")}else{r.reason.as_deref()},
+            "kernel_profile":profile(r),
             "events":events.get(&r.id),"domain_violation":domains.get(r.id.as_str()),"certificate_steps":r.cert_steps,
             "attained":r.solution.as_ref().filter(|s|s.task==crate::schema::TaskKind::Bound).map(|s|s.witness.is_some()),
             "elapsed_ms":r.elapsed_ms, "power":powers.get(r.id.as_str()),
@@ -186,6 +206,7 @@ fn constants(path: &Path, out: Option<&Path>, threads: usize) -> Result<Summary,
         let rows = pcf_runner::run_pcf_benchmark(&items, threads)?;
         for r in &rows {
             summary.record(r.evidence, r.false_proof);
+            summary.profile(r.solution.as_ref().map(|_| "pcf"));
         }
         write_rows(
             dir,
@@ -193,6 +214,7 @@ fn constants(path: &Path, out: Option<&Path>, threads: usize) -> Result<Summary,
             items.iter().zip(&rows).map(|(item, r)| {
                 serde_json::json!({
                     "id":item.id,"task":"pcf","category":r.category,"evidence":r.evidence,
+                    "kernel_profile":r.solution.as_ref().map(|_| "pcf"),
                     "elapsed_ms":r.elapsed_ms,"false_proof":r.false_proof,
                 })
             }),
@@ -261,4 +283,51 @@ pub fn run(path: &Path, out: Option<&Path>, threads: usize, timeout: u64) -> Res
         return Err("some expressions failed the interval probe, see probe_failures".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod compatibility {
+    use super::*;
+    use expr::logic::{Sort, Statement};
+    #[test]
+    fn round_trip_all_sources() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../benchmarks");
+        let mut count = 0;
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+                continue;
+            }
+            if path.file_stem().is_some_and(|s| s == "suite3_constants") {
+                for item in crate::pcf_runner::load_pcf_items(&path)? {
+                    let bytes = serde_json::to_vec(&item.goal)?;
+                    let goal: verify::PcfGoal = serde_json::from_slice(&bytes)?;
+                    assert_eq!(serde_json::to_vec(&goal)?, bytes);
+                    count += 1;
+                }
+                continue;
+            }
+            for item in runner::load_items(&path)? {
+                let p = item.to_problem()?;
+                let mut s = Statement::from(&p);
+                if item.task == crate::schema::TaskKind::Bound
+                    && !p.variables.iter().any(|x| x == "C")
+                {
+                    s.variables.push(("C".into(), Sort::Real));
+                }
+                let bytes = serde_json::to_vec(&s)?;
+                let copy: Statement =
+                    serde_json::from_slice(&bytes).map_err(|e| format!("{} {e}", item.id))?;
+                assert_eq!(s, copy);
+                let g = verify::logic::Goal::new(&copy)
+                    .ok_or_else(|| format!("invalid scope {} {:?}", item.id, p.variables))?;
+                let q = g.arithmetic().ok_or("lost arithmetic goal")?;
+                assert_eq!(p.goal, q.goal);
+                assert_eq!(p.assumptions, q.assumptions);
+                count += 1;
+            }
+        }
+        assert_eq!(count, 5000);
+        Ok(())
+    }
 }

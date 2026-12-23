@@ -76,8 +76,18 @@ pub struct RelationOutcome {
     pub reason: Option<String>,
 }
 
-/// Strategy hook for plugging in deterministic heuristics today and AI (MCTS/GNN/LLM) later.
+/// Attach one replay format to each arithmetic decision.
+#[derive(Debug, Clone)]
+pub enum Decision {
+    Arithmetic(SolveOutcome),
+    Cells(verify::partition::Partition, verify::partition::Verdict),
+}
+
+/// Use decide for full evidence. Use solve for callers that require L0 steps.
 pub trait Strategy: Send + Sync {
     fn name(&self) -> &'static str;
     fn solve(&self, problem: &Problem, config: &ProverConfig) -> SolveOutcome;
+    fn decide(&self, problem: &Problem, config: &ProverConfig) -> Decision {
+        Decision::Arithmetic(self.solve(problem, config))
+    }
 }

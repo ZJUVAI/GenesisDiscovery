@@ -22,6 +22,7 @@ pub mod step_env;
 pub mod strategy;
 pub mod subst;
 pub mod tangent;
+mod terms;
 
 pub use bound_rel::{solve_bound, solve_relation};
 pub use counterexample::find_counterexample;
@@ -29,12 +30,16 @@ pub use pcf::{DiscoveredPcf, PcfDiscoveryBudget, PcfSolveOutcome, discover_pcfs,
 pub use step_env::{StepAction, StepProblem, StepRequest, StepResponse, handle_step_request};
 pub use strategy::{BoundOutcome, ProverConfig, RelationOutcome, SolveOutcome, Strategy};
 
+pub mod engine;
 mod exact;
+pub mod gram;
+pub mod partition;
 pub mod planner;
 pub mod reduction;
 pub mod search;
 pub mod session;
 pub mod sign_search;
+pub mod theory;
 pub use search::{BaselineStrategy, MinimalLeafStrategy};
 
 pub fn version() -> &'static str {

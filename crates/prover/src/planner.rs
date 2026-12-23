@@ -1,6 +1,6 @@
-//! Bounded AND-OR search. All child proofs are checked before composition.
+//! Arithmetic action generation. The engine owns all search branches.
 //! No cached result crosses an ordered assumption scope.
-use crate::{ProverConfig, StepAction, exact, search, sos, step_env::Reduction, subst};
+use crate::{ProverConfig, StepAction, exact, search, sos, subst};
 use expr::{Expr, Poly, PolyLimits, RelOp, Relation, Requirement};
 use num_rational::BigRational as Q;
 use proof::{CertBuilder, Sign};
@@ -42,35 +42,41 @@ pub struct Statistics {
     pub path: Vec<String>,
 }
 
-/// Per-problem options. The CLI also accepts a comma-separated V5_DISABLE list.
+/// Per-problem options. The CLI also accepts a comma-separated V6_DISABLE list.
 #[derive(Default, Clone)]
 pub struct Options {
     pub budget: SearchBudget,
     pub disabled: BTreeSet<String>,
 }
 impl Options {
-    pub fn from_env() -> Self {
-        Self {
-            disabled: std::env::var("V5_DISABLE")
+    /// Read process options once. Per-run callers can supply their own Options.
+    pub fn from_env() -> &'static Self {
+        static OPTIONS: std::sync::OnceLock<Options> = std::sync::OnceLock::new();
+        OPTIONS.get_or_init(|| Self {
+            disabled: std::env::var("V6_DISABLE")
                 .unwrap_or_default()
                 .split(',')
-                .map(|s| s.trim().to_owned())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
                 .collect(),
             ..Self::default()
-        }
+        })
     }
     pub(crate) fn enabled(&self, name: &str) -> bool {
         !self.disabled.contains("all") && !self.disabled.contains(name)
     }
 }
 
-pub struct MathContext<'a> {
-    pub problem: &'a Problem,
-    pub requirements: BTreeSet<Requirement>,
-    pub facts: CertBuilder,
+struct ArithmeticView<'a> {
+    delta: Expr,
+    depth: u8,
+    problem: &'a Problem,
+    requirements: BTreeSet<Requirement>,
+    facts: CertBuilder,
 }
-impl<'a> MathContext<'a> {
-    pub fn new(p: &'a Problem) -> Self {
+impl<'a> ArithmeticView<'a> {
+    fn new(p: &'a Problem, delta: Expr, depth: u8) -> Self {
         let mut facts = CertBuilder::new(PolyLimits::default());
         facts.seed_assumptions(p);
         let requirements = p
@@ -81,6 +87,8 @@ impl<'a> MathContext<'a> {
             .flat_map(Expr::requirements)
             .collect();
         Self {
+            delta,
+            depth,
             problem: p,
             requirements,
             facts,
@@ -88,73 +96,59 @@ impl<'a> MathContext<'a> {
     }
 }
 
-pub struct ProofState<'a> {
-    pub context: MathContext<'a>,
-    pub delta: Expr,
-    pub depth: u8,
-}
-
-pub trait Transformation {
-    fn generate(&self, state: &ProofState<'_>, budget: &SearchBudget) -> Vec<StepAction>;
-}
-struct Split;
-impl Transformation for Split {
-    fn generate(&self, s: &ProofState<'_>, budget: &SearchBudget) -> Vec<StepAction> {
-        let p = s.context.problem;
-        let mut choices = Vec::new();
-        if s.depth == 0
-            && s.delta.free_vars().len() <= 3
-            && p.assumptions.iter().any(|a| {
-                matches!(a.op, RelOp::Le | RelOp::Ge | RelOp::Gt | RelOp::Lt)
-                    && [&a.lhs, &a.rhs].iter().any(|e| {
-                        Poly::from_expr(e, s.context.facts.limits).is_ok_and(|q| q.degree() > 1)
-                    })
-            })
-        {
-            choices.push(s.delta.clone())
-        }
-        for e in [&p.goal.lhs, &p.goal.rhs] {
-            if let Expr::Mul(a, b) = e {
-                choices.extend([*a.clone(), *b.clone()])
-            }
-            choices.extend(e.denominators());
-        }
-        choices.extend(
-            p.variables
-                .iter()
-                .filter(|x| !s.context.facts.nonneg_steps.contains_key(&Poly::var(*x)))
-                .map(Expr::var),
-        );
-        let lim = s.context.facts.limits;
-        let mut seen = BTreeSet::new();
-        choices
-            .into_iter()
-            .filter(|e| {
-                Poly::from_expr(e, lim).is_ok_and(|q| {
-                    q.degree() > 0
-                        && q.degree() <= 3
-                        && q.num_terms() <= 8
-                        && !s.context.facts.nonneg_steps.contains_key(&q)
-                        && !s.context.facts.nonneg_steps.contains_key(&q.neg())
-                        && seen.insert(q)
-                })
-            })
-            .take(budget.width)
-            .map(|e| StepAction::CaseSplit {
-                expr: e.to_string(),
-            })
-            .collect()
+fn split_actions(s: &ArithmeticView<'_>, budget: &SearchBudget) -> Vec<StepAction> {
+    let p = s.problem;
+    let mut choices = Vec::new();
+    if s.depth == 0
+        && s.delta.free_vars().len() <= 3
+        && p.assumptions.iter().any(|a| {
+            matches!(a.op, RelOp::Le | RelOp::Ge | RelOp::Gt | RelOp::Lt)
+                && [&a.lhs, &a.rhs]
+                    .iter()
+                    .any(|e| Poly::from_expr(e, s.facts.limits).is_ok_and(|q| q.degree() > 1))
+        })
+    {
+        choices.push(s.delta.clone())
     }
+    for e in [&p.goal.lhs, &p.goal.rhs] {
+        if let Expr::Mul(a, b) = e {
+            choices.extend([*a.clone(), *b.clone()])
+        }
+        choices.extend(e.denominators());
+    }
+    choices.extend(
+        p.variables
+            .iter()
+            .filter(|x| !s.facts.nonneg_steps.contains_key(&Poly::var(*x)))
+            .map(Expr::var),
+    );
+    let lim = s.facts.limits;
+    let mut seen = BTreeSet::new();
+    choices
+        .into_iter()
+        .filter(|e| {
+            Poly::from_expr(e, lim).is_ok_and(|q| {
+                q.degree() > 0
+                    && q.degree() <= 3
+                    && q.num_terms() <= 8
+                    && !s.facts.nonneg_steps.contains_key(&q)
+                    && !s.facts.nonneg_steps.contains_key(&q.neg())
+                    && seen.insert(q)
+            })
+        })
+        .take(budget.width)
+        .map(|e| StepAction::CaseSplit {
+            expr: e.to_string(),
+        })
+        .collect()
 }
 
-struct Planner<'a> {
-    cfg: &'a ProverConfig,
-    opt: &'a Options,
-    stats: Statistics,
-    solved: Vec<(Problem, ProofCert)>,
-    failed: Vec<(Problem, u8)>,
-    active: Vec<Problem>,
-    norm: expr::ExpressionPool,
+pub(crate) struct Generator<'a> {
+    pub cfg: &'a ProverConfig,
+    pub opt: &'a Options,
+    pub stats: &'a mut Statistics,
+    pub norm: &'a mut expr::ExpressionPool,
+    pub reductions: Vec<StepAction>,
 }
 
 fn delta(p: &Problem) -> Option<Expr> {
@@ -213,41 +207,10 @@ fn scaled(
     Some(cert)
 }
 
-impl Planner<'_> {
-    fn visit(&mut self, p: &Problem, depth: u8) -> Option<ProofCert> {
-        if search::deadline_exceeded() || self.stats.states >= self.opt.budget.states {
-            return None;
-        }
-        if let Some((_, cert)) = self.solved.iter().find(|(q, _)| q == p) {
-            self.stats.hits += 1;
-            return Some(cert.clone());
-        }
-        if self.active.contains(p) || self.failed.iter().any(|(q, d)| q == p && *d <= depth) {
-            return None;
-        }
-        self.stats.states += 1;
-        self.active.push(p.clone());
-        let result = self.expand(p, depth);
-        self.active.pop();
-        if let Some(c) = result {
-            if p.check_proof(&c, PolyLimits::default()).is_ok() {
-                self.solved.push((p.clone(), c.clone()));
-                return Some(c);
-            }
-            self.stats.rejected += 1;
-        }
-        self.failed.push((p.clone(), depth));
-        None
-    }
-
-    fn expand(&mut self, p: &Problem, depth: u8) -> Option<ProofCert> {
+impl Generator<'_> {
+    pub fn expand(&mut self, p: &Problem, depth: u8) -> Option<ProofCert> {
         let lim = PolyLimits::default();
         let d = delta(p)?;
-        let st = ProofState {
-            context: MathContext::new(p),
-            delta: d.clone(),
-            depth,
-        };
         if depth > 0
             && let Some(c) = proof::prove_order_cert(p, lim)
                 .or_else(|| crate::casesplit::prove_vacuous_branch(p, lim))
@@ -267,7 +230,11 @@ impl Planner<'_> {
             self.stats.path.push("root_comparison".into());
             return Some(c);
         }
+        if search::deadline_exceeded() {
+            return None;
+        }
         let poly = self.norm.polynomial(&d, expr::Shape::Scalar).ok()?;
+        let st = ArithmeticView::new(p, d.clone(), depth);
         if depth == 0
             && let Some(c) = self.views(&st, poly.as_deref())
         {
@@ -297,12 +264,10 @@ impl Planner<'_> {
                     scales: None,
                 });
             }
-            if !st.context.facts.eq_steps.is_empty() {
+            if !st.facts.eq_steps.is_empty() {
                 moves.push(StepAction::Homogenize { expr: None })
             }
-            if let Some(c) = self.compose(p, depth, moves) {
-                return Some(c);
-            }
+            self.reductions.extend(moves);
         }
         if !self.opt.enabled("split") {
             return None;
@@ -314,7 +279,7 @@ impl Planner<'_> {
                 return None;
             }
             let view = algebra::RationalView::from_expr(&d, lim)?;
-            if !view.requirements.is_subset(&st.context.requirements) {
+            if !view.requirements.is_subset(&st.requirements) {
                 return None;
             }
             Some(std::sync::Arc::new(view.numerator))
@@ -339,7 +304,7 @@ impl Planner<'_> {
             && self.stats.regions < self.opt.budget.regions
         {
             let ranges = d.free_vars().into_iter().filter_map(|v| {
-                let (a, b) = exact::bounds(&st.context.facts, &v)?;
+                let (a, b) = exact::bounds(&st.facts, &v)?;
                 if a >= b {
                     return None;
                 }
@@ -363,52 +328,14 @@ impl Planner<'_> {
             actions.push(StepAction::InsertBridge { expr: "0".into() });
         }
         if depth == 0 || poly.degree() <= 2 {
-            actions.extend(Split.generate(&st, &self.opt.budget))
+            actions.extend(split_actions(&st, &self.opt.budget))
         }
-        self.compose(p, depth, actions)
-    }
-
-    fn compose(&mut self, p: &Problem, depth: u8, actions: Vec<StepAction>) -> Option<ProofCert> {
-        let lim = PolyLimits::default();
-        for action in actions.into_iter().take(self.opt.budget.width) {
-            if search::deadline_exceeded() || self.stats.states >= self.opt.budget.states {
-                break;
-            }
-            let Ok(plan) = Reduction::plan(p, &action) else {
-                continue;
-            };
-            if plan.subgoals().is_empty() {
-                continue;
-            }
-            self.stats.generated += plan.subgoals().len();
-            let checkpoint = self.stats.path.len();
-            if let Some(certs) = plan
-                .subgoals()
-                .iter()
-                .map(|q| self.visit(q, depth + 1))
-                .collect::<Option<Vec<_>>>()
-                && let Ok(c) = plan.compose(&certs, lim)
-            {
-                self.stats.path.push(
-                    match action {
-                        StepAction::CaseSplit { .. } => "split",
-                        StepAction::InsertBridge { .. } => "bridge",
-                        StepAction::PowerLift { .. } => "power",
-                        StepAction::Substitute { .. } => "substitute",
-                        StepAction::Homogenize { .. } => "homogenize",
-                        _ => "cauchy",
-                    }
-                    .into(),
-                );
-                return Some(c);
-            }
-            self.stats.path.truncate(checkpoint);
-        }
+        self.reductions.extend(actions);
         None
     }
 
-    fn views(&mut self, s: &ProofState<'_>, poly: Option<&Poly>) -> Option<ProofCert> {
-        let p = s.context.problem;
+    fn views(&mut self, s: &ArithmeticView<'_>, poly: Option<&Poly>) -> Option<ProofCert> {
+        let p = s.problem;
         let lim = PolyLimits::default();
         let n = p.variables.len();
         if n == 0 || n > self.cfg.max_sos_vars || self.opt.budget.views == 0 {
@@ -492,34 +419,8 @@ pub fn prove(
     cfg: &ProverConfig,
     options: &Options,
 ) -> (Option<ProofCert>, Statistics) {
-    let _deadline = search::DeadlineGuard::enter(cfg.timeout);
-    let mut planner = Planner {
-        cfg,
-        opt: options,
-        stats: Statistics::default(),
-        solved: vec![],
-        failed: vec![],
-        active: vec![],
-        norm: expr::ExpressionPool::new(PolyLimits::default()),
-    };
-    let cert = if options.enabled("planner") {
-        planner.visit(p, 0)
-    } else {
-        None
-    };
-    (cert, planner.stats)
-}
-
-pub(crate) fn fallback(p: &Problem, cfg: &ProverConfig, _lim: PolyLimits) -> Option<ProofCert> {
-    let (cert, stats) = prove(p, cfg, &Options::from_env());
-    crate::diagnostics::record(|e| {
-        e.leaf_calls += stats.leaf_calls as u64;
-        e.rejected += stats.rejected as u64;
-        e.regions += stats.regions as u64;
-        e.planner_proofs += u64::from(cert.is_some());
-        e.states += stats.states as u64;
-        e.generated += stats.generated as u64;
-        e.hits += stats.hits as u64;
-    });
-    cert
+    if !options.enabled("planner") {
+        return (None, Statistics::default());
+    }
+    crate::engine::transform(p, cfg, options)
 }

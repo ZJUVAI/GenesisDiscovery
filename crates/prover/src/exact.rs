@@ -377,3 +377,73 @@ pub(crate) fn radical_comparison(p: &Problem) -> Option<ProofCert> {
     p.check_proof(&c, lim).ok()?;
     Some(c)
 }
+
+/// Fraction-free symmetric elimination on lifted quadratic forms.
+/// For P = a*x^2 + b*x + c, prove 4*a*P = (2*a*x+b)^2 + R.
+/// Each pivot must have a strict L0 proof. Restore all ideal multipliers.
+fn eliminate(b: &mut CertBuilder, p: &Poly, vars: &[String]) -> Option<usize> {
+    let lim = b.limits;
+    if p.is_zero() {
+        return Some(b.push_step(R::SquareNonNeg(Expr::int(0))));
+    }
+    if let Some(i) = b.sign(&p.to_expr(), Sign::Nonnegative) {
+        return Some(i);
+    }
+    if p.num_terms() > 96 || p.degree() > 16 {
+        return None;
+    }
+    for (i, x) in vars.iter().enumerate() {
+        let linear = algebra::derivative(p, x);
+        let twice = algebra::derivative(&linear, x);
+        if twice.is_zero()
+            || vars
+                .iter()
+                .any(|v| !algebra::derivative(&twice, v).is_zero())
+        {
+            continue;
+        }
+        let m = twice.scale(&Q::from_integer(2.into()));
+        let Some(pos) = b.sign(&m.to_expr(), Sign::Positive) else {
+            continue;
+        };
+        let product = m.mul(p, lim).ok()?;
+        let residual = product.sub(&linear.pow(2, lim).ok()?, lim).ok()?;
+        let (r, terms) = match b.reduce_ideal(&residual, false) {
+            Some(red) => (red.remainder, red.terms),
+            None => (residual, vec![]),
+        };
+        let mut rest = vars.to_vec();
+        rest.remove(i);
+        let child = eliminate(b, &r, &rest)?;
+        let square = b.push_step(R::SquareNonNeg(linear.to_expr()));
+        let sum = b.push_step(R::AddNonNeg(square, child));
+        let id = b.push_step(R::PolyIdentity {
+            target: product.to_expr(),
+            base: Some(sum),
+            ideal_terms: terms,
+        });
+        return Some(b.push_step(R::DivPosFactor {
+            product_step: id,
+            pos_factor_step: pos,
+            quotient: p.to_expr(),
+        }));
+    }
+    None
+}
+pub fn quadratic(p: &Problem, lim: PolyLimits) -> Option<ProofCert> {
+    if p.variables.len() > 8 || !(p.goal.lhs.has_radicals() || p.goal.rhs.has_radicals()) {
+        return None;
+    }
+    let (mut b, target, _, strict) = sparse_sos::lower_poly_target(p, lim)?;
+    if strict
+        || b.radical_lifts
+            .iter()
+            .any(|r| !r.radicand.free_vars().is_empty())
+    {
+        return None;
+    }
+    let id = eliminate(&mut b, &target, &p.variables)?;
+    let cert = b.finish(id);
+    p.check_proof(&cert, lim).ok()?;
+    Some(cert)
+}

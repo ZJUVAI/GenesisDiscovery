@@ -77,6 +77,19 @@ pub struct SearchSession {
     hits: std::sync::atomic::AtomicUsize,
 }
 impl SearchSession {
+    pub(crate) fn cached(&self, p: &Problem) -> Option<ProofCert> {
+        let facts = self.facts.lock().ok()?;
+        let c = facts.get(p).cloned().or_else(|| facts.derive(p))?;
+        self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(c)
+    }
+    pub(crate) fn remember(&self, p: &Problem, c: &ProofCert) {
+        if let Ok(v) = p.check_proof(c, PolyLimits::default())
+            && let Ok(mut f) = self.facts.lock()
+        {
+            f.insert(v);
+        }
+    }
     pub fn hits(&self) -> usize {
         self.hits.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -86,25 +99,19 @@ impl SearchSession {
         config: &ProverConfig,
         trace: Option<&mut Vec<crate::search::Attempt>>,
     ) -> SolveOutcome {
-        if let Ok(facts) = self.facts.lock()
-            && let Some(cert) = facts.get(p).cloned().or_else(|| facts.derive(p))
-        {
-            self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return SolveOutcome::Proved(cert);
+        if let Some(c) = self.cached(p) {
+            return SolveOutcome::Proved(c);
         }
-        let out = crate::search::search(self, p, config, false, false, trace);
-        if let SolveOutcome::Proved(c) = &out
-            && let Ok(v) = p.check_proof(c, PolyLimits::default())
-            && let Ok(mut f) = self.facts.lock()
-        {
-            f.insert(v);
+        let out = crate::engine::arithmetic(self, p, config, false, false, trace);
+        if let SolveOutcome::Proved(c) = &out {
+            self.remember(p, c)
         }
         out
     }
 }
 impl Strategy for SearchSession {
     fn name(&self) -> &'static str {
-        "baseline_l0_v0"
+        "v6"
     }
     fn solve(&self, p: &Problem, config: &ProverConfig) -> SolveOutcome {
         self.run(p, config, None)
@@ -119,27 +126,9 @@ impl SearchSession {
         action: &crate::step_env::StepAction,
         cfg: &ProverConfig,
     ) -> Result<ProofCert, String> {
-        let plan = crate::step_env::Reduction::plan(p, action)?;
-        if plan.subgoals().is_empty() {
-            return Err("expected a reduction".into());
-        }
-        let mut certs = Vec::new();
-        for (index, child) in plan.subgoals().iter().enumerate() {
-            match self.run(child, cfg, None) {
-                SolveOutcome::Proved(c) => certs.push(c),
-                SolveOutcome::Unknown { reason } => {
-                    return Err(format!("child {index} unknown ({reason})"));
-                }
-                SolveOutcome::Disproved(_) => return Err(format!("child {index} refuted")),
-            }
-        }
-        let cert = plan.compose(&certs, PolyLimits::default())?;
-        let checked = p
-            .check_proof(&cert, PolyLimits::default())
-            .map_err(|e| e.to_string())?;
-        if let Ok(mut f) = self.facts.lock() {
-            f.insert(checked);
-        }
+        let cert =
+            crate::engine::solve_action(self, p, action, cfg).ok_or("reduction did not close")?;
+        self.remember(p, &cert);
         Ok(cert)
     }
 }

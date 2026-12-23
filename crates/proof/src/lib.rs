@@ -1,5 +1,6 @@
 //! Untrusted construction of L0 proof certificates. No solver dependency.
 pub mod builder;
+pub mod ir;
 mod linear;
 mod order;
 pub use order::prove_order_cert;
@@ -10,3 +11,5 @@ pub use roots::{lift_roots, lift_roots_with};
 pub mod facts;
 pub mod ideal;
 pub use facts::{DomainObligation, Sign};
+
+pub mod branches;

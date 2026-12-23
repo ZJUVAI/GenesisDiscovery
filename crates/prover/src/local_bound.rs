@@ -23,15 +23,7 @@ const MAX_CANDIDATES_PER_PROBLEM: usize = 64;
 const MAX_RESIDUAL_SOS_ATTEMPTS: usize = 8;
 const PRUNE_EVAL_CAP: usize = 64;
 
-fn flatten_add<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
-    match e {
-        Expr::Add(a, b) => {
-            flatten_add(a, out);
-            flatten_add(b, out);
-        }
-        other => out.push(other),
-    }
-}
+use crate::terms::summands as flatten_add;
 
 /// Deterministic PRNG for admissible domain sampling (never produces a `Disproved` verdict).
 struct DetRng(u64);

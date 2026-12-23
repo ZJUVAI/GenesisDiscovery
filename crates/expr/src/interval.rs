@@ -125,7 +125,10 @@ impl Interval {
     }
 
     pub fn pow_i32(&self, exp: i32) -> Result<Self, IntervalError> {
-        if exp == i32::MIN {
+        if exp == i32::MIN
+            || !crate::ast::power_fits(&self.lo, exp.unsigned_abs())
+            || !crate::ast::power_fits(&self.hi, exp.unsigned_abs())
+        {
             return Err(IntervalError::UnsupportedExponent);
         }
         if exp == 0 {

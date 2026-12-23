@@ -7,58 +7,12 @@ use std::collections::BTreeSet;
 /// A candidate decomposition A = L diag(d) L^T over real algebraic numbers.
 /// A zero diagonal pivot of a PSD matrix requires a zero residual column.
 /// Return None on an indefinite matrix or exhausted algebraic arithmetic.
-pub struct AlgebraicLdlt {
-    pub lower: Vec<Vec<expr::Algebraic>>,
-    pub diagonal: Vec<expr::Algebraic>,
-}
+pub type AlgebraicLdlt = field::Ldlt<expr::Algebraic>;
+pub mod extension;
+pub mod field;
 
 pub fn algebraic_ldlt(matrix: &[Vec<expr::Algebraic>]) -> Option<AlgebraicLdlt> {
-    use expr::Algebraic;
-    use std::cmp::Ordering::{Equal, Greater, Less};
-    let n = matrix.len();
-    if n > 16 || matrix.iter().any(|row| row.len() != n) {
-        return None;
-    }
-    for (i, row) in matrix.iter().enumerate() {
-        for (j, value) in row.iter().take(i).enumerate() {
-            if value.compare(&matrix[j][i])? != Equal {
-                return None;
-            }
-        }
-    }
-    let mut a = matrix.to_vec();
-    let mut lower = vec![vec![Algebraic::rational(Q::zero())?; n]; n];
-    let mut diagonal = Vec::new();
-    for k in 0..n {
-        lower[k][k] = Algebraic::rational(Q::one())?;
-        let pivot = a[k][k].clone();
-        diagonal.push(pivot.clone());
-        match pivot.sign()? {
-            Less => return None,
-            Equal => {
-                for row in a.iter().skip(k + 1) {
-                    if row[k].sign()? != Equal {
-                        return None;
-                    }
-                }
-            }
-            Greater => {
-                for i in k + 1..n {
-                    if a[i][k].sign()? == Equal {
-                        continue;
-                    }
-                    lower[i][k] = a[i][k].div(&pivot)?;
-                    for j in k + 1..=i {
-                        if a[j][k].sign()? == Equal {
-                            continue;
-                        }
-                        a[i][j] = a[i][j].sub(&lower[i][k].mul(&a[j][k])?)?;
-                    }
-                }
-            }
-        }
-    }
-    Some(AlgebraicLdlt { lower, diagonal })
+    field::ldlt(matrix)
 }
 /// Pivoted exact rational LDL^T decomposition of a symmetric matrix `q` (n x n)
 /// with respect to an arbitrary polynomial basis `basis`.

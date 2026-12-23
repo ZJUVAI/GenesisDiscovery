@@ -18,13 +18,13 @@
 //! sampling before calling the radical-free solver.
 
 use crate::counterexample::find_counterexample;
-use crate::holder::lift_case_split_cert;
 use crate::strategy::{ProverConfig, SolveOutcome, Strategy};
 use expr::{Expr, Poly, PolyLimits, RelOp, Relation};
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{Signed, Zero};
 use proof::CertBuilder;
+use proof::branches::lift_case_split_cert;
 use proof::relocate::shift_rule;
 use std::collections::BTreeMap;
 use verify::{Homogenization, L0Rule, Problem, ProofCert, RadicalLift, verify_proof};
@@ -41,15 +41,7 @@ struct SqrtTerm {
     is_recip: bool,
 }
 
-fn flatten_add<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
-    match e {
-        Expr::Add(a, b) => {
-            flatten_add(a, out);
-            flatten_add(b, out);
-        }
-        _ => out.push(e),
-    }
-}
+use crate::terms::summands as flatten_add;
 
 fn is_sqrt_call(e: &Expr) -> Option<&Expr> {
     if let Expr::Call(name, args) = e

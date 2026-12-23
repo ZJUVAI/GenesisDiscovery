@@ -1,0 +1,8 @@
+{
+  "variables": [["x","Real"]],
+  "assumptions": [],
+  "goal": {"Exists":["Real",{"Atom":{
+    "nodes":[{"Variable":"#0"},{"Mul":[0,0]},{"Variable":"x"}],
+    "lhs":1,"op":"Eq","rhs":2
+  }}]}
+}

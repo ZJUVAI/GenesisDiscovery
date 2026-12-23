@@ -1,0 +1,7 @@
+{
+  "variables": ["x"],
+  "assumptions": [
+    {"lhs":{"Var":"x"}, "op":"Gt", "rhs":{"Num":[[0,[]],[1,[1]]]}}
+  ],
+  "goal": {"lhs":{"Var":"x"}, "op":"Ge", "rhs":{"Num":[[0,[]],[1,[1]]]}}
+}

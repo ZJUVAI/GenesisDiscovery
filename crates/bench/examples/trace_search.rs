@@ -41,7 +41,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         if planner_only {
             let start = std::time::Instant::now();
-            let (cert, stats) = prover::planner::prove(&p, &ProverConfig::default(), &options);
+            let (cert, stats) = prover::planner::prove(&p, &ProverConfig::default(), options);
             let elapsed = start.elapsed().as_micros();
             if let Some(c) = &cert {
                 p.check_proof(c, PolyLimits::default())?;

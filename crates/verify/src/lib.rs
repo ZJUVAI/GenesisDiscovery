@@ -3,9 +3,14 @@
 mod checked;
 mod fixed;
 pub use checked::{Checked, VerifiedCounterexample, VerifiedProof};
+pub mod analysis;
 pub mod checker;
+pub mod logic;
 pub mod model;
+pub mod optimum;
+pub mod partition;
 pub mod pcf;
+pub mod real;
 
 pub use checker::{DomainViolationCert, verify_attainment, verify_domain_violation};
 pub use checker::{VerifyError, verify_counterexample, verify_proof};

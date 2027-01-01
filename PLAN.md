@@ -110,8 +110,8 @@ Detailed logs are archived in [docs/HISTORY.md](docs/HISTORY.md).
 | **Stage 6** | **Done** | Track B | Pure-Rust verifier upgrades (2D boundary closure, `ExactBinomialSeriesLiftCert`, Depth-4 PCFs) & 161 `proved` certs. |
 | **Stage 7** | **Done** | Track A | Multi-phase ($K \ge 3$) `sharp_param` verifier & 6 $K=3/K=4$ sharp theorems (8,110 L0 steps). |
 | **Stage 8** | **Done** | 70% B / 30% A | L2 full-text/OEIS audit (`5` `L2-Confirmed` across `21` arXiv sources + `35` OEIS queries), Row 138 `proved` (`ShiftDeformedTwoIndexSumCert`, `known` via `2610.16844`), & `LocalIndex` upgrade (`local_hits = 1`, `-1` net on Suites 4–6; 0 false proofs). |
-| **Stage 9** | **Next** | 70% B / 30% A | Pure-Rust high-precision PSLQ/LLL relation finder + hypergeometric transform / creative telescoping verifier; non-reducible $K \ge 3$ radical envelopes. |
-| **Stage 10** | Planned | 70% B / 30% A | Pure-Rust Conservative Matrix Field (CMF) + coboundary PCF & irrationality-measure verifier; cumulative ≥ 15 L2 results. |
+| **Stage 9** | **Done** | 70% B / 30% A | Pure-Rust `creative_telescoping` verifier (`19/19`), `pslq` LLL (`7/7`), `291` `HypergeomTransformCert` + `1,200` `TransformedSeriesCert` (`proved`), `81` `9C` + `36` `9D` PSLQ (`numeric`), `4` $K=3$ `sharp_stage9` theorems, & 5,000-item baseline (`3,520` proved, `1,103` `unknown`); `0` new L2 (cumulative `5`). |
+| **Stage 10** | **Next** | 70% B / 30% A | Pure-Rust Conservative Matrix Field (CMF) + coboundary PCF & irrationality-measure verifier + first Prover Core Upgrade wave. |
 | **Stage 11** | Planned | 30% B / 70% A | Major pure-symbolic prover upgrade targeting the 1,094 `unknown` items (radical elimination, symmetry SOS, parametric shifts) → ≥ 3,800 proved (76%+). |
 | **Stage 12** | Planned | 70% B / 30% A | End-to-end automated pure-symbolic discovery loop (PSLQ + CMF + WZ + hypergeometric) → cumulative ≥ 25 independent L2 results. |
 | **Stage 13** | Planned | Both | Final pure-symbolic prover + lemma-bank integration & full 5,000-item replay → ≥ 4,000 proved (≥ 80%), 0 false proofs. |
@@ -324,16 +324,23 @@ Detailed logs are archived in [docs/HISTORY.md](docs/HISTORY.md).
   - Exported `2,239` flat pure-L0 lemmas (`0` `benchmarks/` refs); equal-budget 3-way ablation (`--threads 32 --timeout 15`, `100%` offline replay, **0 false proofs**): Suite 4 `634 / 631 / 632`, Suite 5 `606 / 606 / 606`, Suite 6 `293 / 293 / 294` (`local_attempts = 195`, `local_term_hits = 724`, **`local_hits = 1`** solving `567_neq_P63`, net delta `-1` vs `+20` target — signaling that `BaselineStrategy` already handles single-step reductions and general core prover upgrades are needed).
 - Audited by GPT 6.3 Astra strict read-only review (H1, H2, M1–M4, L1–L2 resolved).
 
-### Phase I (Stage 9) — Pure-Symbolic PSLQ/LLL & Hypergeometric Engine (Next)
-- **Stage 9 (Next)**:
-  - **Track B (70%)**: Build a pure-Rust **high-precision PSLQ/LLL relation finder** targeting
-    $\zeta(3), \zeta(5), G, 1/\pi, \ln 2, \beta(3)$ and a pure-Rust **hypergeometric transform
-    / creative telescoping verifier** in `crates/verify`.
-  - **Track A (30%)**: Filter out reducible linear-combination templates and discover genuinely
-    non-reducible $K \ge 3$ asymmetric radical sharp inequalities (L2-audited).
+### Stage 9 — Pure-Symbolic PSLQ/LLL, Creative Telescoping & Unknown Taxonomy (Done)
+**Deliverables.**
+- **Pure-Rust Creative Telescoping Verifier ([creative_telescoping.rs](crates/verify/src/creative_telescoping.rs), zero C deps, `19/19` tests)**:
+  added order `1..=4` `FiniteCreativeTelescopingCert`, `HypergeomTransformCert`, and `TransformedSeriesCert` with extended-triangle $0..U_{\text{ext}}(n)+1$ non-vanishing checks, exact canonical polynomial clearing, and paired geometric contraction bounds.
+- **High-Precision Integral LLL/PSLQ & Track B Discovery ([pslq.rs](crates/discover/src/pslq.rs) `7/7` tests, [track_b_stage9.rs](crates/discover/src/bin/track_b_stage9.rs), [TRACK_B_STAGE9_DISCOVERIES.md](docs/TRACK_B_STAGE9_DISCOVERIES.md), `41.37 s`)**:
+  - `9A` (`proved`): `291` non-trivial `HypergeomTransformCert`s (`103` `Sum == Sum`, `188` `Sum == ClosedTerm`; `order 1 = 192`, `order 2 = 99`).
+  - `9B`: `1,200` `proved` `TransformedSeriesCert` series equalities + `20` `numeric` 640/768-bit PSLQ closed-form identifications.
+  - `9C` & `9D` (`numeric`): `81` `9C` hits across `7` `(a, b, z)` kernels + `36` `9D` hits (`11` harmonic `9D-A` + `25` mixed-binomial `9D-B`, `19` high-weight) surviving finite 8-term `TrackBRegistry` fingerprint filtering; `22/22` negative mutations rejected.
+- **Track A Non-Reducible $K = 3$ Theorems & 5,000-Item Unknown Taxonomy ([sharp_stage9.rs](crates/discover/src/bin/sharp_stage9.rs), [TRACK_A_STAGE9_DISCOVERIES.md](docs/TRACK_A_STAGE9_DISCOVERIES.md), [PROVER_UNKNOWN_TAXONOMY.md](docs/PROVER_UNKNOWN_TAXONOMY.md))**:
+  - `4/4` `proved` $K = 3$ radical sharp theorems (`9T1`–`9T4`, `3,805` pure-L0 steps, `14/14` `disproved` boundary counterexamples, `24/24` mutations rejected; `9T2`/`9T4` pass Gate 3 on actual gaps, `9T1`/`9T3` surrogate diagnostic only).
+  - Full 5,000-item pure-symbolic baseline (`--threads 32 --timeout 15`, `100%` offline replay, **0 false proofs**): **`3,520` proved (`70.40%`)**, `377` disproved (`7.54%`), **`3,897` solved (`77.94%`)**, **`1,103` unknown (`22.06%`)** (`674` 3-var, `611` rational, `292` radical, `548` symmetric, `237` cyclic).
+- **L2 Audit & Astra Review ([STAGE9_L2_AUDIT.md](docs/STAGE9_L2_AUDIT.md))**:
+  - `0` new `L2-Confirmed` families in Stage 9 (cumulative **`5`** inherited arXiv/OEIS-screened: `3` unqualified + `2` corpus-qualified; `8` `L1-Only` Track A/B families; terminating binomial CT & Beta-integral `9C` downgraded to `Known`).
+  - Audited by GPT 6.3 Astra strict read-only review (H1–H3, M1–M5, L1–L2, and `U_ext(n)+1` pole regression test resolved).
 
-### Phase II (Stages 10–11) — New Pure-Symbolic Engines (CMF & Prover Core Upgrade) (Planned)
-- **Stage 10 (Planned)**:
+### Phase II (Stages 10–11) — New Pure-Symbolic Engines (CMF & Prover Core Upgrade) (Next)
+- **Stage 10 (Next)**:
   - **Track B (70%)**: Build a pure-Rust **Conservative Matrix Field (CMF)** & coboundary PCF
     discovery engine plus an **irrationality-measure verifier** in `crates/verify`; combine PSLQ,
     CMF, and creative telescoping to reach **≥ 15 cumulative independent L2 results**.

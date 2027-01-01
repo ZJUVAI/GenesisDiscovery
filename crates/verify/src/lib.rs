@@ -8,6 +8,7 @@ pub mod axis;
 pub mod axis_counts;
 pub mod binomial_log;
 pub mod checker;
+pub mod creative_telescoping;
 pub mod deform_series;
 pub mod delay;
 pub mod dilog;

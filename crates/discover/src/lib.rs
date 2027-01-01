@@ -18,6 +18,7 @@ pub mod generalize;
 pub mod generate;
 pub mod knowledge;
 pub mod migration;
+pub mod pslq;
 pub mod registry;
 pub mod relations;
 pub mod retrieve;

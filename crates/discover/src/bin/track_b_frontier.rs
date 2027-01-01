@@ -2882,6 +2882,8 @@ fn try_bauer_muir_step(
         b1,
         a2,
         b2,
+        a_overrides: Vec::new(),
+        b_overrides: Vec::new(),
         a: new_a,
         b: new_b,
     };
@@ -2891,6 +2893,7 @@ fn try_bauer_muir_step(
         source: source.clone(),
         source_cert: Box::new(source_cert.clone()),
         w: w.clone(),
+        prefix_scales: Vec::new(),
         convergence: conv,
     };
     verify_parametric_pcf(&target, &cert).ok()?;
@@ -3068,6 +3071,8 @@ fn build_euler_pcf(
         b1: b1_ov,
         a2: None,
         b2: None,
+        a_overrides: Vec::new(),
+        b_overrides: Vec::new(),
         a,
         b,
     };
@@ -3431,11 +3436,13 @@ fn run_family4_parametric_pcf(registry: &TrackBRegistry) -> discover::Result<Val
                     source,
                     source_cert,
                     w,
+                    prefix_scales,
                     convergence,
                 } => ParametricPcfCert::BauerMuir {
                     source,
                     source_cert,
                     w: w.add(&BivPoly::one()),
+                    prefix_scales,
                     convergence,
                 },
                 other => other,

@@ -30,12 +30,22 @@
 //! When `C_{p - 1} == 0`, the `L_{a, 2}(r)` term vanishes and `K_p(r)` reduces to a
 //! polynomial plus `L_a(r)` closed form.
 //!
-//! Symbolic certificates verified by this module carry [`crate::EvidenceLevel::Checked`],
-//! because the Lagrange-Fuss-Catalan series expansion and integral definitions of
-//! `L_a(r)` and `L_{a, 2}(r)` remain external analytic hypotheses outside the algebraic
-//! derivative identities. Rational-point interval checks provide consistency and
-//! disproof guards only; they are never standalone proofs of equality.
+//! Symbolic certificates verified by [`check_generating_function`] and
+//! [`check_multi_shift_lift`] carry [`crate::EvidenceLevel::Checked`], because the
+//! Lagrange-Fuss-Catalan series expansion and integral definitions of `L_a(r)` and
+//! `L_{a, 2}(r)` remain external analytic hypotheses outside the algebraic derivative
+//! identities. Rational-point interval checks provide consistency and disproof guards
+//! only; they are never standalone proofs of equality.
+//!
+//! By contrast, [`ExactBinomialSeriesLiftCert`] verified by
+//! [`verify_exact_binomial_series_lift`] carries [`crate::EvidenceLevel::Proved`]:
+//! for `p >= 2`, shifts `j_r >= 1`, and rational `u0` in `(0, 1 / p)`, the change of
+//! variables `z(u) = u * (1 - u)^(p - 1)` is an exact strictly monotone bijection from
+//! `[0, u0]` to `[0, z0]` with `B_p(z)^j = (1 - u)^(-j)`. Exact polynomial division at
+//! `u = 0`, exact formal differentiation of `Q(u) + c_log * ln(1 - u)`, and exact
+//! endpoint evaluation close the identity in `Q[u]` and `Q`.
 
+use crate::EvidenceLevel;
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{One, Signed, Zero};
@@ -57,12 +67,22 @@ pub const MIN_POWER: usize = 2;
 pub const MAX_POWER: usize = 5;
 /// Maximum evaluation points in a [`GeneratingFunctionCert`].
 pub const MAX_EVAL_POINTS: usize = 64;
+/// Maximum supported Fuss-Catalan order `p` in [`ExactBinomialSeriesLiftCert`].
+pub const MAX_BINOMIAL_P: usize = 25;
+/// Maximum supported power `j` in [`ExactBinomialSeriesLiftCert`].
+pub const MAX_BINOMIAL_J: usize = 64;
+/// Maximum weighted terms in [`ExactBinomialSeriesLiftCert`].
+pub const MAX_BINOMIAL_TERMS: usize = 32;
 
 const MAX_CERT_BITS: u64 = 8192;
 const MAX_INTERVAL_LOG10_TOL: u32 = 64;
 const MAX_INTERVAL_ITERS: u32 = 4096;
 const MAX_INTERVAL_R_BITS: u64 = 24;
 const MAX_INTERVAL_ACCUM_BITS: u64 = 65_536;
+// Trusted rule note (`verify::fuss_catalan` profile):
+// The all-orders Lagrange inversion identity B_p(z)^j = (1 - u)^(-j) under z = u(1 - u)^(p - 1)
+// is a trusted axiom of this profile; the finite n = 0..5 check below is a sanity guard.
+const HYPERGEOM_RATIO_CHECK_N: usize = 5;
 
 /// Error returned when a Fuss-Catalan or multi-shift lift certificate is invalid.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -97,6 +117,16 @@ pub enum FussCatalanError {
     ClosedFormMismatch,
     #[error("interval consistency check failed: {0}")]
     IntervalCheckFailed(String),
+    #[error("claimed z0 does not equal u0 * (1 - u0)^(p - 1)")]
+    ZPointMismatch,
+    #[error("integrand numerator is not divisible by u at u = 0")]
+    ZeroPoleNotDivisible,
+    #[error("antiderivative derivative does not match exact integrand")]
+    AntiderivativeMismatch,
+    #[error("claimed endpoint evaluation does not match antiderivative")]
+    EndpointMismatch,
+    #[error("Lagrange-Burmann hypergeometric check failed for j = {j} at n = {n}")]
+    HypergeometricRatioMismatch { j: usize, n: usize },
 }
 
 /// Certificate for the algebraic Fuss-Catalan generating function `z(r) = r^m (1 - r^m)^(j - 1)`
@@ -148,6 +178,69 @@ pub struct MultiShiftLiftCert {
     pub log_coeff: BigRational,
     /// Final coefficient `C_{power - 1}` of `L_{a, 2}(r)` (zero when `power == 2` or canceled).
     pub dilog_coeff: BigRational,
+}
+
+/// One weighted power term `(j, weight)` in an [`ExactBinomialSeriesLiftCert`],
+/// representing `weight * (B_p(z)^j - 1) / z`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BinomialPowerTerm {
+    pub j: usize,
+    pub weight: BigRational,
+}
+
+/// Exact rational-parameterized higher-power Fuss-Catalan series lift certificate.
+///
+/// Certifies at `z0 = u0 * (1 - u0)^(p - 1)` with `u0 in Q cap (0, 1 / p)` that:
+///
+/// `sum_{n >= 1} (sum_r w_r * d_n(j_r)) * z0^n / n = claimed_rational + claimed_log_coeff * ln(1 - u0)`,
+///
+/// where `d_n(j) = (j / (p * n + j)) * C(p * n + j, n)` satisfies `B_p(z)^j = sum_{n >= 0} d_n(j) z^n`
+/// and `B_p(z) = 1 + z * B_p(z)^p = (1 - u)^(-1)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExactBinomialSeriesLiftCert {
+    pub p: usize,
+    pub u0: BigRational,
+    pub z0: BigRational,
+    pub terms: Vec<BinomialPowerTerm>,
+    /// Coefficients `[a_1, ..., a_K]` of `Q(u) = sum_{k = 1}^{K} a_k / (1 - u)^k`
+    /// where `K = max_r j_r`.
+    pub pole_coeffs: Vec<BigRational>,
+    /// Coefficient `c_log` of `ln(1 - u)` in the antiderivative `Q(u) + c_log * ln(1 - u)`.
+    pub log_coeff: BigRational,
+    /// Claimed exact rational value `Q(u0) - Q(0)`.
+    pub claimed_rational: BigRational,
+    /// Claimed exact coefficient of `ln(1 - u0)` in the evaluated identity.
+    pub claimed_log_coeff: BigRational,
+    /// Optional exact rational interval sanity check precision (`10^(-tol)`).
+    #[serde(default)]
+    pub interval_check_log10_tol: Option<u32>,
+}
+
+/// Verified verdict returned by [`verify_exact_binomial_series_lift`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExactBinomialSeriesLiftResult {
+    /// Formal evidence level (always [`EvidenceLevel::Proved`] on success).
+    pub evidence: EvidenceLevel,
+    /// Verified Fuss-Catalan order `p >= 2`.
+    pub p: usize,
+    /// Verified branch parameter `u0` in `(0, 1 / p)`.
+    pub u0: BigRational,
+    /// Verified evaluation point `z0 = u0 * (1 - u0)^(p - 1)`.
+    pub z0: BigRational,
+    /// Exact contraction ratio `rho = z0 * p^p / (p - 1)^(p - 1)` in `(0, 1)`.
+    pub contraction_ratio: BigRational,
+    /// Verified exact rational part `Q(u0) - Q(0)`.
+    pub rational_part: BigRational,
+    /// Verified exact coefficient of `ln(1 - u0)`.
+    pub log_coeff: BigRational,
+    /// True when `log_coeff == 0` (the series evaluates to a pure rational number).
+    pub is_pure_rational: bool,
+    /// Maximum power `K = max_r j_r` (pole order of `Q(u)` at `u = 1`).
+    pub max_power: usize,
+    /// Whether the optional exact rational interval sanity check was executed.
+    pub interval_checked: bool,
 }
 
 fn int(v: usize) -> BigRational {
@@ -263,6 +356,162 @@ fn one_minus_c_rm(m: usize, c: usize) -> Vec<BigRational> {
     out[0] = BigRational::one();
     out[m] = -int(c);
     poly_trim(out)
+}
+
+fn poly_add(a: &[BigRational], b: &[BigRational]) -> Vec<BigRational> {
+    let len = a.len().max(b.len());
+    let mut out = vec![BigRational::zero(); len];
+    for (i, c) in a.iter().enumerate() {
+        out[i] += c;
+    }
+    for (i, c) in b.iter().enumerate() {
+        out[i] += c;
+    }
+    poly_trim(out)
+}
+
+fn poly_sub(a: &[BigRational], b: &[BigRational]) -> Vec<BigRational> {
+    let len = a.len().max(b.len());
+    let mut out = vec![BigRational::zero(); len];
+    for (i, c) in a.iter().enumerate() {
+        out[i] += c;
+    }
+    for (i, c) in b.iter().enumerate() {
+        out[i] -= c;
+    }
+    poly_trim(out)
+}
+
+fn poly_scale(a: &[BigRational], factor: &BigRational) -> Vec<BigRational> {
+    if a.is_empty() || factor.is_zero() {
+        return Vec::new();
+    }
+    poly_trim(a.iter().map(|c| c * factor).collect())
+}
+
+fn poly_mul_trunc(a: &[BigRational], b: &[BigRational], max_deg: usize) -> Vec<BigRational> {
+    if a.is_empty() || b.is_empty() {
+        return Vec::new();
+    }
+    let len = (a.len() + b.len() - 1).min(max_deg + 1);
+    let mut out = vec![BigRational::zero(); len];
+    for (i, ca) in a.iter().enumerate() {
+        if i > max_deg || ca.is_zero() {
+            continue;
+        }
+        let max_j = max_deg - i;
+        for (j, cb) in b.iter().enumerate().take(max_j + 1) {
+            if !cb.is_zero() {
+                out[i + j] += ca * cb;
+            }
+        }
+    }
+    poly_trim(out)
+}
+
+fn poly_div_exact_u(p: &[BigRational]) -> Result<Vec<BigRational>, FussCatalanError> {
+    let trimmed = poly_trim(p.to_vec());
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !trimmed[0].is_zero() {
+        return Err(FussCatalanError::ZeroPoleNotDivisible);
+    }
+    let quotient = poly_trim(trimmed[1..].to_vec());
+    let u_poly = vec![BigRational::zero(), BigRational::one()];
+    if poly_mul(&u_poly, &quotient) != trimmed {
+        return Err(FussCatalanError::ZeroPoleNotDivisible);
+    }
+    Ok(quotient)
+}
+
+fn binomial_bigint(n: usize, k: usize) -> BigInt {
+    if k > n {
+        return BigInt::zero();
+    }
+    let k = k.min(n - k);
+    let mut acc = BigInt::one();
+    for i in 1..=k {
+        acc *= BigInt::from(n - k + i);
+        acc /= BigInt::from(i);
+    }
+    acc
+}
+
+/// Compute the exact Fuss-Catalan / Raney series coefficient
+/// `d_n(j) = (j / (p * n + j)) * C(p * n + j, n)` for `B_p(z)^j = sum_{n >= 0} d_n(j) z^n`.
+pub fn fuss_catalan_coeff(p: usize, j: usize, n: usize) -> Result<BigRational, FussCatalanError> {
+    if !(2..=MAX_BINOMIAL_P).contains(&p) {
+        return Err(FussCatalanError::InvalidParameters(format!(
+            "p = {p} must be in 2..={MAX_BINOMIAL_P}"
+        )));
+    }
+    if !(1..=MAX_BINOMIAL_J).contains(&j) {
+        return Err(FussCatalanError::InvalidParameters(format!(
+            "j = {j} must be in 1..={MAX_BINOMIAL_J}"
+        )));
+    }
+    let Some(pn_plus_j) = p.checked_mul(n).and_then(|v| v.checked_add(j)) else {
+        return Err(FussCatalanError::InvalidParameters(
+            "overflow computing p * n + j".into(),
+        ));
+    };
+    let numer = BigInt::from(j) * binomial_bigint(pn_plus_j, n);
+    let denom = BigInt::from(pn_plus_j);
+    Ok(BigRational::new(numer, denom))
+}
+
+/// Compute the exact Lagrange-Burmann hypergeometric term ratio
+/// `d_{n + 1}(j) / d_n(j) = prod_{k = 0}^{p - 1} (p * n + j + k) / ((n + 1) * prod_{k = 1}^{p - 1} ((p - 1) * n + j + k))`.
+pub fn fuss_catalan_term_ratio(
+    p: usize,
+    j: usize,
+    n: usize,
+) -> Result<BigRational, FussCatalanError> {
+    if !(2..=MAX_BINOMIAL_P).contains(&p) {
+        return Err(FussCatalanError::InvalidParameters(format!(
+            "p = {p} must be in 2..={MAX_BINOMIAL_P}"
+        )));
+    }
+    if !(1..=MAX_BINOMIAL_J).contains(&j) {
+        return Err(FussCatalanError::InvalidParameters(format!(
+            "j = {j} must be in 1..={MAX_BINOMIAL_J}"
+        )));
+    }
+    let Some(pn_plus_j) = p.checked_mul(n).and_then(|v| v.checked_add(j)) else {
+        return Err(FussCatalanError::InvalidParameters(
+            "overflow computing p * n + j".into(),
+        ));
+    };
+    let Some(pm1_n_plus_j) = (p - 1).checked_mul(n).and_then(|v| v.checked_add(j)) else {
+        return Err(FussCatalanError::InvalidParameters(
+            "overflow computing (p - 1) * n + j".into(),
+        ));
+    };
+    let Some(next_n) = n.checked_add(1) else {
+        return Err(FussCatalanError::InvalidParameters(
+            "overflow computing n + 1".into(),
+        ));
+    };
+    let mut numer = BigInt::one();
+    for k in 0..p {
+        let Some(fac) = pn_plus_j.checked_add(k) else {
+            return Err(FussCatalanError::InvalidParameters(
+                "overflow in hypergeometric ratio numerator".into(),
+            ));
+        };
+        numer *= BigInt::from(fac);
+    }
+    let mut denom = BigInt::from(next_n);
+    for k in 1..p {
+        let Some(fac) = pm1_n_plus_j.checked_add(k) else {
+            return Err(FussCatalanError::InvalidParameters(
+                "overflow in hypergeometric ratio denominator".into(),
+            ));
+        };
+        denom *= BigInt::from(fac);
+    }
+    Ok(BigRational::new(numer, denom))
 }
 
 /// Compute the exact Fuss-Catalan contraction ratio `rho = z(r) * j^j / (j - 1)^(j - 1)`
@@ -767,6 +1016,439 @@ pub fn check_multi_shift_interval_consistency(
     }
 }
 
+fn run_exact_binomial_interval_check(
+    cert: &ExactBinomialSeriesLiftCert,
+    rho: &BigRational,
+    log10_tol: u32,
+) -> Result<(), FussCatalanError> {
+    if log10_tol > MAX_INTERVAL_LOG10_TOL {
+        return Err(FussCatalanError::IntervalCheckFailed(format!(
+            "log10_tol = {log10_tol} exceeds limit {MAX_INTERVAL_LOG10_TOL}"
+        )));
+    }
+    if !within_bits(&cert.u0, MAX_INTERVAL_R_BITS) {
+        return Err(FussCatalanError::InvalidRational);
+    }
+    let eps = BigRational::new(BigInt::one(), BigInt::from(10u32).pow(log10_tol));
+
+    struct TermState<'a> {
+        j: usize,
+        weight: &'a BigRational,
+        weight_abs: BigRational,
+        d_curr: BigInt,
+    }
+
+    let mut states: Vec<TermState<'_>> = Vec::with_capacity(cert.terms.len());
+    for term in &cert.terms {
+        states.push(TermState {
+            j: term.j,
+            weight: &term.weight,
+            weight_abs: term.weight.abs(),
+            d_curr: BigInt::from(term.j), // d_1(j) = j
+        });
+    }
+
+    // Sum n = 1, 2, ... of (sum_r w_r * d_n(j_r)) * z0^n / n with exact geometric tail bounds:
+    // for all m >= n + 1, d_{m+1}(j) * z0 / d_m(j) < rho * max(1, (p * (n + 1) + j) / (p * (n + 2))).
+    let mut lhs_partial = BigRational::zero();
+    let mut z_pow = cert.z0.clone();
+    let mut n: usize = 1;
+
+    let lhs_tail = loop {
+        let mut weighted_d = BigRational::zero();
+        for st in &states {
+            weighted_d += st.weight * BigRational::from_integer(st.d_curr.clone());
+        }
+        lhs_partial += weighted_d * &z_pow / int(n);
+        z_pow *= &cert.z0;
+
+        let Some(next_n) = n.checked_add(1) else {
+            return Err(FussCatalanError::IntervalCheckFailed(
+                "iteration counter overflow".into(),
+            ));
+        };
+        let Some(next_n_plus_1) = next_n.checked_add(1) else {
+            return Err(FussCatalanError::IntervalCheckFailed(
+                "iteration counter overflow".into(),
+            ));
+        };
+
+        let mut all_contracting = true;
+        let mut tail_sum = BigRational::zero();
+        for st in &mut states {
+            let ratio = fuss_catalan_term_ratio(cert.p, st.j, n)?;
+            let next_d_num = &st.d_curr * ratio.numer();
+            if &next_d_num % ratio.denom() != BigInt::zero() {
+                return Err(FussCatalanError::HypergeometricRatioMismatch { j: st.j, n });
+            }
+            st.d_curr = next_d_num / ratio.denom();
+            if st.d_curr.bits() > MAX_INTERVAL_ACCUM_BITS {
+                return Err(FussCatalanError::IntervalCheckFailed(
+                    "series coefficient exceeds bit limit".into(),
+                ));
+            }
+            let q_bound = if st.j <= cert.p {
+                rho.clone()
+            } else {
+                let Some(num) = cert.p.checked_mul(next_n).and_then(|v| v.checked_add(st.j)) else {
+                    return Err(FussCatalanError::IntervalCheckFailed(
+                        "tail contraction bound numerator overflow".into(),
+                    ));
+                };
+                let Some(den) = cert.p.checked_mul(next_n_plus_1) else {
+                    return Err(FussCatalanError::IntervalCheckFailed(
+                        "tail contraction bound denominator overflow".into(),
+                    ));
+                };
+                rho * BigRational::new(BigInt::from(num), BigInt::from(den))
+            };
+            if q_bound >= BigRational::one() {
+                all_contracting = false;
+            } else if all_contracting {
+                let one_minus_q = BigRational::one() - q_bound;
+                let term_tail =
+                    (&st.weight_abs * BigRational::from_integer(st.d_curr.clone()) * &z_pow)
+                        / (int(next_n) * one_minus_q);
+                tail_sum += term_tail;
+            }
+        }
+
+        if !within_bits(&lhs_partial, MAX_INTERVAL_ACCUM_BITS)
+            || !within_bits(&z_pow, MAX_INTERVAL_ACCUM_BITS)
+            || !within_bits(&tail_sum, MAX_INTERVAL_ACCUM_BITS)
+        {
+            return Err(FussCatalanError::IntervalCheckFailed(
+                "series accumulation exceeds bit limit".into(),
+            ));
+        }
+
+        if all_contracting && tail_sum <= eps {
+            break tail_sum;
+        }
+        if next_n >= MAX_INTERVAL_ITERS as usize {
+            return Err(FussCatalanError::IntervalCheckFailed(
+                "series exceeded maximum iteration count".into(),
+            ));
+        }
+        n = next_n;
+    };
+
+    // Evaluate claimed_rational + claimed_log_coeff * ln(1 - u0) using
+    // ln(1 - u0) = -sum_{k >= 1} u0^k / k with exact geometric tail bound.
+    let mut rhs_partial = cert.claimed_rational.clone();
+    let log_tail = if cert.claimed_log_coeff.is_zero() {
+        BigRational::zero()
+    } else {
+        let c_abs = cert.claimed_log_coeff.abs();
+        let one_minus_u0 = BigRational::one() - &cert.u0;
+        let mut u_pow = cert.u0.clone();
+        let mut k: usize = 1;
+        loop {
+            rhs_partial -= &cert.claimed_log_coeff * &u_pow / int(k);
+            u_pow *= &cert.u0;
+            let Some(next_k) = k.checked_add(1) else {
+                return Err(FussCatalanError::IntervalCheckFailed(
+                    "log iteration counter overflow".into(),
+                ));
+            };
+            let tail = (&c_abs * &u_pow) / (int(next_k) * &one_minus_u0);
+            if !within_bits(&rhs_partial, MAX_INTERVAL_ACCUM_BITS)
+                || !within_bits(&u_pow, MAX_INTERVAL_ACCUM_BITS)
+                || !within_bits(&tail, MAX_INTERVAL_ACCUM_BITS)
+            {
+                return Err(FussCatalanError::IntervalCheckFailed(
+                    "log accumulation exceeds bit limit".into(),
+                ));
+            }
+            if tail <= eps {
+                break tail;
+            }
+            if next_k >= MAX_INTERVAL_ITERS as usize {
+                return Err(FussCatalanError::IntervalCheckFailed(
+                    "log series exceeded maximum iteration count".into(),
+                ));
+            }
+            k = next_k;
+        }
+    };
+
+    let diff = (lhs_partial - rhs_partial).abs();
+    let total_bound = lhs_tail + log_tail;
+    if diff <= total_bound {
+        Ok(())
+    } else {
+        Err(FussCatalanError::IntervalCheckFailed(
+            "exact binomial series partial sums disagree beyond exact tail bound".into(),
+        ))
+    }
+}
+
+fn verify_exact_binomial_series_lift_inner(
+    cert: &ExactBinomialSeriesLiftCert,
+    run_optional_interval: bool,
+) -> Result<ExactBinomialSeriesLiftResult, FussCatalanError> {
+    if !(2..=MAX_BINOMIAL_P).contains(&cert.p) {
+        return Err(FussCatalanError::InvalidParameters(format!(
+            "p = {} must be in 2..={MAX_BINOMIAL_P}",
+            cert.p
+        )));
+    }
+    if cert.terms.is_empty() || cert.terms.len() > MAX_BINOMIAL_TERMS {
+        return Err(FussCatalanError::InvalidParameters(format!(
+            "terms count {} must be in 1..={MAX_BINOMIAL_TERMS}",
+            cert.terms.len()
+        )));
+    }
+    if !within_bits(&cert.u0, MAX_CERT_BITS)
+        || !within_bits(&cert.z0, MAX_CERT_BITS)
+        || !within_bits(&cert.log_coeff, MAX_CERT_BITS)
+        || !within_bits(&cert.claimed_rational, MAX_CERT_BITS)
+        || !within_bits(&cert.claimed_log_coeff, MAX_CERT_BITS)
+        || cert
+            .pole_coeffs
+            .iter()
+            .any(|c| !within_bits(c, MAX_CERT_BITS))
+    {
+        return Err(FussCatalanError::InvalidRational);
+    }
+
+    let mut seen_j = BTreeSet::new();
+    let mut max_j: usize = 0;
+    for term in &cert.terms {
+        if !(1..=MAX_BINOMIAL_J).contains(&term.j) {
+            return Err(FussCatalanError::InvalidParameters(format!(
+                "j = {} must be in 1..={MAX_BINOMIAL_J}",
+                term.j
+            )));
+        }
+        if !within_bits(&term.weight, MAX_CERT_BITS) {
+            return Err(FussCatalanError::InvalidRational);
+        }
+        if term.weight.is_zero() {
+            return Err(FussCatalanError::InvalidParameters(
+                "power term weight must be non-zero".into(),
+            ));
+        }
+        if !seen_j.insert(term.j) {
+            return Err(FussCatalanError::DuplicateShift(term.j));
+        }
+        if term.j > max_j {
+            max_j = term.j;
+        }
+    }
+
+    // 1. Verify small-branch condition 0 < u0 < 1 / p, exact z0 = u0 * (1 - u0)^(p - 1),
+    // and strict small-branch convergence 0 < z0 < (p - 1)^(p - 1) / p^p.
+    let p_rat = int(cert.p);
+    let one_minus_p_u0 = BigRational::one() - &p_rat * &cert.u0;
+    if !cert.u0.is_positive() || !one_minus_p_u0.is_positive() {
+        return Err(FussCatalanError::OutOfSmallBranch);
+    }
+    let one_minus_u0 = BigRational::one() - &cert.u0;
+    if !one_minus_u0.is_positive() {
+        return Err(FussCatalanError::OutOfSmallBranch);
+    }
+    let expected_z0 = &cert.u0 * one_minus_u0.pow((cert.p - 1) as i32);
+    if cert.z0 != expected_z0 {
+        return Err(FussCatalanError::ZPointMismatch);
+    }
+    let radius_p = BigRational::new(
+        BigInt::from(cert.p - 1).pow((cert.p - 1) as u32),
+        BigInt::from(cert.p).pow(cert.p as u32),
+    );
+    if !cert.z0.is_positive() || cert.z0 >= radius_p {
+        return Err(FussCatalanError::OutOfSmallBranch);
+    }
+    let rho = &cert.z0 / &radius_p;
+    if !rho.is_positive() || rho >= BigRational::one() {
+        return Err(FussCatalanError::OutOfSmallBranch);
+    }
+
+    // Verify exact generating-function equation (1 - u)^(p - 1) = (1 - u)^p + z(u)
+    // and strict-monotonicity derivative z'(u) = (1 - u)^(p - 2) * (1 - p * u) in Q[u].
+    let u_poly = vec![BigRational::zero(), BigRational::one()];
+    let one_minus_u = vec![BigRational::one(), -BigRational::one()];
+    let one_minus_pu = vec![BigRational::one(), -p_rat];
+    let s_pm2 = poly_pow(&one_minus_u, cert.p - 2);
+    let s_pm1 = poly_mul(&s_pm2, &one_minus_u);
+    let s_p = poly_mul(&s_pm1, &one_minus_u);
+    let z_poly = poly_mul(&u_poly, &s_pm1);
+    if s_pm1 != poly_add(&s_p, &z_poly) {
+        return Err(FussCatalanError::GeneratingFunctionOdeMismatch);
+    }
+    if poly_deriv(&z_poly) != poly_mul(&s_pm2, &one_minus_pu) {
+        return Err(FussCatalanError::GeneratingFunctionOdeMismatch);
+    }
+
+    // 2. Verify Lagrange-Burmann initial value d_0(j) = 1, exact hypergeometric term ratio
+    // d_{n + 1}(j) / d_n(j), and truncated composition (1 - u)^j * sum d_n(j) z(u)^n == 1 (mod u^{M + 1}).
+    let mut z_trunc_pows: Vec<Vec<BigRational>> = Vec::with_capacity(HYPERGEOM_RATIO_CHECK_N + 1);
+    z_trunc_pows.push(vec![BigRational::one()]);
+    for _ in 0..HYPERGEOM_RATIO_CHECK_N {
+        let Some(prev) = z_trunc_pows.last() else {
+            return Err(FussCatalanError::GeneratingFunctionOdeMismatch);
+        };
+        z_trunc_pows.push(poly_mul_trunc(prev, &z_poly, HYPERGEOM_RATIO_CHECK_N));
+    }
+
+    let mut s_pows: Vec<Vec<BigRational>> = Vec::with_capacity(max_j + 1);
+    s_pows.push(vec![BigRational::one()]);
+    for _ in 0..max_j {
+        let Some(prev) = s_pows.last() else {
+            return Err(FussCatalanError::GeneratingFunctionOdeMismatch);
+        };
+        s_pows.push(poly_mul(prev, &one_minus_u));
+    }
+
+    for term in &cert.terms {
+        let d0 = fuss_catalan_coeff(cert.p, term.j, 0)?;
+        if d0 != BigRational::one() {
+            return Err(FussCatalanError::HypergeometricRatioMismatch { j: term.j, n: 0 });
+        }
+        let mut series_trunc = vec![BigRational::one()];
+        let mut d_curr = d0;
+        for (n, z_next_pow) in z_trunc_pows
+            .iter()
+            .enumerate()
+            .skip(1)
+            .take(HYPERGEOM_RATIO_CHECK_N)
+        {
+            let prev_n = n - 1;
+            let ratio = fuss_catalan_term_ratio(cert.p, term.j, prev_n)?;
+            let d_next_direct = fuss_catalan_coeff(cert.p, term.j, n)?;
+            let d_next_ratio = &d_curr * &ratio;
+            if !d_curr.is_positive() || d_next_ratio != d_next_direct {
+                return Err(FussCatalanError::HypergeometricRatioMismatch {
+                    j: term.j,
+                    n: prev_n,
+                });
+            }
+            series_trunc = poly_add(&series_trunc, &poly_scale(z_next_pow, &d_next_direct));
+            d_curr = d_next_direct;
+        }
+        let prod = poly_mul_trunc(&s_pows[term.j], &series_trunc, HYPERGEOM_RATIO_CHECK_N);
+        if prod != vec![BigRational::one()] {
+            return Err(FussCatalanError::HypergeometricRatioMismatch {
+                j: term.j,
+                n: HYPERGEOM_RATIO_CHECK_N,
+            });
+        }
+    }
+
+    // 3. Exact polynomial division by u confirming the u = 0 pole cancels identically:
+    // N(u) = sum_r w_r * (1 - (1 - u)^(j_r)) * (1 - u)^(K - j_r) = u * N_tilde(u).
+    let one_poly = vec![BigRational::one()];
+    let mut combined_num: Vec<BigRational> = Vec::new();
+    let mut combined_quotient: Vec<BigRational> = Vec::new();
+    for term in &cert.terms {
+        let a_r = poly_sub(&one_poly, &s_pows[term.j]);
+        let b_r = poly_div_exact_u(&a_r)?;
+        let lift_s = &s_pows[max_j - term.j];
+        let weighted_a = poly_scale(&poly_mul(&a_r, lift_s), &term.weight);
+        let weighted_b = poly_scale(&poly_mul(&b_r, lift_s), &term.weight);
+        combined_num = poly_add(&combined_num, &weighted_a);
+        combined_quotient = poly_add(&combined_quotient, &weighted_b);
+    }
+    let checked_quotient = poly_div_exact_u(&combined_num)?;
+    if checked_quotient != combined_quotient {
+        return Err(FussCatalanError::ZeroPoleNotDivisible);
+    }
+    let integrand_num = poly_mul(&checked_quotient, &one_minus_pu);
+
+    // 4. Exact formal antiderivative check in Q[u]:
+    // d/du [sum_{k = 1}^{K} a_k / (1 - u)^k + c_log * ln(1 - u)]
+    //   = (-c_log * (1 - u)^K + sum_{k = 1}^{K} k * a_k * (1 - u)^(K - k)) / (1 - u)^(K + 1).
+    if cert.pole_coeffs.len() != max_j {
+        return Err(FussCatalanError::WitnessLengthMismatch {
+            step: 1,
+            expected: max_j,
+            got: cert.pole_coeffs.len(),
+        });
+    }
+    let neg_c_log = -cert.log_coeff.clone();
+    let mut deriv_num = poly_scale(&s_pows[max_j], &neg_c_log);
+    for (idx, a_k) in cert.pole_coeffs.iter().enumerate() {
+        let k = idx + 1;
+        let coeff = a_k * int(k);
+        let term_poly = poly_scale(&s_pows[max_j - k], &coeff);
+        deriv_num = poly_add(&deriv_num, &term_poly);
+    }
+    if deriv_num != integrand_num {
+        return Err(FussCatalanError::AntiderivativeMismatch);
+    }
+
+    // 5. Exact endpoint check: Q(u0) - Q(0) == claimed_rational and c_log == claimed_log_coeff.
+    let inv_one_minus_u0 = BigRational::one() / &one_minus_u0;
+    let mut inv_pow = inv_one_minus_u0.clone();
+    let mut q_at_u0 = BigRational::zero();
+    let mut q_at_zero = BigRational::zero();
+    for a_k in &cert.pole_coeffs {
+        q_at_zero += a_k;
+        q_at_u0 += a_k * &inv_pow;
+        inv_pow *= &inv_one_minus_u0;
+    }
+    let rational_part = q_at_u0 - q_at_zero;
+    if rational_part != cert.claimed_rational || cert.log_coeff != cert.claimed_log_coeff {
+        return Err(FussCatalanError::EndpointMismatch);
+    }
+
+    // 6. Optional exact rational interval check comparing truncated series against closed form.
+    let interval_checked = if run_optional_interval {
+        if let Some(tol) = cert.interval_check_log10_tol {
+            run_exact_binomial_interval_check(cert, &rho, tol)?;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    Ok(ExactBinomialSeriesLiftResult {
+        evidence: EvidenceLevel::Proved,
+        p: cert.p,
+        u0: cert.u0.clone(),
+        z0: cert.z0.clone(),
+        contraction_ratio: rho,
+        is_pure_rational: cert.claimed_log_coeff.is_zero(),
+        rational_part,
+        log_coeff: cert.claimed_log_coeff.clone(),
+        max_power: max_j,
+        interval_checked,
+    })
+}
+
+/// Verify an [`ExactBinomialSeriesLiftCert`] and return [`EvidenceLevel::Proved`] on success.
+///
+/// Independently checks:
+/// 1. `p >= 2`, `j_r >= 1`, `0 < u0 < 1 / p`, `z0 == u0 * (1 - u0)^(p - 1)`, and
+///    small-branch convergence `0 < z0 < (p - 1)^(p - 1) / p^p`.
+/// 2. Generating-function functional equation, strictly monotone bijection derivative
+///    `z'(u) == (1 - u)^(p - 2) * (1 - p * u)`, and Lagrange-Burmann hypergeometric
+///    term ratios `d_{n + 1}(j_r) / d_n(j_r)` with `d_0(j_r) == 1`.
+/// 3. Exact polynomial division by `u` confirming the `u = 0` pole cancels identically.
+/// 4. Exact formal differentiation of `Q(u) + c_log * ln(1 - u)` against the reduced
+///    rational integrand in `Q[u]`.
+/// 5. Exact endpoint evaluation `Q(u0) - Q(0) == claimed_rational` and
+///    `log_coeff == claimed_log_coeff`.
+/// 6. Optional exact rational interval check when `interval_check_log10_tol` is `Some(tol)`.
+pub fn verify_exact_binomial_series_lift(
+    cert: &ExactBinomialSeriesLiftCert,
+) -> Result<ExactBinomialSeriesLiftResult, FussCatalanError> {
+    verify_exact_binomial_series_lift_inner(cert, true)
+}
+
+/// Verify an [`ExactBinomialSeriesLiftCert`] and run an exact `BigRational` interval check
+/// comparing the truncated Fuss-Catalan series against `claimed_rational + claimed_log_coeff * ln(1 - u0)`
+/// to tolerance `10^(-log10_tol)`.
+pub fn check_exact_binomial_series_interval(
+    cert: &ExactBinomialSeriesLiftCert,
+    log10_tol: u32,
+) -> Result<(), FussCatalanError> {
+    let result = verify_exact_binomial_series_lift_inner(cert, false)?;
+    run_exact_binomial_interval_check(cert, &result.contraction_ratio, log10_tol)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1092,5 +1774,486 @@ mod tests {
                 shift: 2,
             })
         );
+    }
+
+    fn p2_pure_rational_cert() -> ExactBinomialSeriesLiftCert {
+        // p = 2, u0 = 1/3 < 1/2, z0 = 2/9:
+        // sum_{n >= 1} ((d_n(2) - d_n(1)) / n) * (2/9)^n = 3/8.
+        ExactBinomialSeriesLiftCert {
+            p: 2,
+            u0: rat(1, 3),
+            z0: rat(2, 9),
+            terms: vec![
+                BinomialPowerTerm {
+                    j: 2,
+                    weight: rat(1, 1),
+                },
+                BinomialPowerTerm {
+                    j: 1,
+                    weight: rat(-1, 1),
+                },
+            ],
+            pole_coeffs: vec![rat(2, 1), rat(-1, 2)],
+            log_coeff: rat(0, 1),
+            claimed_rational: rat(3, 8),
+            claimed_log_coeff: rat(0, 1),
+            interval_check_log10_tol: Some(20),
+        }
+    }
+
+    #[test]
+    fn verifies_exact_binomial_p2_pure_rational_and_single_log()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Pure rational: sum_{n >= 1} ((C_{n+1} - C_n) / n) * (2/9)^n = 3/8.
+        let pure_cert = p2_pure_rational_cert();
+        let pure_res = verify_exact_binomial_series_lift(&pure_cert)?;
+        assert_eq!(pure_res.evidence, EvidenceLevel::Proved);
+        assert!(pure_res.is_pure_rational);
+        assert!(pure_res.interval_checked);
+        assert_eq!(pure_res.rational_part, rat(3, 8));
+        assert_eq!(pure_res.log_coeff, rat(0, 1));
+        assert_eq!(pure_res.contraction_ratio, rat(8, 9));
+
+        // Single log: sum_{n >= 1} (C_n / n) * (3/16)^n = -1/3 - 2 * ln(3/4).
+        let log_cert = ExactBinomialSeriesLiftCert {
+            p: 2,
+            u0: rat(1, 4),
+            z0: rat(3, 16),
+            terms: vec![BinomialPowerTerm {
+                j: 1,
+                weight: rat(1, 1),
+            }],
+            pole_coeffs: vec![rat(-1, 1)],
+            log_coeff: rat(-2, 1),
+            claimed_rational: rat(-1, 3),
+            claimed_log_coeff: rat(-2, 1),
+            interval_check_log10_tol: Some(20),
+        };
+        let log_res = verify_exact_binomial_series_lift(&log_cert)?;
+        assert_eq!(log_res.evidence, EvidenceLevel::Proved);
+        assert!(!log_res.is_pure_rational);
+        assert!(log_res.interval_checked);
+        assert_eq!(log_res.rational_part, rat(-1, 3));
+        assert_eq!(log_res.log_coeff, rat(-2, 1));
+        assert_eq!(log_res.contraction_ratio, rat(3, 4));
+
+        // Higher-power j > p pure rational:
+        // p = 2, u0 = 1/4, z0 = 3/16, (j = 5, w = 1) + (j = 1, w = -1) => 6851/4860.
+        let high_j_cert = ExactBinomialSeriesLiftCert {
+            p: 2,
+            u0: rat(1, 4),
+            z0: rat(3, 16),
+            terms: vec![
+                BinomialPowerTerm {
+                    j: 5,
+                    weight: rat(1, 1),
+                },
+                BinomialPowerTerm {
+                    j: 1,
+                    weight: rat(-1, 1),
+                },
+            ],
+            pole_coeffs: vec![rat(2, 1), rat(1, 2), rat(1, 3), rat(1, 4), rat(-1, 5)],
+            log_coeff: rat(0, 1),
+            claimed_rational: rat(6851, 4860),
+            claimed_log_coeff: rat(0, 1),
+            interval_check_log10_tol: Some(20),
+        };
+        let high_j_res = verify_exact_binomial_series_lift(&high_j_cert)?;
+        assert_eq!(high_j_res.evidence, EvidenceLevel::Proved);
+        assert!(high_j_res.is_pure_rational);
+        assert_eq!(high_j_res.max_power, 5);
+        assert_eq!(high_j_res.rational_part, rat(6851, 4860));
+        Ok(())
+    }
+
+    #[test]
+    fn verifies_exact_binomial_p3_pure_rational_and_single_log()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Single log: p = 3, u0 = 1/4 < 1/3, z0 = 9/64, j = 1:
+        // sum_{n >= 1} (d_n(1) / n) * (9/64)^n = -2/3 - 3 * ln(3/4).
+        let log_cert = ExactBinomialSeriesLiftCert {
+            p: 3,
+            u0: rat(1, 4),
+            z0: rat(9, 64),
+            terms: vec![BinomialPowerTerm {
+                j: 1,
+                weight: rat(1, 1),
+            }],
+            pole_coeffs: vec![rat(-2, 1)],
+            log_coeff: rat(-3, 1),
+            claimed_rational: rat(-2, 3),
+            claimed_log_coeff: rat(-3, 1),
+            interval_check_log10_tol: None,
+        };
+        let log_res = verify_exact_binomial_series_lift(&log_cert)?;
+        assert_eq!(log_res.evidence, EvidenceLevel::Proved);
+        assert!(!log_res.is_pure_rational);
+        assert!(!log_res.interval_checked);
+        assert_eq!(log_res.rational_part, rat(-2, 3));
+        assert_eq!(log_res.log_coeff, rat(-3, 1));
+        check_exact_binomial_series_interval(&log_cert, 20)?;
+
+        // Pure rational: p = 3, u0 = 1/4, z0 = 9/64, (j = 3, w = 1) + (j = 1, w = -1) => 77/162.
+        let pure_cert = ExactBinomialSeriesLiftCert {
+            p: 3,
+            u0: rat(1, 4),
+            z0: rat(9, 64),
+            terms: vec![
+                BinomialPowerTerm {
+                    j: 3,
+                    weight: rat(1, 1),
+                },
+                BinomialPowerTerm {
+                    j: 1,
+                    weight: rat(-1, 1),
+                },
+            ],
+            pole_coeffs: vec![rat(3, 1), rat(1, 2), rat(-2, 3)],
+            log_coeff: rat(0, 1),
+            claimed_rational: rat(77, 162),
+            claimed_log_coeff: rat(0, 1),
+            interval_check_log10_tol: Some(20),
+        };
+        let pure_res = verify_exact_binomial_series_lift(&pure_cert)?;
+        assert_eq!(pure_res.evidence, EvidenceLevel::Proved);
+        assert!(pure_res.is_pure_rational);
+        assert!(pure_res.interval_checked);
+        assert_eq!(pure_res.rational_part, rat(77, 162));
+        Ok(())
+    }
+
+    #[test]
+    fn verifies_exact_binomial_p4_pure_rational_and_single_log()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Single log: p = 4, u0 = 1/8 < 1/4, z0 = 343/4096, j = 2:
+        // sum_{n >= 1} (d_n(2) / n) * (343/4096)^n = -31/98 - 4 * ln(7/8).
+        let log_cert = ExactBinomialSeriesLiftCert {
+            p: 4,
+            u0: rat(1, 8),
+            z0: rat(343, 4096),
+            terms: vec![BinomialPowerTerm {
+                j: 2,
+                weight: rat(1, 1),
+            }],
+            pole_coeffs: vec![rat(1, 1), rat(-3, 2)],
+            log_coeff: rat(-4, 1),
+            claimed_rational: rat(-31, 98),
+            claimed_log_coeff: rat(-4, 1),
+            interval_check_log10_tol: Some(20),
+        };
+        let log_res = verify_exact_binomial_series_lift(&log_cert)?;
+        assert_eq!(log_res.evidence, EvidenceLevel::Proved);
+        assert!(!log_res.is_pure_rational);
+        assert!(log_res.interval_checked);
+        assert_eq!(log_res.rational_part, rat(-31, 98));
+        assert_eq!(log_res.log_coeff, rat(-4, 1));
+
+        // Pure rational: p = 4, u0 = 1/8, z0 = 343/4096, (j = 2, w = 1) + (j = 1, w = -1) => 11/98.
+        let pure_cert = ExactBinomialSeriesLiftCert {
+            p: 4,
+            u0: rat(1, 8),
+            z0: rat(343, 4096),
+            terms: vec![
+                BinomialPowerTerm {
+                    j: 2,
+                    weight: rat(1, 1),
+                },
+                BinomialPowerTerm {
+                    j: 1,
+                    weight: rat(-1, 1),
+                },
+            ],
+            pole_coeffs: vec![rat(4, 1), rat(-3, 2)],
+            log_coeff: rat(0, 1),
+            claimed_rational: rat(11, 98),
+            claimed_log_coeff: rat(0, 1),
+            interval_check_log10_tol: Some(20),
+        };
+        let pure_res = verify_exact_binomial_series_lift(&pure_cert)?;
+        assert_eq!(pure_res.evidence, EvidenceLevel::Proved);
+        assert!(pure_res.is_pure_rational);
+        assert_eq!(pure_res.rational_part, rat(11, 98));
+
+        // Near-boundary exact algebraic proof: p = 4, u0 = 1/5, z0 = 64/625 => 5/32.
+        let near_boundary = ExactBinomialSeriesLiftCert {
+            p: 4,
+            u0: rat(1, 5),
+            z0: rat(64, 625),
+            terms: vec![
+                BinomialPowerTerm {
+                    j: 2,
+                    weight: rat(1, 1),
+                },
+                BinomialPowerTerm {
+                    j: 1,
+                    weight: rat(-1, 1),
+                },
+            ],
+            pole_coeffs: vec![rat(4, 1), rat(-3, 2)],
+            log_coeff: rat(0, 1),
+            claimed_rational: rat(5, 32),
+            claimed_log_coeff: rat(0, 1),
+            interval_check_log10_tol: None,
+        };
+        let nb_res = verify_exact_binomial_series_lift(&near_boundary)?;
+        assert_eq!(nb_res.evidence, EvidenceLevel::Proved);
+        assert_eq!(nb_res.rational_part, rat(5, 32));
+        Ok(())
+    }
+
+    #[test]
+    fn verifies_exact_binomial_p5_pure_rational_and_single_log()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Single log: p = 5, u0 = 1/10 < 1/5, z0 = 6561/100000, j = 1:
+        // sum_{n >= 1} (d_n(1) / n) * (6561/100000)^n = -4/9 - 5 * ln(9/10).
+        let log_cert = ExactBinomialSeriesLiftCert {
+            p: 5,
+            u0: rat(1, 10),
+            z0: rat(6561, 100_000),
+            terms: vec![BinomialPowerTerm {
+                j: 1,
+                weight: rat(1, 1),
+            }],
+            pole_coeffs: vec![rat(-4, 1)],
+            log_coeff: rat(-5, 1),
+            claimed_rational: rat(-4, 9),
+            claimed_log_coeff: rat(-5, 1),
+            interval_check_log10_tol: Some(20),
+        };
+        let log_res = verify_exact_binomial_series_lift(&log_cert)?;
+        assert_eq!(log_res.evidence, EvidenceLevel::Proved);
+        assert!(!log_res.is_pure_rational);
+        assert!(log_res.interval_checked);
+        assert_eq!(log_res.rational_part, rat(-4, 9));
+        assert_eq!(log_res.log_coeff, rat(-5, 1));
+
+        // Pure rational 3-term cancellation: p = 5, u0 = 1/10, z0 = 6561/100000:
+        // (j = 4, w = 1) + (j = 2, w = -3) + (j = 1, w = 2) => 175/13122.
+        let pure_cert = ExactBinomialSeriesLiftCert {
+            p: 5,
+            u0: rat(1, 10),
+            z0: rat(6561, 100_000),
+            terms: vec![
+                BinomialPowerTerm {
+                    j: 4,
+                    weight: rat(1, 1),
+                },
+                BinomialPowerTerm {
+                    j: 2,
+                    weight: rat(-3, 1),
+                },
+                BinomialPowerTerm {
+                    j: 1,
+                    weight: rat(2, 1),
+                },
+            ],
+            pole_coeffs: vec![rat(-10, 1), rat(13, 2), rat(1, 3), rat(-1, 1)],
+            log_coeff: rat(0, 1),
+            claimed_rational: rat(175, 13_122),
+            claimed_log_coeff: rat(0, 1),
+            interval_check_log10_tol: Some(20),
+        };
+        let pure_res = verify_exact_binomial_series_lift(&pure_cert)?;
+        assert_eq!(pure_res.evidence, EvidenceLevel::Proved);
+        assert!(pure_res.is_pure_rational);
+        assert!(pure_res.interval_checked);
+        assert_eq!(pure_res.rational_part, rat(175, 13_122));
+
+        // Near-boundary exact algebraic proof: p = 5, u0 = 1/6, z0 = 625/7776 => 109/3750.
+        let near_boundary = ExactBinomialSeriesLiftCert {
+            p: 5,
+            u0: rat(1, 6),
+            z0: rat(625, 7776),
+            terms: vec![
+                BinomialPowerTerm {
+                    j: 4,
+                    weight: rat(1, 1),
+                },
+                BinomialPowerTerm {
+                    j: 2,
+                    weight: rat(-3, 1),
+                },
+                BinomialPowerTerm {
+                    j: 1,
+                    weight: rat(2, 1),
+                },
+            ],
+            pole_coeffs: vec![rat(-10, 1), rat(13, 2), rat(1, 3), rat(-1, 1)],
+            log_coeff: rat(0, 1),
+            claimed_rational: rat(109, 3750),
+            claimed_log_coeff: rat(0, 1),
+            interval_check_log10_tol: None,
+        };
+        let nb_res = verify_exact_binomial_series_lift(&near_boundary)?;
+        assert_eq!(nb_res.evidence, EvidenceLevel::Proved);
+        assert_eq!(nb_res.rational_part, rat(109, 3750));
+        Ok(())
+    }
+
+    #[test]
+    fn verifies_fuss_catalan_coeff_and_hypergeometric_ratio()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Catalan numbers (p = 2, j = 1): 1, 1, 2, 5, 14, 42.
+        let expected_c = [1, 1, 2, 5, 14, 42];
+        for (n, &val) in expected_c.iter().enumerate() {
+            assert_eq!(fuss_catalan_coeff(2, 1, n)?, rat(val, 1));
+        }
+        // Check exact ratio matches direct coefficients for p in 2..=5, j in 1..=4, n in 0..6.
+        for p in 2..=5 {
+            for j in 1..=4 {
+                assert_eq!(fuss_catalan_coeff(p, j, 0)?, rat(1, 1));
+                assert_eq!(fuss_catalan_coeff(p, j, 1)?, rat(j as i64, 1));
+                for n in 0..6 {
+                    let dn = fuss_catalan_coeff(p, j, n)?;
+                    let dn1 = fuss_catalan_coeff(p, j, n + 1)?;
+                    let ratio = fuss_catalan_term_ratio(p, j, n)?;
+                    assert_eq!(dn * ratio, dn1);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_mutated_exact_binomial_series_lift_certs() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let base = p2_pure_rational_cert();
+
+        // 1. Boundary violation: u0 == 1/p.
+        let mut u_at_boundary = base.clone();
+        u_at_boundary.u0 = rat(1, 2);
+        u_at_boundary.z0 = rat(1, 4);
+        assert_eq!(
+            verify_exact_binomial_series_lift(&u_at_boundary),
+            Err(FussCatalanError::OutOfSmallBranch)
+        );
+
+        // 2. Beyond branch: u0 > 1/p.
+        let mut u_above = base.clone();
+        u_above.u0 = rat(2, 3);
+        u_above.z0 = rat(2, 9);
+        assert_eq!(
+            verify_exact_binomial_series_lift(&u_above),
+            Err(FussCatalanError::OutOfSmallBranch)
+        );
+
+        // 3. Non-positive u0 <= 0.
+        let mut u_zero = base.clone();
+        u_zero.u0 = rat(0, 1);
+        u_zero.z0 = rat(0, 1);
+        assert_eq!(
+            verify_exact_binomial_series_lift(&u_zero),
+            Err(FussCatalanError::OutOfSmallBranch)
+        );
+        let mut u_neg = base.clone();
+        u_neg.u0 = rat(-1, 3);
+        assert_eq!(
+            verify_exact_binomial_series_lift(&u_neg),
+            Err(FussCatalanError::OutOfSmallBranch)
+        );
+
+        // 4. Wrong z0 != u0 * (1 - u0)^(p - 1).
+        let mut bad_z0 = base.clone();
+        bad_z0.z0 = rat(1, 5);
+        assert_eq!(
+            verify_exact_binomial_series_lift(&bad_z0),
+            Err(FussCatalanError::ZPointMismatch)
+        );
+
+        // 5. Wrong c_log in antiderivative (and claimed_log_coeff).
+        let mut bad_log_both = base.clone();
+        bad_log_both.log_coeff = rat(1, 1);
+        bad_log_both.claimed_log_coeff = rat(1, 1);
+        assert_eq!(
+            verify_exact_binomial_series_lift(&bad_log_both),
+            Err(FussCatalanError::AntiderivativeMismatch)
+        );
+
+        // 6. Wrong claimed_log_coeff only (antiderivative matches, endpoint mismatch).
+        let mut bad_claimed_log = base.clone();
+        bad_claimed_log.claimed_log_coeff = rat(1, 7);
+        assert_eq!(
+            verify_exact_binomial_series_lift(&bad_claimed_log),
+            Err(FussCatalanError::EndpointMismatch)
+        );
+
+        // 7. Wrong claimed_rational.
+        let mut bad_rational = base.clone();
+        bad_rational.claimed_rational = rat(5, 8);
+        assert_eq!(
+            verify_exact_binomial_series_lift(&bad_rational),
+            Err(FussCatalanError::EndpointMismatch)
+        );
+
+        // 8. Wrong Q(u) coefficient in pole_coeffs.
+        let mut bad_q = base.clone();
+        bad_q.pole_coeffs[0] += rat(1, 1);
+        assert_eq!(
+            verify_exact_binomial_series_lift(&bad_q),
+            Err(FussCatalanError::AntiderivativeMismatch)
+        );
+
+        // 9. Wrong pole_coeffs length.
+        let mut short_q = base.clone();
+        short_q.pole_coeffs.pop();
+        assert_eq!(
+            verify_exact_binomial_series_lift(&short_q),
+            Err(FussCatalanError::WitnessLengthMismatch {
+                step: 1,
+                expected: 2,
+                got: 1,
+            })
+        );
+
+        // 10. Invalid j_r == 0.
+        let mut zero_j = base.clone();
+        zero_j.terms[1].j = 0;
+        assert!(matches!(
+            verify_exact_binomial_series_lift(&zero_j),
+            Err(FussCatalanError::InvalidParameters(_))
+        ));
+
+        // 11. Invalid p < 2.
+        let mut bad_p = base.clone();
+        bad_p.p = 1;
+        assert!(matches!(
+            verify_exact_binomial_series_lift(&bad_p),
+            Err(FussCatalanError::InvalidParameters(_))
+        ));
+
+        // 12. Duplicate j_r.
+        let mut dup_j = base.clone();
+        dup_j.terms[1].j = 2;
+        assert_eq!(
+            verify_exact_binomial_series_lift(&dup_j),
+            Err(FussCatalanError::DuplicateShift(2))
+        );
+
+        // 13. Zero term weight.
+        let mut zero_w = base.clone();
+        zero_w.terms[0].weight = rat(0, 1);
+        assert!(matches!(
+            verify_exact_binomial_series_lift(&zero_w),
+            Err(FussCatalanError::InvalidParameters(_))
+        ));
+
+        // 14. Empty terms list.
+        let mut empty_terms = base.clone();
+        empty_terms.terms.clear();
+        assert!(matches!(
+            verify_exact_binomial_series_lift(&empty_terms),
+            Err(FussCatalanError::InvalidParameters(_))
+        ));
+
+        // 15. JSON roundtrip with omitted optional interval_check_log10_tol.
+        let mut no_interval = base;
+        no_interval.interval_check_log10_tol = None;
+        let json = serde_json::to_string(&no_interval)?;
+        let decoded: ExactBinomialSeriesLiftCert = serde_json::from_str(&json)?;
+        let res = verify_exact_binomial_series_lift(&decoded)?;
+        assert_eq!(res.evidence, EvidenceLevel::Proved);
+        assert!(!res.interval_checked);
+        Ok(())
     }
 }

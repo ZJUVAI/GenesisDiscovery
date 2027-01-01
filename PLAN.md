@@ -238,17 +238,38 @@ Detailed logs are archived in [docs/HISTORY.md](docs/HISTORY.md).
   (`local_attempts = 50`, `local_term_hits = 132` [`70` 2-var], `local_hits = 0`; sole Suite 6
   `+1` flip is near-timeout timing variation, no demonstrated solve-rate gain).
 
-### Stage 6 — Track B Verifier Upgrades (`checked` -> `proved` & 2D Boundary Closure) + Depth-3 PCFs (Next)
-- Extend `verify::deform_series` with certified 2D diagonal-boundary vanishing
-  (`TwoIndexDeformedSumCert`) for unconditional infinite-sum equality
-  $\sum_{k\ge 0} F(0,k;s,t) = \sum_{n\ge 0} G(n,0;s,t)$.
-- Extend `verify::fuss_catalan` with exact `proved` Chu–Vandermonde / Lagrange-inversion
-  series evaluations at rational points $z_0 = u_0(1-u_0)^{p-1}$ ($u_0 \in \mathbb{Q} \cap (0, 1/p)$).
-- Generalize `verify::pcf::parametric` finite-prefix overrides to arbitrary `Vec<(usize, UniPoly)>`
-  and verify Depth-3 iterated parametric Bauer–Muir PCFs.
-- Run `Gemini Helium (High)` literature audit and GPT 6.3 Astra soundness review before commit.
+### Stage 6 — Track B Verifier Upgrades (`checked` -> `proved` & 2D Boundary Closure) + Depth-3/4 PCFs (Done)
+**Deliverables.**
+- **3 upgraded pure-Rust `verify` modules (zero C deps, `117/117` tests passing)**:
+  - [deform_series.rs](crates/verify/src/deform_series.rs) (`16/16` tests): added
+    `TwoIndexWzBoundaryCert` / `TwoIndexDeformedSumCert` closing both horizontal and vertical 2D
+    diagonal boundaries inside the kernel (infinite-sum equality in
+    $\mathbb{R}[s,t]/(s^{M+1},t^{N+1})$, finite cert arithmetic in $\mathbb{Q}$, checked `i64`
+    index bounds).
+  - [fuss_catalan.rs](crates/verify/src/fuss_catalan.rs) (`12/12` tests): added
+    `ExactBinomialSeriesLiftCert` (`EvidenceLevel::Proved`, $p=2..5$ unit tests + $10^{-20}$
+    `BigRational` interval checks; Lagrange inversion identity documented as profile axiom).
+  - [pcf/parametric.rs](crates/verify/src/pcf/parametric.rs) (`14/14` tests): generalized
+    finite-prefix overrides to arbitrary `a_overrides`/`b_overrides` + exact `prefix_scales`
+    equivalence multipliers, natively verifying Depth 0 → Depth 4 Bauer–Muir chains.
+- **Stage 6.2 discovery & dual audit**: [track_b_stage6.rs](crates/discover/src/bin/track_b_stage6.rs)
+  and [TRACK_B_STAGE6_DISCOVERIES.md](docs/TRACK_B_STAGE6_DISCOVERIES.md) (**`807/807` negative
+  mutations rejected, `0` accepted**; audited by 37-query `Gemini Helium (High)` review and GPT 6.3
+  Astra strict read-only audit; all H1–H2, M1–M5, and L1 fixes applied):
+  - **Family 6A** (`proved`): `25` `TwoIndexDeformedSumCert` (`9` Stage 4 upgrades + `16` shift
+    variations on $\mathbb{R}[s,t]/(s^5,t^4)$) + `18` order-$t^3$ `DeformedHarmonicGoal` certs
+    (`127/127` mutations rejected; `6A-1` at $a_0=1$ and `6A-4` `known`, others `known method,
+    exact-form priority unresolved`).
+  - **Family 6B** (`proved`): `108` `ExactBinomialSeriesLiftCert` (`48` pure-rational + `60`
+    single-log, $p \in \{3,4,5,6\}$, `108/108` $10^{-20}$ interval checks, `540/540` mutations
+    rejected; `known method, exact-form priority unresolved`).
+  - **Family 6C** (`proved` Euler-series equivalence): `28` accelerated iterated Bauer–Muir PCFs
+    (`16` Depth-1..4 ${}_2F_1$ up to `+8.40` numeric digits at Depth 4, `6` Depth-2 Lerch/root,
+    `6` Depth-3 shifted-domain + `6` documented $p \ge 2$ prefix-positivity obstructions;
+    `140/140` mutations rejected; `106/106` label-agnostic structural tail scans returned `0`
+    matches across all `32` `TrackBRegistry` classes; `known method, exact-form priority unresolved`).
 
-### Stage 7 — Track A Multi-Phase ($K \ge 3$) Sharp Parametric Verifier & 3-/4-Var Discoveries (Planned)
+### Stage 7 — Track A Multi-Phase ($K \ge 3$) Sharp Parametric Verifier & 3-/4-Var Discoveries (Next)
 - Extend `verify::sharp_param` to `ExhaustiveChainSplit` ($K \ge 3$ ordered threshold regimes
   with certified L0 adjacent ordering proofs).
 - Discover and pure-L0 verify multi-phase ($K = 3, 4$) sharp parametric inequalities in 3 and 4

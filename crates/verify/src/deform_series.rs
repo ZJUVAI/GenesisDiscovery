@@ -1,7 +1,7 @@
 //! Exact truncated bivariate power-series ring `Q[s, t] / (s^(M + 1), t^(N + 1))`
 //! and `(s, t)`-deformed hypergeometric telescoping (WZ) certificates.
 //!
-//! This module provides three layers in pure Rust (zero C dependencies):
+//! This module provides four layers in pure Rust (zero C dependencies):
 //! 1. [`BivSeries`]: exact arithmetic (`add`, `sub`, `mul`, `scale`, `inv`, `shift_factor`,
 //!    `rising_factorial`) in `Q[s, t] / (s^(M + 1), t^(N + 1))` for `M, N <= 4`.
 //! 2. [`DeformedWzCert`]: exact verification of a deformed hypergeometric WZ pair
@@ -13,6 +13,12 @@
 //! 3. [`DeformedHarmonicGoal`]: exact symbolic extraction of harmonic-weighted summands
 //!    (`H_n`, `H_n^(2)`, `H_{2n}`, `H_n * H_n^(2)`, and shifted variants) from rising
 //!    factorials, bound to a verified [`DeformedWzCert`] and its boundary series.
+//! 4. [`TwoIndexWzBoundaryCert`] and [`TwoIndexDeformedSumCert`]: certified 2D
+//!    diagonal-boundary vanishing proving the unconditional infinite-sum equality
+//!    `sum_{k >= k_start} F(n_start, k; s, t) = sum_{n >= n_start} G(n, k_start; s, t)`
+//!    in `R[s, t] / (s^(M + 1), t^(N + 1))` (finite certificate arithmetic is in
+//!    `Q[s, t] / (s^(M + 1), t^(N + 1))`; infinite sums of rational terms may have
+//!    real irrational Taylor coefficients such as `zeta(3)` or `log(2)`).
 
 use num_bigint::BigInt;
 use num_rational::BigRational;
@@ -59,6 +65,8 @@ pub enum DeformSeriesError {
     DomainPositivityFailed(String),
     #[error("uniform tail majorant check failed: {0}")]
     InvalidTailMajorant(String),
+    #[error("2D WZ boundary vanishing check failed: {0}")]
+    InvalidTwoIndexBoundary(String),
     #[error("deformed harmonic goal failed: {0}")]
     HarmonicGoalMismatch(String),
 }
@@ -742,18 +750,9 @@ fn validate_polydisc_radii(s0: &BigRational, t0: &BigRational) -> Result<(), Def
     Ok(())
 }
 
-/// Verify a [`DeformedWzCert`] identically in `(n, k)` over `BivSeries`.
-///
-/// Checks:
-/// 1. All six polynomials share `(max_s, max_t)` and obey degree/bit bounds.
-/// 2. Domain positivity: `q_n`, `q_k`, and `cert_den` have uniform non-zero constant-term
-///    sign for all integers `n >= n_start, k >= k_start`.
-/// 3. Discrete shift compatibility on a `(deg_n + 1) x (deg_k + 1)` grid over `BivSeries`.
-/// 4. Cleared WZ telescoping identity on a `(deg_n + 1) x (deg_k + 1)` grid over `BivSeries`.
-/// 5. Explicit uniform geometric or Raabe tail majorant on `|s| <= s0, |t| <= t0`
-///    (`0 < s0, t0 < 1/2`), proving analyticity on the polydisc and commutation of
-///    `[s^a t^b]` with the infinite sum.
-pub fn verify_deformed_wz(cert: &DeformedWzCert) -> Result<(), DeformSeriesError> {
+fn verify_deformed_wz_identity_and_signs(
+    cert: &DeformedWzCert,
+) -> Result<(i8, i8, i8), DeformSeriesError> {
     BivSeries::check_bounds(cert.max_s, cert.max_t)?;
     for poly in [
         &cert.p_n,
@@ -794,21 +793,31 @@ pub fn verify_deformed_wz(cert: &DeformedWzCert) -> Result<(), DeformSeriesError
         .map_err(|_| DeformSeriesError::InvalidPoly("k_start overflows i64".into()))?;
 
     for dn in 0..=compat_deg_n as i64 {
-        let n = n0_i64 + dn;
+        let n = n0_i64.checked_add(dn).ok_or_else(|| {
+            DeformSeriesError::InvalidPoly("compatibility n index overflows i64".into())
+        })?;
+        let n_plus_1 = n.checked_add(1).ok_or_else(|| {
+            DeformSeriesError::InvalidPoly("compatibility n + 1 index overflows i64".into())
+        })?;
         for dk in 0..=compat_deg_k as i64 {
-            let k = k0_i64 + dk;
+            let k = k0_i64.checked_add(dk).ok_or_else(|| {
+                DeformSeriesError::InvalidPoly("compatibility k index overflows i64".into())
+            })?;
+            let k_plus_1 = k.checked_add(1).ok_or_else(|| {
+                DeformSeriesError::InvalidPoly("compatibility k + 1 index overflows i64".into())
+            })?;
             let lhs = cert
                 .p_n
                 .eval(n, k)?
-                .mul(&cert.p_k.eval(n + 1, k)?)?
+                .mul(&cert.p_k.eval(n_plus_1, k)?)?
                 .mul(&cert.q_k.eval(n, k)?)?
-                .mul(&cert.q_n.eval(n, k + 1)?)?;
+                .mul(&cert.q_n.eval(n, k_plus_1)?)?;
             let rhs = cert
                 .p_k
                 .eval(n, k)?
-                .mul(&cert.p_n.eval(n, k + 1)?)?
+                .mul(&cert.p_n.eval(n, k_plus_1)?)?
                 .mul(&cert.q_n.eval(n, k)?)?
-                .mul(&cert.q_k.eval(n + 1, k)?)?;
+                .mul(&cert.q_k.eval(n_plus_1, k)?)?;
             if lhs != rhs {
                 return Err(DeformSeriesError::CompatibilityIdentityFailed { n, k });
             }
@@ -841,17 +850,24 @@ pub fn verify_deformed_wz(cert: &DeformedWzCert) -> Result<(), DeformSeriesError
     }
 
     for dn in 0..=wz_deg_n as i64 {
-        let n = n0_i64 + dn;
+        let n = n0_i64
+            .checked_add(dn)
+            .ok_or_else(|| DeformSeriesError::InvalidPoly("WZ n index overflows i64".into()))?;
         for dk in 0..=wz_deg_k as i64 {
-            let k = k0_i64 + dk;
+            let k = k0_i64
+                .checked_add(dk)
+                .ok_or_else(|| DeformSeriesError::InvalidPoly("WZ k index overflows i64".into()))?;
+            let k_plus_1 = k.checked_add(1).ok_or_else(|| {
+                DeformSeriesError::InvalidPoly("WZ k + 1 index overflows i64".into())
+            })?;
             let pn = cert.p_n.eval(n, k)?;
             let qn = cert.q_n.eval(n, k)?;
             let pk = cert.p_k.eval(n, k)?;
             let qk = cert.q_k.eval(n, k)?;
             let a_cur = cert.cert_num.eval(n, k)?;
-            let a_nxt = cert.cert_num.eval(n, k + 1)?;
+            let a_nxt = cert.cert_num.eval(n, k_plus_1)?;
             let b_cur = cert.cert_den.eval(n, k)?;
-            let b_nxt = cert.cert_den.eval(n, k + 1)?;
+            let b_nxt = cert.cert_den.eval(n, k_plus_1)?;
 
             let lhs = pn.sub(&qn)?.mul(&qk)?.mul(&b_nxt)?.mul(&b_cur)?;
             let rhs_inner = pk
@@ -865,13 +881,16 @@ pub fn verify_deformed_wz(cert: &DeformedWzCert) -> Result<(), DeformSeriesError
         }
     }
 
-    // 4. Required uniform geometric or Raabe tail majorant on |s| <= s0, |t| <= t0.
-    let Some(majorant) = &cert.tail_majorant else {
-        return Err(DeformSeriesError::InvalidTailMajorant(
-            "missing required uniform tail majorant".into(),
-        ));
-    };
+    Ok((q_n_sign, q_k_sign, cert_den_sign))
+}
 
+fn verify_tail_majorant(
+    cert: &DeformedWzCert,
+    majorant: &TailMajorant,
+    q_n_sign: i8,
+    q_k_sign: i8,
+    cert_den_sign: i8,
+) -> Result<(), DeformSeriesError> {
     // Certify cert_den is strictly non-vanishing on the entire polydisc |s| <= s0, |t| <= t0.
     let (maj_s0, maj_t0) = majorant.polydisc();
     validate_polydisc_radii(maj_s0, maj_t0)?;
@@ -1002,7 +1021,15 @@ pub fn verify_deformed_wz(cert: &DeformedWzCert) -> Result<(), DeformSeriesError
                     )
                 }
             };
-            let base_shift = rat_int((*start_index + *shift) as i64);
+            let total_shift = start_index
+                .checked_add(*shift)
+                .and_then(|v| i64::try_from(v).ok())
+                .ok_or_else(|| {
+                    DeformSeriesError::InvalidTailMajorant(
+                        "start_index + shift overflows i64".into(),
+                    )
+                })?;
+            let base_shift = rat_int(total_shift);
             let shifted_minus_alpha = &base_shift - alpha;
             if shifted_minus_alpha.is_negative() {
                 return Err(DeformSeriesError::InvalidTailMajorant(
@@ -1032,6 +1059,337 @@ pub fn verify_deformed_wz(cert: &DeformedWzCert) -> Result<(), DeformSeriesError
     }
 
     Ok(())
+}
+
+/// Verify a [`DeformedWzCert`] identically in `(n, k)` over `BivSeries`.
+///
+/// Checks:
+/// 1. All six polynomials share `(max_s, max_t)` and obey degree/bit bounds.
+/// 2. Domain positivity: `q_n`, `q_k`, and `cert_den` have uniform non-zero constant-term
+///    sign for all integers `n >= n_start, k >= k_start`.
+/// 3. Discrete shift compatibility on a `(deg_n + 1) x (deg_k + 1)` grid over `BivSeries`.
+/// 4. Cleared WZ telescoping identity on a `(deg_n + 1) x (deg_k + 1)` grid over `BivSeries`.
+/// 5. Explicit uniform geometric or Raabe tail majorant on `|s| <= s0, |t| <= t0`
+///    (`0 < s0, t0 < 1/2`), proving analyticity on the polydisc and commutation of
+///    `[s^a t^b]` with the infinite sum.
+pub fn verify_deformed_wz(cert: &DeformedWzCert) -> Result<(), DeformSeriesError> {
+    let (q_n_sign, q_k_sign, cert_den_sign) = verify_deformed_wz_identity_and_signs(cert)?;
+
+    // 4. Required uniform geometric or Raabe tail majorant on |s| <= s0, |t| <= t0.
+    let Some(majorant) = &cert.tail_majorant else {
+        return Err(DeformSeriesError::InvalidTailMajorant(
+            "missing required uniform tail majorant".into(),
+        ));
+    };
+    verify_tail_majorant(cert, majorant, q_n_sign, q_k_sign, cert_den_sign)
+}
+
+/// Verified decay mode along [`TailAxis::K`] in a 2D deformed WZ boundary certificate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum VerifiedKDecay {
+    /// Uniform geometric contraction `0 < ratio < 1` starting at `start_index`.
+    Geometric {
+        ratio: BigRational,
+        start_index: usize,
+    },
+    /// Uniform Raabe decay `alpha > 1` with `shift >= 1` starting at `start_index`,
+    /// together with the verified strictly positive horizontal decay margin `alpha - d_G > 0`
+    /// (`None` when `cert_num` is identically zero).
+    Raabe {
+        alpha: BigRational,
+        shift: usize,
+        start_index: usize,
+        horizontal_decay_margin: Option<BigRational>,
+    },
+}
+
+/// Certified 2D diagonal-boundary vanishing witness for a genuine deformed WZ pair.
+///
+/// Declares the closed polydisc `|s| <= r_s, |t| <= r_t` together with:
+/// - `n_majorant`: a [`TailMajorant::Geometric`] contraction (`0 < r_N < 1`) along
+///   [`TailAxis::N`] starting at some `n_0 >= n_start`,
+/// - `k_majorant`: a [`TailMajorant::Raabe`] (`alpha > 1`) or [`TailMajorant::Geometric`]
+///   (`0 < r_K < 1`) decay along [`TailAxis::K`] starting at some `k_0 >= k_start`.
+///
+/// All denominator lower bounds, decay majorants, and the uniform `k`-growth exponent `d_G`
+/// of `G(n, k; s, t) / F(n, k; s, t) = cert_num / cert_den` are verified directly from the
+/// exact rational polynomials of the accompanying [`DeformedWzCert`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TwoIndexWzBoundaryCert {
+    pub r_s: BigRational,
+    pub r_t: BigRational,
+    pub n_majorant: TailMajorant,
+    pub k_majorant: TailMajorant,
+}
+
+/// Complete certificate for the unconditional 2D deformed WZ infinite-sum equality
+///
+/// `sum_{k >= k_start} F(n_start, k; s, t) = sum_{n >= n_start} G(n, k_start; s, t)`
+/// in `Q[s, t] / (s^(M + 1), t^(N + 1))`
+///
+/// (specializing to `sum_{k >= 0} F(0, k; s, t) = sum_{n >= 0} G(n, 0; s, t)` when
+/// `wz_cert.n_start == 0` and `wz_cert.k_start == 0`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TwoIndexDeformedSumCert {
+    pub wz_cert: DeformedWzCert,
+    pub boundary: TwoIndexWzBoundaryCert,
+}
+
+/// Structured summary returned by [`verify_two_index_deformed_sum`] when all 2D WZ
+/// algebraic, polydisc, vertical-sum, and horizontal-sum boundary checks succeed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TwoIndexDeformedSumVerdict {
+    pub max_s: usize,
+    pub max_t: usize,
+    pub n_start: usize,
+    pub k_start: usize,
+    pub r_s: BigRational,
+    pub r_t: BigRational,
+    pub n_ratio: BigRational,
+    pub n_contraction_start: usize,
+    pub k_decay: VerifiedKDecay,
+    /// Verified uniform `k`-growth exponent `d_G` of `|G(n, k; s, t) / F(n, k; s, t)|`
+    /// over all `n >= n_start` on `|s| <= r_s, |t| <= r_t` (`None` if `cert_num == 0`).
+    pub cert_k_growth: Option<i64>,
+    /// Verified pure-`k` degree `d_0` of `cert_den_lo(0, dk)` at `n = n_start`.
+    pub cert_den_k_deg_at_n_start: usize,
+    /// Verified overall `k`-degree `d_all` of `cert_den_lo(dn, dk)` for `n >= n_start + 1`.
+    pub cert_den_k_deg_all: usize,
+}
+
+/// Verify a [`TwoIndexWzBoundaryCert`] against a [`DeformedWzCert`] to prove the
+/// unconditional 2D deformed WZ infinite-sum equality
+///
+/// `sum_{k >= k_start} F(n_start, k; s, t) = sum_{n >= n_start} G(n, k_start; s, t)`
+/// in `Q[s, t] / (s^(M + 1), t^(N + 1))`.
+///
+/// Verification steps:
+/// 1. Replays all [`verify_deformed_wz`] checks on `wz_cert`.
+/// 2. Validates `0 < r_s, r_t < 1/2` and verifies that `n_majorant` (geometric on
+///    `TailAxis::N`, `0 < r_N < 1`) and `k_majorant` (Raabe `alpha > 1` or geometric
+///    `0 < r_K < 1` on `TailAxis::K`) both hold on polydiscs covering `|s| <= r_s, |t| <= r_t`.
+/// 3. Certifies strict polydisc non-vanishing on `|s| <= r_s, |t| <= r_t` for `q_n`, `q_k`,
+///    and `cert_den` over all `n >= n_start, k >= k_start`. Together with the two majorants,
+///    this yields a separable product majorant `|F(n, k; s, t)| <= C * r_N^n * phi_K(k)` on
+///    the complex polydisc `|s| <= r_s, |t| <= r_t`, certifying uniform vertical sum vanishing
+///    `lim_{N -> inf} sum_{k >= k_start} |F(N, k; s, t)| = 0`.
+/// 4. Computes the exact uniform `k`-growth exponent `d_G` of `cert_num / cert_den` from
+///    `upper_bound_poly(&cert_num)` and `lower_bound_poly(&cert_den)` (accounting separately
+///    for `dn == 0` and `dn >= 1` to prevent 2D degree spoofing), and requires `alpha - d_G > 0`
+///    for Raabe decay (or any finite polynomial `d_G` for geometric decay), certifying both
+///    `lim_{K -> inf} G(n, K; s, t) = 0` and `lim_{K -> inf} sum_{n >= n_start} |G(n, K; s, t)| = 0`.
+/// 5. By complex polydisc Cauchy estimates on `|s| = r_s, |t| = r_t`, every Taylor coefficient
+///    `[s^a t^b]` (`0 <= a <= M, 0 <= b <= N`) inherits the same absolute convergence and
+///    vanishing boundary sums, proving the equality in `Q[s, t] / (s^(M + 1), t^(N + 1))`.
+pub fn verify_two_index_wz_boundary(
+    wz_cert: &DeformedWzCert,
+    boundary: &TwoIndexWzBoundaryCert,
+) -> Result<TwoIndexDeformedSumVerdict, DeformSeriesError> {
+    let (q_n_sign, q_k_sign, cert_den_sign) = verify_deformed_wz_identity_and_signs(wz_cert)?;
+    let Some(wz_majorant) = &wz_cert.tail_majorant else {
+        return Err(DeformSeriesError::InvalidTailMajorant(
+            "missing required uniform tail majorant".into(),
+        ));
+    };
+    verify_tail_majorant(wz_cert, wz_majorant, q_n_sign, q_k_sign, cert_den_sign)?;
+
+    validate_polydisc_radii(&boundary.r_s, &boundary.r_t)?;
+
+    // Require n_majorant to be a uniform Geometric contraction along TailAxis::N covering (r_s, r_t).
+    let (n_ratio, n_contraction_start) = match &boundary.n_majorant {
+        TailMajorant::Geometric {
+            axis,
+            s0,
+            t0,
+            ratio,
+            start_index,
+        } => {
+            if *axis != TailAxis::N {
+                return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+                    "n_majorant must target TailAxis::N, got {axis:?}"
+                )));
+            }
+            if s0 < &boundary.r_s || t0 < &boundary.r_t {
+                return Err(DeformSeriesError::InvalidTwoIndexBoundary(
+                    "n_majorant polydisc must cover declared (r_s, r_t)".into(),
+                ));
+            }
+            (ratio.clone(), *start_index)
+        }
+        TailMajorant::Raabe { .. } => {
+            return Err(DeformSeriesError::InvalidTwoIndexBoundary(
+                "n_majorant must be a uniform Geometric contraction (0 < r_N < 1) along TailAxis::N"
+                    .into(),
+            ));
+        }
+    };
+    verify_tail_majorant(
+        wz_cert,
+        &boundary.n_majorant,
+        q_n_sign,
+        q_k_sign,
+        cert_den_sign,
+    )?;
+
+    // Require k_majorant to target TailAxis::K and cover (r_s, r_t).
+    if boundary.k_majorant.axis() != TailAxis::K {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+            "k_majorant must target TailAxis::K, got {:?}",
+            boundary.k_majorant.axis()
+        )));
+    }
+    let (k_s0, k_t0) = boundary.k_majorant.polydisc();
+    if k_s0 < &boundary.r_s || k_t0 < &boundary.r_t {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(
+            "k_majorant polydisc must cover declared (r_s, r_t)".into(),
+        ));
+    }
+    verify_tail_majorant(
+        wz_cert,
+        &boundary.k_majorant,
+        q_n_sign,
+        q_k_sign,
+        cert_den_sign,
+    )?;
+
+    // Certify strict polydisc non-vanishing for q_n, q_k, and cert_den on |s| <= r_s, |t| <= r_t
+    // for all n >= n_start, k >= k_start.
+    let _ = lower_bound_poly(
+        &wz_cert.q_n,
+        wz_cert.n_start,
+        wz_cert.k_start,
+        &boundary.r_s,
+        &boundary.r_t,
+        q_n_sign,
+        "q_n",
+    )?;
+    let _ = lower_bound_poly(
+        &wz_cert.q_k,
+        wz_cert.n_start,
+        wz_cert.k_start,
+        &boundary.r_s,
+        &boundary.r_t,
+        q_k_sign,
+        "q_k",
+    )?;
+    let cert_den_lo = lower_bound_poly(
+        &wz_cert.cert_den,
+        wz_cert.n_start,
+        wz_cert.k_start,
+        &boundary.r_s,
+        &boundary.r_t,
+        cert_den_sign,
+        "cert_den",
+    )?;
+    let cert_num_up = upper_bound_poly(
+        &wz_cert.cert_num,
+        wz_cert.n_start,
+        wz_cert.k_start,
+        &boundary.r_s,
+        &boundary.r_t,
+    )?;
+
+    // Compute the verified uniform k-growth exponent d_G of |cert_num / cert_den| across all
+    // n >= n_start on |s| <= r_s, |t| <= r_t:
+    // - At dn == 0 (n == n_start), only pure-k terms (0, q) of cert_den_lo survive, giving lower
+    //   bound c_0 * (dk + 1)^(d_0).
+    // - At dn >= 1 (n >= n_start + 1), every positive monomial (p, q) of cert_den_lo satisfies
+    //   dn^p >= 1, giving lower bound c_1 * (dk + 1)^(d_all).
+    // Taking the maximum of (j - d_0) for i == 0 and (j - d_all) for i >= 1 over all positive
+    // terms a_{i, j} of cert_num_up bounds |G(n, K) / F(n, K)| <= C * (dn + 1)^deg_n * (dk + 1)^d_G
+    // uniformly for all n >= n_start, K >= k_start, |s| <= r_s, |t| <= r_t.
+    let cert_den_k_deg_at_n_start = cert_den_lo
+        .iter()
+        .filter(|&(&(dn, _), val)| dn == 0 && val.is_positive())
+        .map(|(&(_, dk), _)| dk)
+        .max()
+        .unwrap_or(0);
+    let cert_den_k_deg_all = cert_den_lo
+        .iter()
+        .filter(|&(_, val)| val.is_positive())
+        .map(|(&(_, dk), _)| dk)
+        .max()
+        .unwrap_or(0);
+
+    let cert_k_growth = cert_num_up
+        .iter()
+        .filter(|&(_, val)| val.is_positive())
+        .map(|(&(dn, dk), _)| {
+            let den_deg = if dn == 0 {
+                cert_den_k_deg_at_n_start
+            } else {
+                cert_den_k_deg_all
+            };
+            dk as i64 - den_deg as i64
+        })
+        .max();
+
+    let k_decay = match &boundary.k_majorant {
+        TailMajorant::Geometric {
+            ratio, start_index, ..
+        } => {
+            // Exponential contraction ratio^K dominates polynomial growth (dk + 1)^d_G for any
+            // finite d_G, since cert_den_lo(dn, dk) >= b_{0, 0} > 0 on the entire polydisc.
+            VerifiedKDecay::Geometric {
+                ratio: ratio.clone(),
+                start_index: *start_index,
+            }
+        }
+        TailMajorant::Raabe {
+            alpha,
+            shift,
+            start_index,
+            ..
+        } => {
+            let horizontal_decay_margin = if let Some(d_g) = cert_k_growth {
+                let margin = alpha - rat_int(d_g);
+                if !margin.is_positive() {
+                    return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+                        "insufficient horizontal decay margin for sum_n |G(n, K)|: verified Raabe alpha ({alpha}) - cert_k_growth ({d_g}) = {margin} <= 0"
+                    )));
+                }
+                Some(margin)
+            } else {
+                None
+            };
+            VerifiedKDecay::Raabe {
+                alpha: alpha.clone(),
+                shift: *shift,
+                start_index: *start_index,
+                horizontal_decay_margin,
+            }
+        }
+    };
+
+    Ok(TwoIndexDeformedSumVerdict {
+        max_s: wz_cert.max_s,
+        max_t: wz_cert.max_t,
+        n_start: wz_cert.n_start,
+        k_start: wz_cert.k_start,
+        r_s: boundary.r_s.clone(),
+        r_t: boundary.r_t.clone(),
+        n_ratio,
+        n_contraction_start,
+        k_decay,
+        cert_k_growth,
+        cert_den_k_deg_at_n_start,
+        cert_den_k_deg_all,
+    })
+}
+
+/// Verify a [`TwoIndexDeformedSumCert`], certifying the unconditional 2D infinite-sum
+/// equality
+///
+/// `sum_{k >= k_start} F(n_start, k; s, t) = sum_{n >= n_start} G(n, k_start; s, t)`
+/// in `Q[s, t] / (s^(M + 1), t^(N + 1))`.
+pub fn verify_two_index_deformed_sum(
+    cert: &TwoIndexDeformedSumCert,
+) -> Result<TwoIndexDeformedSumVerdict, DeformSeriesError> {
+    verify_two_index_wz_boundary(&cert.wz_cert, &cert.boundary)
 }
 
 /// One rising-factorial factor `((base + coeff_s * s + coeff_t * t)_{stride * m + offset})^power`.
@@ -2702,6 +3060,823 @@ mod tests {
         };
         assert!(matches!(
             verify_deformed_harmonic_goal(&valid_cert, &pole_rf_goal),
+            Err(DeformSeriesError::InvalidTailMajorant(_))
+        ));
+        Ok(())
+    }
+
+    fn poly_add_nk(a: &NkBivPoly, b: &NkBivPoly) -> Result<NkBivPoly, DeformSeriesError> {
+        let mut map: BTreeMap<(usize, usize), BivSeries> = BTreeMap::new();
+        for t in a.terms.iter().chain(b.terms.iter()) {
+            let key = (t.deg_n, t.deg_k);
+            match map.get_mut(&key) {
+                Some(cur) => *cur = cur.add(&t.coeff)?,
+                None => {
+                    map.insert(key, t.coeff.clone());
+                }
+            }
+        }
+        let terms = map
+            .into_iter()
+            .filter(|(_, c)| !c.is_zero())
+            .map(|((deg_n, deg_k), coeff)| NkTerm {
+                deg_n,
+                deg_k,
+                coeff,
+            })
+            .collect();
+        Ok(NkBivPoly {
+            max_s: a.max_s,
+            max_t: a.max_t,
+            terms,
+        })
+    }
+
+    fn poly_sub_nk(a: &NkBivPoly, b: &NkBivPoly) -> Result<NkBivPoly, DeformSeriesError> {
+        let neg_b = poly_mul_nk(&poly_const(b.max_s, b.max_t, -1)?, b)?;
+        poly_add_nk(a, &neg_b)
+    }
+
+    #[test]
+    fn verifies_two_index_deformed_sum_geometric_and_raabe_k()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Deformed 2D WZ pair:
+        //   F(n, k; s, t) = ((1 + t) / 2)^n / ((k + 1 + s)(k + 2 + s)),
+        //   G(n, k; s, t) = ((1 - t) / 2) * ((1 + t) / 2)^n / (k + 1 + s).
+        // Exact infinite-sum equality in Q[s, t] / (s^3, t^3):
+        //   sum_{k >= 0} F(0, k; s, t) = 1 / (1 + s) = sum_{n >= 0} G(n, 0; s, t).
+        let (ms, mt) = (2, 2);
+        let p_n = linear_nk(ms, mt, 0, 0, 1, 0, 1)?;
+        let q_n = poly_const(ms, mt, 2)?;
+        let p_k = linear_nk(ms, mt, 0, 1, 1, 1, 0)?;
+        let q_k = linear_nk(ms, mt, 0, 1, 3, 1, 0)?;
+        let cert_num = poly_mul_nk(
+            &linear_nk(ms, mt, 0, 0, 1, 0, -1)?,
+            &linear_nk(ms, mt, 0, 1, 2, 1, 0)?,
+        )?;
+        let cert_den = poly_const(ms, mt, 2)?;
+
+        let n_majorant = TailMajorant::Geometric {
+            axis: TailAxis::N,
+            s0: rat(1, 5),
+            t0: rat(1, 5),
+            ratio: rat(2, 3),
+            start_index: 0,
+        };
+        let k_majorant = TailMajorant::Raabe {
+            axis: TailAxis::K,
+            s0: rat(1, 5),
+            t0: rat(1, 5),
+            alpha: rat(3, 2),
+            shift: 3,
+            start_index: 0,
+        };
+
+        let sum_cert = TwoIndexDeformedSumCert {
+            wz_cert: DeformedWzCert {
+                max_s: ms,
+                max_t: mt,
+                n_start: 0,
+                k_start: 0,
+                p_n,
+                q_n,
+                p_k,
+                q_k,
+                cert_num,
+                cert_den,
+                tail_majorant: Some(k_majorant.clone()),
+            },
+            boundary: TwoIndexWzBoundaryCert {
+                r_s: rat(1, 5),
+                r_t: rat(1, 5),
+                n_majorant,
+                k_majorant,
+            },
+        };
+
+        let verdict = verify_two_index_deformed_sum(&sum_cert)?;
+        assert_eq!(verdict.n_start, 0);
+        assert_eq!(verdict.k_start, 0);
+        assert_eq!(verdict.n_ratio, rat(2, 3));
+        assert_eq!(verdict.n_contraction_start, 0);
+        assert_eq!(verdict.cert_k_growth, Some(1));
+        assert_eq!(verdict.cert_den_k_deg_at_n_start, 0);
+        assert_eq!(verdict.cert_den_k_deg_all, 0);
+        assert_eq!(
+            verdict.k_decay,
+            VerifiedKDecay::Raabe {
+                alpha: rat(3, 2),
+                shift: 3,
+                start_index: 0,
+                horizontal_decay_margin: Some(rat(1, 2)),
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verifies_two_index_deformed_sum_koecher_apery_genuine_2d_wz()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Genuine non-separable alternating 2D deformed Koecher-Apery WZ pair (a0 = 1):
+        //   sum_{k >= 0} F(0, k; s, t) = sum_{n >= 0} G(n, 0; s, t) in Q[s, t] / (s^3, t^3),
+        // specializing at (s, t) = (0, 0) to Apery's zeta(3) identity:
+        //   sum_{k >= 0} 1 / (k + 1)^3 = (5 / 2) * sum_{n >= 0} (-1)^n / ((n + 1)^3 * C(2n + 2, n + 1)).
+        let (ms, mt) = (2, 2);
+        let p_n = poly_mul_nk(
+            &poly_const(ms, mt, -1)?,
+            &poly_mul_nk(
+                &poly_mul_nk(
+                    &linear_nk(ms, mt, 1, 0, 1, -1, 0)?,
+                    &linear_nk(ms, mt, 1, 0, 1, 1, 0)?,
+                )?,
+                &poly_mul_nk(
+                    &linear_nk(ms, mt, 1, 1, 1, -1, 1)?,
+                    &linear_nk(ms, mt, 1, 1, 1, 1, 1)?,
+                )?,
+            )?,
+        )?;
+        let q_n = poly_mul_nk(
+            &poly_mul_nk(
+                &linear_nk(ms, mt, 2, 1, 2, 0, 1)?,
+                &linear_nk(ms, mt, 2, 1, 3, 0, 1)?,
+            )?,
+            &poly_mul_nk(
+                &linear_nk(ms, mt, 1, 1, 2, -1, 1)?,
+                &linear_nk(ms, mt, 1, 1, 2, 1, 1)?,
+            )?,
+        )?;
+        let p_k = poly_mul_nk(
+            &linear_nk(ms, mt, 0, 1, 1, 0, 1)?,
+            &poly_mul_nk(
+                &linear_nk(ms, mt, 1, 1, 1, -1, 1)?,
+                &linear_nk(ms, mt, 1, 1, 1, 1, 1)?,
+            )?,
+        )?;
+        let q_k = poly_mul_nk(
+            &linear_nk(ms, mt, 2, 1, 2, 0, 1)?,
+            &poly_mul_nk(
+                &linear_nk(ms, mt, 1, 1, 2, -1, 1)?,
+                &linear_nk(ms, mt, 1, 1, 2, 1, 1)?,
+            )?,
+        )?;
+        // u = k + 1 + t; cert_num = u^2 + 4*n*u + 2*u + 5*n^2 + 6*n - s^2 + 2
+        let u = linear_nk(ms, mt, 0, 1, 1, 0, 1)?;
+        let n_poly = linear_nk(ms, mt, 1, 0, 0, 0, 0)?;
+        let s_poly = linear_nk(ms, mt, 0, 0, 0, 1, 0)?;
+        let u2 = poly_mul_nk(&u, &u)?;
+        let four_nu = poly_mul_nk(&poly_const(ms, mt, 4)?, &poly_mul_nk(&n_poly, &u)?)?;
+        let two_u = poly_mul_nk(&poly_const(ms, mt, 2)?, &u)?;
+        let five_n2 = poly_mul_nk(&poly_const(ms, mt, 5)?, &poly_mul_nk(&n_poly, &n_poly)?)?;
+        let six_n = poly_mul_nk(&poly_const(ms, mt, 6)?, &n_poly)?;
+        let s2 = poly_mul_nk(&s_poly, &s_poly)?;
+        let cert_num = poly_add_nk(
+            &poly_sub_nk(
+                &poly_add_nk(
+                    &poly_add_nk(&u2, &four_nu)?,
+                    &poly_add_nk(&two_u, &poly_add_nk(&five_n2, &six_n)?)?,
+                )?,
+                &s2,
+            )?,
+            &poly_const(ms, mt, 2)?,
+        )?;
+        // cert_den = (2n + 2) * (2n + u + 1) = (2n + 2) * (2n + k + 2 + t)
+        let cert_den = poly_mul_nk(
+            &linear_nk(ms, mt, 2, 0, 2, 0, 0)?,
+            &linear_nk(ms, mt, 2, 1, 2, 0, 1)?,
+        )?;
+
+        let n_majorant = TailMajorant::Geometric {
+            axis: TailAxis::N,
+            s0: rat(1, 10),
+            t0: rat(1, 10),
+            ratio: rat(1, 2),
+            start_index: 0,
+        };
+        let k_majorant = TailMajorant::Raabe {
+            axis: TailAxis::K,
+            s0: rat(1, 10),
+            t0: rat(1, 10),
+            alpha: rat(2, 1),
+            shift: 4,
+            start_index: 0,
+        };
+
+        let sum_cert = TwoIndexDeformedSumCert {
+            wz_cert: DeformedWzCert {
+                max_s: ms,
+                max_t: mt,
+                n_start: 0,
+                k_start: 0,
+                p_n,
+                q_n,
+                p_k,
+                q_k,
+                cert_num,
+                cert_den,
+                tail_majorant: Some(n_majorant.clone()),
+            },
+            boundary: TwoIndexWzBoundaryCert {
+                r_s: rat(1, 10),
+                r_t: rat(1, 10),
+                n_majorant,
+                k_majorant,
+            },
+        };
+
+        let verdict = verify_two_index_deformed_sum(&sum_cert)?;
+        assert_eq!(verdict.cert_k_growth, Some(1));
+        assert_eq!(verdict.cert_den_k_deg_at_n_start, 1);
+        assert_eq!(verdict.cert_den_k_deg_all, 1);
+        assert_eq!(
+            verdict.k_decay,
+            VerifiedKDecay::Raabe {
+                alpha: rat(2, 1),
+                shift: 4,
+                start_index: 0,
+                horizontal_decay_margin: Some(rat(1, 1)),
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verifies_two_index_deformed_sum_both_axes_geometric()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Deformed 2D WZ pair with geometric contraction along BOTH N and K (and non-zero
+        // contraction start indices n_0 = 1, k_0 = 2):
+        //   a = (1 + s) / 2, b = (1 + t) / 5,
+        //   P(k; s, t) = 5 * (k + 1 + s)^2 - (1 + t) * (k + 2 + s)^2,
+        //   F(n, k) = a^n * b^k * P(k) / (5 * (1 - a)),
+        //   G(n, k) = a^n * b^k * (k + 1 + s)^2.
+        let (ms, mt) = (2, 2);
+        let k_plus_1_s = linear_nk(ms, mt, 0, 1, 1, 1, 0)?;
+        let k_plus_2_s = linear_nk(ms, mt, 0, 1, 2, 1, 0)?;
+        let k_plus_3_s = linear_nk(ms, mt, 0, 1, 3, 1, 0)?;
+        let one_plus_t = linear_nk(ms, mt, 0, 0, 1, 0, 1)?;
+
+        let p_cur = poly_sub_nk(
+            &poly_mul_nk(
+                &poly_const(ms, mt, 5)?,
+                &poly_mul_nk(&k_plus_1_s, &k_plus_1_s)?,
+            )?,
+            &poly_mul_nk(&one_plus_t, &poly_mul_nk(&k_plus_2_s, &k_plus_2_s)?)?,
+        )?;
+        let p_nxt = poly_sub_nk(
+            &poly_mul_nk(
+                &poly_const(ms, mt, 5)?,
+                &poly_mul_nk(&k_plus_2_s, &k_plus_2_s)?,
+            )?,
+            &poly_mul_nk(&one_plus_t, &poly_mul_nk(&k_plus_3_s, &k_plus_3_s)?)?,
+        )?;
+
+        let p_n = linear_nk(ms, mt, 0, 0, 1, 1, 0)?;
+        let q_n = poly_const(ms, mt, 2)?;
+        let p_k = poly_mul_nk(&one_plus_t, &p_nxt)?;
+        let q_k = poly_mul_nk(&poly_const(ms, mt, 5)?, &p_cur)?;
+        let cert_num = poly_mul_nk(
+            &poly_mul_nk(&poly_const(ms, mt, 5)?, &linear_nk(ms, mt, 0, 0, 1, -1, 0)?)?,
+            &poly_mul_nk(&k_plus_1_s, &k_plus_1_s)?,
+        )?;
+        let cert_den = poly_mul_nk(&poly_const(ms, mt, 2)?, &p_cur)?;
+
+        let n_majorant = TailMajorant::Geometric {
+            axis: TailAxis::N,
+            s0: rat(1, 20),
+            t0: rat(1, 20),
+            ratio: rat(3, 4),
+            start_index: 1,
+        };
+        let k_majorant = TailMajorant::Geometric {
+            axis: TailAxis::K,
+            s0: rat(1, 20),
+            t0: rat(1, 20),
+            ratio: rat(1, 2),
+            start_index: 2,
+        };
+
+        let sum_cert = TwoIndexDeformedSumCert {
+            wz_cert: DeformedWzCert {
+                max_s: ms,
+                max_t: mt,
+                n_start: 0,
+                k_start: 0,
+                p_n,
+                q_n,
+                p_k,
+                q_k,
+                cert_num,
+                cert_den,
+                tail_majorant: Some(k_majorant.clone()),
+            },
+            boundary: TwoIndexWzBoundaryCert {
+                r_s: rat(1, 20),
+                r_t: rat(1, 20),
+                n_majorant,
+                k_majorant,
+            },
+        };
+
+        let verdict = verify_two_index_deformed_sum(&sum_cert)?;
+        assert_eq!(verdict.n_ratio, rat(3, 4));
+        assert_eq!(verdict.n_contraction_start, 1);
+        assert_eq!(verdict.cert_k_growth, Some(0));
+        assert_eq!(
+            verdict.k_decay,
+            VerifiedKDecay::Geometric {
+                ratio: rat(1, 2),
+                start_index: 2,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_constant_row_sum_nonvanishing_vertical_boundary()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Soundness counterexample 1 (non-vanishing vertical tail lim_{N->inf} sum_k F(N, k) = 1/(1 + s)):
+        //   F(n, k; s, t) = ((n + 2 + t) / (n + 1 + t)) / ((k + 1 + s)(k + 2 + s)),
+        //   G(n, k; s, t) = 1 / ((n + 1 + t)(n + 2 + t)(k + 1 + s)).
+        // Exact 2D WZ identity holds, K satisfies uniform Raabe decay (alpha = 3/2), and
+        // G(n, K) / F(n, K) = (k + 2 + s) / (n + 2 + t)^2 has d_G = 1 < alpha, YET:
+        //   sum_{k >= 0} F(0, k) = (2 + t) / ((1 + t)(1 + s)),
+        //   sum_{n >= 0} G(n, 0) = 1 / ((1 + t)(1 + s)),
+        // which differ by lim_{N -> inf} sum_{k >= 0} F(N, k) = 1 / (1 + s) != 0.
+        let (ms, mt) = (2, 2);
+        let p_n = poly_mul_nk(
+            &linear_nk(ms, mt, 1, 0, 3, 0, 1)?,
+            &linear_nk(ms, mt, 1, 0, 1, 0, 1)?,
+        )?;
+        let n_plus_2_t = linear_nk(ms, mt, 1, 0, 2, 0, 1)?;
+        let q_n = poly_mul_nk(&n_plus_2_t, &n_plus_2_t)?;
+        let p_k = linear_nk(ms, mt, 0, 1, 1, 1, 0)?;
+        let q_k = linear_nk(ms, mt, 0, 1, 3, 1, 0)?;
+        let cert_num = linear_nk(ms, mt, 0, 1, 2, 1, 0)?;
+        let cert_den = q_n.clone();
+
+        let k_majorant = TailMajorant::Raabe {
+            axis: TailAxis::K,
+            s0: rat(1, 5),
+            t0: rat(1, 5),
+            alpha: rat(3, 2),
+            shift: 3,
+            start_index: 0,
+        };
+        let wz_cert = DeformedWzCert {
+            max_s: ms,
+            max_t: mt,
+            n_start: 0,
+            k_start: 0,
+            p_n,
+            q_n,
+            p_k,
+            q_k,
+            cert_num,
+            cert_den,
+            tail_majorant: Some(k_majorant.clone()),
+        };
+        // The underlying WZ identity and K-axis Raabe bound are valid.
+        verify_deformed_wz(&wz_cert)?;
+
+        // Claiming geometric contraction along N MUST be rejected.
+        let bad_geom = TwoIndexDeformedSumCert {
+            wz_cert: wz_cert.clone(),
+            boundary: TwoIndexWzBoundaryCert {
+                r_s: rat(1, 5),
+                r_t: rat(1, 5),
+                n_majorant: TailMajorant::Geometric {
+                    axis: TailAxis::N,
+                    s0: rat(1, 5),
+                    t0: rat(1, 5),
+                    ratio: rat(9, 10),
+                    start_index: 0,
+                },
+                k_majorant: k_majorant.clone(),
+            },
+        };
+        assert!(matches!(
+            verify_two_index_deformed_sum(&bad_geom),
+            Err(DeformSeriesError::InvalidTailMajorant(_))
+        ));
+
+        // Attempting to pass a Raabe majorant on TailAxis::N MUST also be rejected.
+        let bad_raabe_n = TwoIndexDeformedSumCert {
+            wz_cert,
+            boundary: TwoIndexWzBoundaryCert {
+                r_s: rat(1, 5),
+                r_t: rat(1, 5),
+                n_majorant: TailMajorant::Raabe {
+                    axis: TailAxis::N,
+                    s0: rat(1, 5),
+                    t0: rat(1, 5),
+                    alpha: rat(3, 2),
+                    shift: 4,
+                    start_index: 0,
+                },
+                k_majorant,
+            },
+        };
+        assert!(matches!(
+            verify_two_index_deformed_sum(&bad_raabe_n),
+            Err(DeformSeriesError::InvalidTwoIndexBoundary(_))
+        ));
+
+        // Soundness counterexample 2: 2D deformed Gauss WZ pair has constant row sum
+        // (sum_k F(N, k; 0, 0) = 2 for all N, while G(n, 0) = 0), so it MUST fail.
+        let gauss_k_maj = TailMajorant::Raabe {
+            axis: TailAxis::K,
+            s0: rat(1, 5),
+            t0: rat(1, 5),
+            alpha: rat(11, 10),
+            shift: 4,
+            start_index: 0,
+        };
+        let gauss_wz = DeformedWzCert {
+            max_s: ms,
+            max_t: mt,
+            n_start: 0,
+            k_start: 0,
+            p_n: poly_mul_nk(
+                &linear_nk(ms, mt, 1, 0, 2, 1, 0)?,
+                &linear_nk(ms, mt, 1, 0, 2, 0, 1)?,
+            )?,
+            q_n: poly_mul_nk(
+                &linear_nk(ms, mt, 1, 1, 3, 1, 1)?,
+                &linear_nk(ms, mt, 1, 0, 1, 0, 0)?,
+            )?,
+            p_k: poly_mul_nk(
+                &linear_nk(ms, mt, 0, 1, 1, 1, 0)?,
+                &linear_nk(ms, mt, 0, 1, 1, 0, 1)?,
+            )?,
+            q_k: poly_mul_nk(
+                &linear_nk(ms, mt, 1, 1, 3, 1, 1)?,
+                &linear_nk(ms, mt, 0, 1, 1, 0, 0)?,
+            )?,
+            cert_num: linear_nk(ms, mt, 0, 1, 0, 0, 0)?,
+            cert_den: linear_nk(ms, mt, 1, 0, 1, 0, 0)?,
+            tail_majorant: Some(gauss_k_maj.clone()),
+        };
+        verify_deformed_wz(&gauss_wz)?;
+        let gauss_sum = TwoIndexDeformedSumCert {
+            wz_cert: gauss_wz,
+            boundary: TwoIndexWzBoundaryCert {
+                r_s: rat(1, 5),
+                r_t: rat(1, 5),
+                n_majorant: TailMajorant::Geometric {
+                    axis: TailAxis::N,
+                    s0: rat(1, 5),
+                    t0: rat(1, 5),
+                    ratio: rat(9, 10),
+                    start_index: 0,
+                },
+                k_majorant: gauss_k_maj,
+            },
+        };
+        assert!(matches!(
+            verify_two_index_deformed_sum(&gauss_sum),
+            Err(DeformSeriesError::InvalidTailMajorant(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_horizontal_certificate_degree_too_large_for_raabe_alpha()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Soundness counterexample: add a k-independent shift ((1 - t)/2) * ((1 + t)/2)^n to G:
+        //   F(n, k; s, t) = ((1 + t) / 2)^n / ((k + 1 + s)(k + 2 + s)),
+        //   G_bad(n, k; s, t) = ((1 - t) / 2) * ((1 + t) / 2)^n * (1 / (k + 1 + s) + 1),
+        //   G_bad / F = (1 - t) * (k + 2 + s)^2 / 2  (d_G = 2).
+        // Exact 2D WZ identity holds, N decays geometrically (r_N = 2/3), and K satisfies Raabe
+        // (alpha = 3/2), YET sum_k F(0, k) = 1/(1 + s) != (2 + s)/(1 + s) = sum_n G_bad(n, 0)
+        // because lim_{K -> inf} sum_n G_bad(n, K) = 1 != 0.
+        let (ms, mt) = (2, 2);
+        let k_plus_2_s = linear_nk(ms, mt, 0, 1, 2, 1, 0)?;
+        let cert_num_bad = poly_mul_nk(
+            &linear_nk(ms, mt, 0, 0, 1, 0, -1)?,
+            &poly_mul_nk(&k_plus_2_s, &k_plus_2_s)?,
+        )?;
+        let n_majorant = TailMajorant::Geometric {
+            axis: TailAxis::N,
+            s0: rat(1, 5),
+            t0: rat(1, 5),
+            ratio: rat(2, 3),
+            start_index: 0,
+        };
+        let k_majorant = TailMajorant::Raabe {
+            axis: TailAxis::K,
+            s0: rat(1, 5),
+            t0: rat(1, 5),
+            alpha: rat(3, 2),
+            shift: 3,
+            start_index: 0,
+        };
+        let bad_sum = TwoIndexDeformedSumCert {
+            wz_cert: DeformedWzCert {
+                max_s: ms,
+                max_t: mt,
+                n_start: 0,
+                k_start: 0,
+                p_n: linear_nk(ms, mt, 0, 0, 1, 0, 1)?,
+                q_n: poly_const(ms, mt, 2)?,
+                p_k: linear_nk(ms, mt, 0, 1, 1, 1, 0)?,
+                q_k: linear_nk(ms, mt, 0, 1, 3, 1, 0)?,
+                cert_num: cert_num_bad,
+                cert_den: poly_const(ms, mt, 2)?,
+                tail_majorant: Some(k_majorant.clone()),
+            },
+            boundary: TwoIndexWzBoundaryCert {
+                r_s: rat(1, 5),
+                r_t: rat(1, 5),
+                n_majorant,
+                k_majorant,
+            },
+        };
+        verify_deformed_wz(&bad_sum.wz_cert)?;
+        assert!(matches!(
+            verify_two_index_deformed_sum(&bad_sum),
+            Err(DeformSeriesError::InvalidTwoIndexBoundary(_))
+        ));
+
+        // Sharp boundary d_G == alpha == 2 (alpha - d_G == 0, not strictly positive) MUST fail:
+        //   F(n, k) = 2^(-n) / ((k + 1)(k + 2)), G_bad(n, k) = 2^(-n - 1) * (k + 2) / (k + 1).
+        let (ms1, mt1) = (1, 1);
+        let k_plus_2 = linear_nk(ms1, mt1, 0, 1, 2, 0, 0)?;
+        let sharp_num = poly_mul_nk(&k_plus_2, &k_plus_2)?;
+        let sharp_n_maj = TailMajorant::Geometric {
+            axis: TailAxis::N,
+            s0: rat(1, 4),
+            t0: rat(1, 4),
+            ratio: rat(1, 2),
+            start_index: 0,
+        };
+        let sharp_k_maj = TailMajorant::Raabe {
+            axis: TailAxis::K,
+            s0: rat(1, 4),
+            t0: rat(1, 4),
+            alpha: rat(2, 1),
+            shift: 3,
+            start_index: 0,
+        };
+        let sharp_bad = TwoIndexDeformedSumCert {
+            wz_cert: DeformedWzCert {
+                max_s: ms1,
+                max_t: mt1,
+                n_start: 0,
+                k_start: 0,
+                p_n: poly_const(ms1, mt1, 1)?,
+                q_n: poly_const(ms1, mt1, 2)?,
+                p_k: linear_nk(ms1, mt1, 0, 1, 1, 0, 0)?,
+                q_k: linear_nk(ms1, mt1, 0, 1, 3, 0, 0)?,
+                cert_num: sharp_num.clone(),
+                cert_den: poly_const(ms1, mt1, 2)?,
+                tail_majorant: Some(sharp_k_maj.clone()),
+            },
+            boundary: TwoIndexWzBoundaryCert {
+                r_s: rat(1, 4),
+                r_t: rat(1, 4),
+                n_majorant: sharp_n_maj.clone(),
+                k_majorant: sharp_k_maj.clone(),
+            },
+        };
+        verify_deformed_wz(&sharp_bad.wz_cert)?;
+        assert!(matches!(
+            verify_two_index_deformed_sum(&sharp_bad),
+            Err(DeformSeriesError::InvalidTwoIndexBoundary(_))
+        ));
+
+        // 2D degree-spoofing attack: multiply cert_num and cert_den by (1 + n * k^2) so
+        // cert_den has raw deg_k == 2 while at n = 0 it has deg_k == 0. MUST STILL BE REJECTED.
+        let spoof_nk2 = NkBivPoly {
+            max_s: ms1,
+            max_t: mt1,
+            terms: vec![
+                NkTerm {
+                    deg_n: 0,
+                    deg_k: 0,
+                    coeff: BivSeries::one(ms1, mt1)?,
+                },
+                NkTerm {
+                    deg_n: 1,
+                    deg_k: 2,
+                    coeff: BivSeries::one(ms1, mt1)?,
+                },
+            ],
+        };
+        let mut spoofed = sharp_bad.clone();
+        spoofed.wz_cert.cert_num = poly_mul_nk(&sharp_num, &spoof_nk2)?;
+        spoofed.wz_cert.cert_den = poly_mul_nk(&poly_const(ms1, mt1, 2)?, &spoof_nk2)?;
+        verify_deformed_wz(&spoofed.wz_cert)?;
+        assert!(matches!(
+            verify_two_index_deformed_sum(&spoofed),
+            Err(DeformSeriesError::InvalidTwoIndexBoundary(_))
+        ));
+
+        // Polydisc leading-coefficient cancellation attack: multiply cert_num and cert_den by
+        // (1 + (1 - 4s) * k^2). On |s| <= 1/4, the lower bound of (1 - 4s) is 0, so cert_den_lo
+        // does not gain degree in k and the non-vanishing boundary MUST STILL BE REJECTED.
+        let vanish_lead = NkBivPoly {
+            max_s: ms1,
+            max_t: mt1,
+            terms: vec![
+                NkTerm {
+                    deg_n: 0,
+                    deg_k: 0,
+                    coeff: BivSeries::one(ms1, mt1)?,
+                },
+                NkTerm {
+                    deg_n: 0,
+                    deg_k: 2,
+                    coeff: BivSeries::shift_factor(ms1, mt1, rat(1, 1), rat(-4, 1), rat(0, 1))?,
+                },
+            ],
+        };
+        let mut vanish_spoof = TwoIndexDeformedSumCert {
+            wz_cert: DeformedWzCert {
+                max_s: ms1,
+                max_t: mt1,
+                n_start: 0,
+                k_start: 0,
+                p_n: poly_const(ms1, mt1, 1)?,
+                q_n: poly_const(ms1, mt1, 2)?,
+                p_k: linear_nk(ms1, mt1, 0, 1, 1, 0, 0)?,
+                q_k: linear_nk(ms1, mt1, 0, 1, 3, 0, 0)?,
+                cert_num: poly_mul_nk(&sharp_num, &vanish_lead)?,
+                cert_den: poly_mul_nk(&poly_const(ms1, mt1, 2)?, &vanish_lead)?,
+                tail_majorant: Some(sharp_k_maj.clone()),
+            },
+            boundary: TwoIndexWzBoundaryCert {
+                r_s: rat(1, 4),
+                r_t: rat(1, 4),
+                n_majorant: sharp_n_maj,
+                k_majorant: sharp_k_maj,
+            },
+        };
+        verify_deformed_wz(&vanish_spoof.wz_cert)?;
+        assert!(matches!(
+            verify_two_index_deformed_sum(&vanish_spoof),
+            Err(DeformSeriesError::InvalidTwoIndexBoundary(_))
+        ));
+
+        // Even with alpha = 2, keeping cert_den_lo strictly positive at k^2 requires r_s < 1/4,
+        // and even then d_G = 4 - 2 = 2 == alpha still fails.
+        vanish_spoof.boundary.r_s = rat(1, 5);
+        assert!(matches!(
+            verify_two_index_deformed_sum(&vanish_spoof),
+            Err(DeformSeriesError::InvalidTwoIndexBoundary(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_two_index_boundary_axis_polydisc_and_fake_exponent_mutations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (ms, mt) = (2, 2);
+        let n_majorant = TailMajorant::Geometric {
+            axis: TailAxis::N,
+            s0: rat(1, 5),
+            t0: rat(1, 5),
+            ratio: rat(2, 3),
+            start_index: 0,
+        };
+        let k_majorant = TailMajorant::Raabe {
+            axis: TailAxis::K,
+            s0: rat(1, 5),
+            t0: rat(1, 5),
+            alpha: rat(3, 2),
+            shift: 3,
+            start_index: 0,
+        };
+        let valid = TwoIndexDeformedSumCert {
+            wz_cert: DeformedWzCert {
+                max_s: ms,
+                max_t: mt,
+                n_start: 0,
+                k_start: 0,
+                p_n: linear_nk(ms, mt, 0, 0, 1, 0, 1)?,
+                q_n: poly_const(ms, mt, 2)?,
+                p_k: linear_nk(ms, mt, 0, 1, 1, 1, 0)?,
+                q_k: linear_nk(ms, mt, 0, 1, 3, 1, 0)?,
+                cert_num: poly_mul_nk(
+                    &linear_nk(ms, mt, 0, 0, 1, 0, -1)?,
+                    &linear_nk(ms, mt, 0, 1, 2, 1, 0)?,
+                )?,
+                cert_den: poly_const(ms, mt, 2)?,
+                tail_majorant: Some(k_majorant.clone()),
+            },
+            boundary: TwoIndexWzBoundaryCert {
+                r_s: rat(1, 5),
+                r_t: rat(1, 5),
+                n_majorant,
+                k_majorant,
+            },
+        };
+        verify_two_index_deformed_sum(&valid)?;
+
+        // 1. Wrong axis on n_majorant.
+        let mut wrong_n_axis = valid.clone();
+        wrong_n_axis.boundary.n_majorant = TailMajorant::Geometric {
+            axis: TailAxis::K,
+            s0: rat(1, 5),
+            t0: rat(1, 5),
+            ratio: rat(2, 3),
+            start_index: 0,
+        };
+        assert!(matches!(
+            verify_two_index_deformed_sum(&wrong_n_axis),
+            Err(DeformSeriesError::InvalidTwoIndexBoundary(_))
+        ));
+
+        // 2. Wrong axis on k_majorant.
+        let mut wrong_k_axis = valid.clone();
+        wrong_k_axis.boundary.k_majorant = TailMajorant::Geometric {
+            axis: TailAxis::N,
+            s0: rat(1, 5),
+            t0: rat(1, 5),
+            ratio: rat(2, 3),
+            start_index: 0,
+        };
+        assert!(matches!(
+            verify_two_index_deformed_sum(&wrong_k_axis),
+            Err(DeformSeriesError::InvalidTwoIndexBoundary(_))
+        ));
+
+        // 3. Polydisc coverage violation: n_majorant only certified on s0 = 1/10 < r_s = 1/5.
+        let mut small_n_disc = valid.clone();
+        small_n_disc.boundary.n_majorant = TailMajorant::Geometric {
+            axis: TailAxis::N,
+            s0: rat(1, 10),
+            t0: rat(1, 5),
+            ratio: rat(2, 3),
+            start_index: 0,
+        };
+        assert!(matches!(
+            verify_two_index_deformed_sum(&small_n_disc),
+            Err(DeformSeriesError::InvalidTwoIndexBoundary(_))
+        ));
+
+        // 4. Polydisc coverage violation: k_majorant only certified on t0 = 1/10 < r_t = 1/5.
+        let mut small_k_disc = valid.clone();
+        small_k_disc.boundary.k_majorant = TailMajorant::Raabe {
+            axis: TailAxis::K,
+            s0: rat(1, 5),
+            t0: rat(1, 10),
+            alpha: rat(3, 2),
+            shift: 3,
+            start_index: 0,
+        };
+        assert!(matches!(
+            verify_two_index_deformed_sum(&small_k_disc),
+            Err(DeformSeriesError::InvalidTwoIndexBoundary(_))
+        ));
+
+        // 5. Fake too-small geometric ratio r_N = 1/3 (true bound is (1 + 1/5)/2 = 3/5).
+        let mut fake_rn = valid.clone();
+        fake_rn.boundary.n_majorant = TailMajorant::Geometric {
+            axis: TailAxis::N,
+            s0: rat(1, 5),
+            t0: rat(1, 5),
+            ratio: rat(1, 3),
+            start_index: 0,
+        };
+        assert!(matches!(
+            verify_two_index_deformed_sum(&fake_rn),
+            Err(DeformSeriesError::InvalidTailMajorant(_))
+        ));
+
+        // 6. Fake inflated Raabe exponent alpha = 5/2 (true asymptotic Raabe exponent is 2).
+        let mut fake_alpha = valid.clone();
+        fake_alpha.boundary.k_majorant = TailMajorant::Raabe {
+            axis: TailAxis::K,
+            s0: rat(1, 5),
+            t0: rat(1, 5),
+            alpha: rat(5, 2),
+            shift: 3,
+            start_index: 0,
+        };
+        assert!(matches!(
+            verify_two_index_deformed_sum(&fake_alpha),
+            Err(DeformSeriesError::InvalidTailMajorant(_))
+        ));
+
+        // 7. Corrupted [s^1 t^1] entry in p_n MUST fail algebraic WZ verification.
+        let mut bad_st = valid.clone();
+        for term in &mut bad_st.wz_cert.p_n.terms {
+            if term.deg_n == 0 && term.deg_k == 0 {
+                term.coeff.coeffs[1][1] += rat(1, 1);
+            }
+        }
+        assert!(matches!(
+            verify_two_index_deformed_sum(&bad_st),
+            Err(DeformSeriesError::CompatibilityIdentityFailed { .. })
+                | Err(DeformSeriesError::TelescopingIdentityFailed { .. })
+        ));
+
+        // 8. Polydisc pole in cert_den on |s| <= r_s (factor 1 - 5s vanishes at s = 1/5).
+        let pole_factor = linear_nk(ms, mt, 0, 0, 1, -5, 0)?;
+        let mut pole_cert = valid;
+        pole_cert.wz_cert.cert_num = poly_mul_nk(&pole_cert.wz_cert.cert_num, &pole_factor)?;
+        pole_cert.wz_cert.cert_den = poly_mul_nk(&pole_cert.wz_cert.cert_den, &pole_factor)?;
+        assert!(matches!(
+            verify_two_index_deformed_sum(&pole_cert),
             Err(DeformSeriesError::InvalidTailMajorant(_))
         ));
         Ok(())

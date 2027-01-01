@@ -21,6 +21,9 @@ pub const MAX_CONVERGENCE_START: i64 = 128;
 /// Maximum allowed nesting depth for recursive parametric certificates.
 pub const MAX_CERT_DEPTH: usize = 16;
 
+/// Maximum allowed index `n` for finite-prefix overrides and equivalence scales.
+pub const MAX_OVERRIDE_IDX: usize = 8;
+
 /// Errors returned when a parametric PCF specification or certificate fails verification.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ParametricVerifyError {
@@ -482,11 +485,42 @@ impl fmt::Display for BivPoly {
     }
 }
 
+fn validate_override_list(
+    overrides: &[(usize, UniPoly)],
+    has_legacy_1: bool,
+    has_legacy_2: bool,
+    kind: &str,
+) -> Result<(), ParametricVerifyError> {
+    let mut seen = [false; MAX_OVERRIDE_IDX + 1];
+    if has_legacy_1 {
+        seen[1] = true;
+    }
+    if has_legacy_2 {
+        seen[2] = true;
+    }
+    for (idx, poly) in overrides {
+        if *idx == 0 || *idx > MAX_OVERRIDE_IDX {
+            return Err(ParametricVerifyError::InvalidPcf(format!(
+                "{kind} override index {idx} out of bounds 1..={MAX_OVERRIDE_IDX}"
+            )));
+        }
+        if seen[*idx] {
+            return Err(ParametricVerifyError::InvalidPcf(format!(
+                "duplicate {kind} override index {idx}"
+            )));
+        }
+        seen[*idx] = true;
+        let _ = BivPoly::from_p_poly(poly)?;
+    }
+    Ok(())
+}
+
 /// Parametric Polynomial Continued Fraction over a single real parameter `param >= p_min`:
 /// `x(p) = b0(p) + K_{n=1}^inf (a_n(p) / b_n(p))`.
 ///
-/// Optional overrides `a1, b1` (for `n = 1`) and `a2, b2` (for `n = 2`) must be polynomials
-/// in `p` only (degree `0` in `n`).
+/// Finite-prefix overrides for `n = 1..=MAX_OVERRIDE_IDX` can be specified either through
+/// legacy `a1, b1, a2, b2` fields (polynomials in `p` only, degree `0` in `n`) or through
+/// `a_overrides` and `b_overrides` (pairs `(n, poly_in_p)`). Duplicate indices are rejected.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParametricPcf {
     pub param: String,
@@ -500,12 +534,16 @@ pub struct ParametricPcf {
     pub a2: Option<BivPoly>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub b2: Option<BivPoly>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub a_overrides: Vec<(usize, UniPoly)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub b_overrides: Vec<(usize, UniPoly)>,
     pub a: BivPoly,
     pub b: BivPoly,
 }
 
 impl ParametricPcf {
-    /// Checks parameter naming, degree limits, and `n`-independence of `b0` and overrides.
+    /// Checks parameter naming, degree limits, override index validity, and `n`-independence.
     pub fn validate(&self) -> Result<(), ParametricVerifyError> {
         let valid_name = !self.param.is_empty()
             && self.param != "n"
@@ -547,18 +585,86 @@ impl ParametricPcf {
                 }
             }
         }
+        validate_override_list(&self.a_overrides, self.a1.is_some(), self.a2.is_some(), "a")?;
+        validate_override_list(&self.b_overrides, self.b1.is_some(), self.b2.is_some(), "b")?;
         Ok(())
+    }
+
+    /// Returns the finite-prefix override polynomial `a_n(p)` in `p`, if present,
+    /// unifying legacy `a1`/`a2` fields with `a_overrides`.
+    pub fn a_override_at(&self, n: usize) -> Option<UniPoly> {
+        if n == 1
+            && let Some(a1) = &self.a1
+        {
+            return Some(a1.eval_n(0));
+        }
+        if n == 2
+            && let Some(a2) = &self.a2
+        {
+            return Some(a2.eval_n(0));
+        }
+        self.a_overrides
+            .iter()
+            .find(|(idx, _)| *idx == n)
+            .map(|(_, poly)| UniPoly::from_coeffs(poly.coeffs.clone()))
+    }
+
+    /// Returns the finite-prefix override polynomial `b_n(p)` in `p`, if present,
+    /// unifying legacy `b1`/`b2` fields with `b_overrides`.
+    pub fn b_override_at(&self, n: usize) -> Option<UniPoly> {
+        if n == 1
+            && let Some(b1) = &self.b1
+        {
+            return Some(b1.eval_n(0));
+        }
+        if n == 2
+            && let Some(b2) = &self.b2
+        {
+            return Some(b2.eval_n(0));
+        }
+        self.b_overrides
+            .iter()
+            .find(|(idx, _)| *idx == n)
+            .map(|(_, poly)| UniPoly::from_coeffs(poly.coeffs.clone()))
+    }
+
+    /// Returns `a_n(p)` as an exact univariate polynomial in `p`.
+    pub fn a_at(&self, n: usize) -> UniPoly {
+        if let Some(ov) = self.a_override_at(n) {
+            return ov;
+        }
+        self.a.eval_n(n as i64)
+    }
+
+    /// Returns `b_n(p)` as an exact univariate polynomial in `p`.
+    pub fn b_at(&self, n: usize) -> UniPoly {
+        if let Some(ov) = self.b_override_at(n) {
+            return ov;
+        }
+        self.b.eval_n(n as i64)
+    }
+
+    /// Returns the largest index `n >= 1` overridden in either `a` or `b`, or `0` if none.
+    pub fn max_override_idx(&self) -> usize {
+        let mut max_idx = 0usize;
+        if self.a1.is_some() || self.b1.is_some() {
+            max_idx = max_idx.max(1);
+        }
+        if self.a2.is_some() || self.b2.is_some() {
+            max_idx = max_idx.max(2);
+        }
+        for (idx, _) in &self.a_overrides {
+            max_idx = max_idx.max(*idx);
+        }
+        for (idx, _) in &self.b_overrides {
+            max_idx = max_idx.max(*idx);
+        }
+        max_idx
     }
 
     /// Returns the first index `n >= 1` after which neither `a_n` nor `b_n` uses an override.
     pub fn override_end(&self) -> i64 {
-        if self.a2.is_some() || self.b2.is_some() {
-            3
-        } else if self.a1.is_some() || self.b1.is_some() {
-            2
-        } else {
-            1
-        }
+        (self.max_override_idx() + 1) as i64
     }
 
     /// Returns `a_n(p)` as a `BivPoly` of degree `0` in `n`.
@@ -572,6 +678,9 @@ impl ParametricPcf {
             && let Some(a2) = &self.a2
         {
             return a2.canonicalize();
+        }
+        if let Some((_, poly)) = self.a_overrides.iter().find(|(idx, _)| *idx == n) {
+            return BivPoly::from_p_poly(poly);
         }
         self.a.eval_n_biv(n as i64)
     }
@@ -588,6 +697,9 @@ impl ParametricPcf {
         {
             return b2.canonicalize();
         }
+        if let Some((_, poly)) = self.b_overrides.iter().find(|(idx, _)| *idx == n) {
+            return BivPoly::from_p_poly(poly);
+        }
         self.b.eval_n_biv(n as i64)
     }
 
@@ -598,44 +710,24 @@ impl ParametricPcf {
 
     /// Evaluates `a_n(p_val)` in `Q`.
     pub fn eval_a(&self, n: usize, p_val: &BigRational) -> BigRational {
-        if n == 1
-            && let Some(a1) = &self.a1
-        {
-            return a1.eval_np(0, p_val);
-        }
-        if n == 2
-            && let Some(a2) = &self.a2
-        {
-            return a2.eval_np(0, p_val);
-        }
-        self.a.eval_np(n as i64, p_val)
+        self.a_at(n).eval(p_val)
     }
 
     /// Evaluates `b_n(p_val)` in `Q`.
     pub fn eval_b(&self, n: usize, p_val: &BigRational) -> BigRational {
-        if n == 1
-            && let Some(b1) = &self.b1
-        {
-            return b1.eval_np(0, p_val);
-        }
-        if n == 2
-            && let Some(b2) = &self.b2
-        {
-            return b2.eval_np(0, p_val);
-        }
-        self.b.eval_np(n as i64, p_val)
+        self.b_at(n).eval(p_val)
     }
 
     /// Specializes the parametric PCF to a concrete `Pcf` at `p_val >= p_min`
-    /// when no `n = 2` overrides are present.
+    /// when no overrides for `n >= 2` are present.
     pub fn specialize(&self, p_val: &BigRational) -> Option<Pcf> {
-        if p_val < &self.p_min || self.a2.is_some() || self.b2.is_some() {
+        if p_val < &self.p_min || self.max_override_idx() > 1 {
             return None;
         }
         Some(Pcf {
             b0: self.eval_b0(p_val),
-            a1: self.a1.as_ref().map(|p| p.eval_np(0, p_val)),
-            b1: self.b1.as_ref().map(|p| p.eval_np(0, p_val)),
+            a1: self.a_override_at(1).map(|p| p.eval(p_val)),
+            b1: self.b_override_at(1).map(|p| p.eval(p_val)),
             a: self.a.eval_p(p_val),
             b: self.b.eval_p(p_val),
         })
@@ -691,11 +783,14 @@ pub enum ParametricPcfCert {
         v: BivPoly,
         convergence: ParametricConvergenceCert,
     },
-    /// Exact parametric Bauer-Muir transformation with polynomial shift `w(n, p)`.
+    /// Exact parametric Bauer-Muir transformation with polynomial shift `w(n, p)` and
+    /// optional finite-prefix equivalence scales `c_k(p) != 0` (`c_k = 1` when omitted).
     BauerMuir {
         source: ParametricPcf,
         source_cert: Box<ParametricPcfCert>,
         w: BivPoly,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        prefix_scales: Vec<(usize, UniPoly)>,
         convergence: ParametricConvergenceCert,
     },
     /// Exact parametric 2x2 polynomial matrix gauge equivalence.
@@ -800,13 +895,7 @@ fn check_positive_pair_convergence(
             "{label}: n0 must be in 2..={MAX_CONVERGENCE_START}"
         )));
     }
-    let pair_clear = if pcf.a2.is_some() || pcf.b2.is_some() {
-        4
-    } else if pcf.a1.is_some() || pcf.b1.is_some() {
-        3
-    } else {
-        2
-    };
+    let pair_clear = (pcf.max_override_idx() + 2) as i64;
     let poly_start = n0.max(pair_clear);
 
     // Check individual override-affected terms inside the tail `n0..poly_start`.
@@ -1135,9 +1224,9 @@ fn verify_parametric_pcf_inner(
                     "c0 must be independent of n".to_string(),
                 ));
             }
-            if pcf.a2.is_some() || pcf.b2.is_some() {
+            if pcf.max_override_idx() > 1 {
                 return Err(ParametricVerifyError::InvalidEulerIdentity(
-                    "EulerDirect PCF must not specify n = 2 overrides".to_string(),
+                    "EulerDirect PCF must not specify overrides for n >= 2".to_string(),
                 ));
             }
             if !biv_eq(&pcf.b0, &c0) {
@@ -1174,6 +1263,7 @@ fn verify_parametric_pcf_inner(
             source,
             source_cert,
             w,
+            prefix_scales,
             convergence,
         } => {
             source.validate()?;
@@ -1187,13 +1277,41 @@ fn verify_parametric_pcf_inner(
                     "source.p_min must be <= target.p_min".to_string(),
                 ));
             }
-            if source.a2.is_some() || source.b2.is_some() {
-                return Err(ParametricVerifyError::InvalidBauerMuir(
-                    "source PCF must not specify n = 2 overrides".to_string(),
-                ));
-            }
             verify_parametric_pcf_inner(source, source_cert, depth + 1)?;
             let w = w.canonicalize()?;
+
+            // Validate finite-prefix equivalence scales c_k(p) (defaulting to 1 when omitted).
+            let mut scale_seen = [false; MAX_OVERRIDE_IDX + 1];
+            let mut scale_bivs: [Option<BivPoly>; MAX_OVERRIDE_IDX + 1] =
+                std::array::from_fn(|_| None);
+            let mut max_scale_idx = 0usize;
+            for (idx, poly) in prefix_scales {
+                if *idx == 0 || *idx > MAX_OVERRIDE_IDX {
+                    return Err(ParametricVerifyError::InvalidBauerMuir(format!(
+                        "prefix_scales index {idx} out of bounds 1..={MAX_OVERRIDE_IDX}"
+                    )));
+                }
+                if scale_seen[*idx] {
+                    return Err(ParametricVerifyError::InvalidBauerMuir(format!(
+                        "duplicate prefix_scales index {idx}"
+                    )));
+                }
+                let c_biv = BivPoly::from_p_poly(poly)?;
+                if !c_biv.is_nonzero_from(0, &pcf.p_min) {
+                    return Err(ParametricVerifyError::InvalidBauerMuir(format!(
+                        "prefix_scales c_{idx}(p) may vanish for p >= p_min"
+                    )));
+                }
+                scale_seen[*idx] = true;
+                scale_bivs[*idx] = Some(c_biv);
+                max_scale_idx = max_scale_idx.max(*idx);
+            }
+            let scale_at = |k: usize| -> BivPoly {
+                scale_bivs
+                    .get(k)
+                    .and_then(|opt| opt.clone())
+                    .unwrap_or_else(BivPoly::one)
+            };
 
             // Check b0' = b0 + w(0, p).
             let w0 = w.eval_n_biv(0)?;
@@ -1212,66 +1330,85 @@ fn verify_parametric_pcf_inner(
             let phi = source.a.sub(&w_prev.mul(&b_plus_w)?);
             let phi_prev = phi.shift_n(-1)?;
 
-            let source_has_n1_override = source.a1.is_some() || source.b1.is_some();
-            if !source_has_n1_override {
-                if pcf.a2.is_some() || pcf.b2.is_some() {
-                    return Err(ParametricVerifyError::InvalidBauerMuir(
-                        "target must not specify n = 2 overrides when source has no n = 1 overrides"
-                            .to_string(),
-                    ));
-                }
-                if !phi.is_nonzero_from(1, &pcf.p_min) {
-                    return Err(ParametricVerifyError::InvalidBauerMuir(
-                        "phi(n, p) may vanish for n >= 1, p >= p_min".to_string(),
-                    ));
-                }
-                let phi1 = phi.eval_n_biv(1)?;
-                let expected_b1 = source.eval_b_biv(1)?.add(&w1);
-                if !biv_eq(&pcf.eval_a_biv(1)?, &phi1) || !biv_eq(&pcf.eval_b_biv(1)?, &expected_b1)
-                {
-                    return Err(ParametricVerifyError::InvalidBauerMuir(
-                        "n = 1 terms do not match (phi(1, p), b(1, p) + w(1, p))".to_string(),
-                    ));
-                }
-            } else {
-                // Handle n = 1 and n = 2 explicitly when source overrides a_1 or b_1.
-                let src_a1 = source.eval_a_biv(1)?;
-                let src_b1 = source.eval_b_biv(1)?;
-                let phi1 = src_a1.sub(&w0.mul(&src_b1.add(&w1))?);
-                if !phi1.is_nonzero_from(0, &pcf.p_min) {
-                    return Err(ParametricVerifyError::InvalidBauerMuir(
-                        "phi_1(p) may vanish for p >= p_min".to_string(),
-                    ));
-                }
-                if !phi.is_nonzero_from(2, &pcf.p_min) {
-                    return Err(ParametricVerifyError::InvalidBauerMuir(
-                        "phi(n, p) may vanish for n >= 2, p >= p_min".to_string(),
-                    ));
-                }
-                let expected_b1 = src_b1.add(&w1);
-                if !biv_eq(&pcf.eval_a_biv(1)?, &phi1) || !biv_eq(&pcf.eval_b_biv(1)?, &expected_b1)
-                {
-                    return Err(ParametricVerifyError::InvalidBauerMuir(
-                        "n = 1 terms do not match (phi_1(p), b_1(p) + w(1, p))".to_string(),
-                    ));
-                }
-                let phi2 = phi.eval_n_biv(2)?;
-                let w2 = w.eval_n_biv(2)?;
-                let src_b2 = source.eval_b_biv(2)?;
-                let tgt_a2 = pcf.eval_a_biv(2)?;
-                let tgt_b2 = pcf.eval_b_biv(2)?;
-                let lhs_a2 = tgt_a2.mul(&phi1)?;
-                let rhs_a2 = src_a1.mul(&phi2)?;
-                let lhs_b2 = tgt_b2.mul(&phi1)?;
-                let rhs_b2 = src_b2.add(&w2).mul(&phi1)?.sub(&w0.mul(&phi2)?);
-                if !biv_eq(&lhs_a2, &rhs_a2) || !biv_eq(&lhs_b2, &rhs_b2) {
-                    return Err(ParametricVerifyError::InvalidBauerMuir(
-                        "n = 2 cleared Bauer-Muir recurrence failed".to_string(),
-                    ));
+            let max_src_ov = source.max_override_idx();
+            let max_tgt_ov = pcf.max_override_idx();
+            let explicit_end = (max_src_ov + 1).max(max_scale_idx + 1).max(max_tgt_ov);
+
+            // Compute exact phi_k(p) for k = 1..=explicit_end and certify non-vanishing for all
+            // overridden source indices k = 1..=max_src_ov.
+            let mut phi_vals: Vec<BivPoly> = Vec::with_capacity(explicit_end + 1);
+            phi_vals.push(BivPoly::zero()); // unused slot 0
+            for k in 1..=explicit_end {
+                let phi_k = if k <= max_src_ov {
+                    let src_ak = source.eval_a_biv(k)?;
+                    let src_bk = source.eval_b_biv(k)?;
+                    let wk_prev = w.eval_n_biv(k as i64 - 1)?;
+                    let wk = w.eval_n_biv(k as i64)?;
+                    let val = src_ak.sub(&wk_prev.mul(&src_bk.add(&wk))?);
+                    if !val.is_nonzero_from(0, &pcf.p_min) {
+                        return Err(ParametricVerifyError::InvalidBauerMuir(format!(
+                            "phi_{k}(p) may vanish for p >= p_min"
+                        )));
+                    }
+                    val
+                } else {
+                    phi.eval_n_biv(k as i64)?
+                };
+                phi_vals.push(phi_k);
+            }
+
+            // Certify phi(n, p) != 0 on the entire tail n >= max_src_ov + 1, p >= p_min.
+            let phi_tail_start = (max_src_ov + 1) as i64;
+            if !phi.is_nonzero_from(phi_tail_start, &pcf.p_min) {
+                return Err(ParametricVerifyError::InvalidBauerMuir(format!(
+                    "phi(n, p) may vanish for n >= {phi_tail_start}, p >= p_min"
+                )));
+            }
+
+            // Check n = 1 explicitly:
+            //   a'_1(p) == c_1(p) * phi_1(p)
+            //   b'_1(p) == c_1(p) * (b_1(p) + w(1, p))
+            let c1 = scale_at(1);
+            let expected_a1 = c1.mul(&phi_vals[1])?;
+            let expected_b1 = c1.mul(&source.eval_b_biv(1)?.add(&w1))?;
+            if !biv_eq(&pcf.eval_a_biv(1)?, &expected_a1)
+                || !biv_eq(&pcf.eval_b_biv(1)?, &expected_b1)
+            {
+                return Err(ParametricVerifyError::InvalidBauerMuir(
+                    "n = 1 terms do not match (c_1(p)*phi_1(p), c_1(p)*(b_1(p) + w(1, p)))"
+                        .to_string(),
+                ));
+            }
+
+            // Check n = 2..=explicit_end explicitly using cleared identities in Q[p]:
+            //   a'_n(p) * phi_{n-1}(p) == c_{n-1}(p) * c_n(p) * a_{n-1}(p) * phi_n(p)
+            //   b'_n(p) * phi_{n-1}(p) == c_n(p) * ((b_n(p) + w(n, p)) * phi_{n-1}(p) - w(n - 2, p) * phi_n(p))
+            for k in 2..=explicit_end {
+                let phi_k_prev = &phi_vals[k - 1];
+                let phi_k = &phi_vals[k];
+                let ck_prev = scale_at(k - 1);
+                let ck = scale_at(k);
+                let wk = w.eval_n_biv(k as i64)?;
+                let wk_prev2 = w.eval_n_biv(k as i64 - 2)?;
+                let src_a_prev = source.eval_a_biv(k - 1)?;
+                let src_bk = source.eval_b_biv(k)?;
+                let tgt_ak = pcf.eval_a_biv(k)?;
+                let tgt_bk = pcf.eval_b_biv(k)?;
+
+                let lhs_ak = tgt_ak.mul(phi_k_prev)?;
+                let rhs_ak = ck_prev.mul(&ck)?.mul(&src_a_prev)?.mul(phi_k)?;
+                let lhs_bk = tgt_bk.mul(phi_k_prev)?;
+                let rhs_bk =
+                    ck.mul(&src_bk.add(&wk).mul(phi_k_prev)?.sub(&wk_prev2.mul(phi_k)?))?;
+                if !biv_eq(&lhs_ak, &rhs_ak) || !biv_eq(&lhs_bk, &rhs_bk) {
+                    return Err(ParametricVerifyError::InvalidBauerMuir(format!(
+                        "n = {k} cleared Bauer-Muir recurrence failed"
+                    )));
                 }
             }
 
-            // Cleared bivariate identities for all n >= 2 (or n >= 3 when source has n = 1 override):
+            // Cleared bivariate identities for all n >= explicit_end + 1
+            // (where c_{n-1} = c_n = 1 and neither source nor target has overrides):
             //   a'(n, p) * phi(n - 1, p) == a(n - 1, p) * phi(n, p)
             //   b'(n, p) * phi(n - 1, p) == (b(n, p) + w(n, p)) * phi(n - 1, p) - w(n - 2, p) * phi(n, p)
             let src_a_prev = source.a.shift_n(-1)?;
@@ -1457,6 +1594,8 @@ mod tests {
             b1: Some(must_biv(&[&[0, 1]])),
             a2: None,
             b2: None,
+            a_overrides: Vec::new(),
+            b_overrides: Vec::new(),
             a: must_biv(&[&[0, 1], &[0, -1]]),
             b: must_biv(&[&[1], &[0, 1]]),
         };
@@ -1488,6 +1627,8 @@ mod tests {
             b1: Some(must_biv(&[&[0, 2]])),
             a2: None,
             b2: None,
+            a_overrides: Vec::new(),
+            b_overrides: Vec::new(),
             a: must_biv(&[&[], &[], &[0, 1]]),
             b: must_biv(&[&[0, 1], &[-1, 1]]),
         };
@@ -1519,6 +1660,8 @@ mod tests {
             b1: Some(must_biv(&[&[1, 2]])),
             a2: None,
             b2: None,
+            a_overrides: Vec::new(),
+            b_overrides: Vec::new(),
             a: must_biv(&[&[0, 1], &[0, -2], &[0, 1]]),
             b: must_biv(&[&[2, 1], &[-1, 1]]),
         };
@@ -1526,6 +1669,7 @@ mod tests {
             source,
             source_cert: Box::new(source_cert),
             w: must_biv(&[&[], &[1]]),
+            prefix_scales: Vec::new(),
             convergence: ParametricConvergenceCert::BauerMuirContraction {
                 n0: 2,
                 eps: rat(1, 2),
@@ -1589,6 +1733,8 @@ mod tests {
             b1: Some(must_biv(&[&[0, 0, 3]])),
             a2: None,
             b2: None,
+            a_overrides: Vec::new(),
+            b_overrides: Vec::new(),
             a: must_biv(&[&[0, 0, 1], &[0, 0, -4], &[0, 0, 4]]),
             b: must_biv(&[&[1, 0, 1], &[-2, 0, 2]]),
         };
@@ -1656,6 +1802,8 @@ mod tests {
             b1: Some(must_biv(&[&[-1, 1]])),
             a2: Some(must_biv(&[&[1]])),
             b2: Some(must_biv(&[&[1, 2]])),
+            a_overrides: Vec::new(),
+            b_overrides: Vec::new(),
             a: must_biv(&[&[0, 2], &[0, -1]]),
             b: must_biv(&[&[1], &[0, 1]]),
         };
@@ -1663,6 +1811,7 @@ mod tests {
             source,
             source_cert: Box::new(source_cert),
             w: must_biv(&[&[-1]]),
+            prefix_scales: Vec::new(),
             convergence: ParametricConvergenceCert::WorpitzkyPringsheim {
                 n0: 2,
                 delta: rat(1, 2),
@@ -1725,6 +1874,8 @@ mod tests {
             b1: Some(scaled_b1),
             a2: None,
             b2: None,
+            a_overrides: Vec::new(),
+            b_overrides: Vec::new(),
             a: scaled_a,
             b: scaled_b,
         };
@@ -1788,6 +1939,7 @@ mod tests {
             source: src_zero,
             source_cert: Box::new(source_cert),
             w: must_biv(&[&[], &[1]]),
+            prefix_scales: Vec::new(),
             convergence: ParametricConvergenceCert::BauerMuirContraction {
                 n0: 2,
                 eps: rat(1, 2),
@@ -1804,6 +1956,7 @@ mod tests {
             source: exp_src.clone(),
             source_cert: Box::new(exp_cert),
             w: must_biv(&[&[-1, 1]]),
+            prefix_scales: Vec::new(),
             convergence: ParametricConvergenceCert::WorpitzkyPringsheim {
                 n0: 2,
                 delta: rat(1, 2),
@@ -1848,6 +2001,8 @@ mod tests {
             b1: Some(BivPoly::constant(rat(1, 2))),
             a2: None,
             b2: None,
+            a_overrides: Vec::new(),
+            b_overrides: Vec::new(),
             a: BivPoly::from_i64(-5),
             b: BivPoly::constant(rat(21, 2)),
         };
@@ -1925,5 +2080,483 @@ mod tests {
         assert_eq!(concrete.eval_b(1), rat_from_i64(3));
         assert_eq!(concrete.eval_a(2), rat_from_i64(-3));
         assert_eq!(concrete.eval_b(2), rat_from_i64(7));
+    }
+
+    /// Builds the Depth-0 through Depth-4 iterated Bauer-Muir hierarchy for
+    /// `2F1(1, 1; 3/2; -1/(4p)) = sum_{k>=0} (-1)^k (k!)^2 / ((2k+1)! * p^k)` over all `p >= 2`:
+    ///   - Depth 0: EulerDirect with `u(n, p) = -n^2`, `v(n, p) = (4n^2 + 2n)*p`
+    ///   - Depth 1: `w_1(n) = n^2`
+    ///   - Depth 2: `w_2(n) = n^2 - 2n`
+    ///   - Depth 3: `w_3(n) = n^2 - 4n` (prefix equivalence scale `c_3(p) = 7p - 1`)
+    ///   - Depth 4: `w_4(n) = n^2 - 6n` (prefix scales `c_3 = 23p - 9`, `c_4 = 113p^2 + p - 3`, `c_5 = 7p + 26`)
+    fn hypergeometric_r1_chain() -> Vec<(ParametricPcf, ParametricPcfCert)> {
+        let p_min = rat_from_i64(2);
+
+        // Depth 0: EulerDirect
+        let d0_pcf = ParametricPcf {
+            param: "p".to_string(),
+            p_min: p_min.clone(),
+            b0: must_biv(&[&[1]]),
+            a1: None,
+            b1: None,
+            a2: None,
+            b2: None,
+            a_overrides: vec![(1, UniPoly::from_i64(&[-1]))],
+            b_overrides: vec![(1, UniPoly::from_i64(&[0, 6]))],
+            a: must_biv(&[&[], &[], &[0, 2], &[0, -6], &[0, 4]]),
+            b: must_biv(&[&[], &[0, 2], &[-1, 4]]),
+        };
+        let d0_cert = ParametricPcfCert::EulerDirect {
+            c0: must_biv(&[&[1]]),
+            u: must_biv(&[&[], &[], &[-1]]),
+            v: must_biv(&[&[], &[0, 2], &[0, 4]]),
+            convergence: ParametricConvergenceCert::BauerMuirContraction {
+                n0: 2,
+                eps: rat_from_i64(1),
+            },
+        };
+
+        // Depth 1: w_1 = n^2
+        let d1_pcf = ParametricPcf {
+            param: "p".to_string(),
+            p_min: p_min.clone(),
+            b0: must_biv(&[&[1]]),
+            a1: None,
+            b1: None,
+            a2: None,
+            b2: None,
+            a_overrides: vec![(1, UniPoly::from_i64(&[-1]))],
+            b_overrides: Vec::new(),
+            a: must_biv(&[&[], &[0, -6], &[0, 16], &[0, -14], &[0, 4]]),
+            b: must_biv(&[&[], &[2, 2], &[-1, 4]]),
+        };
+        let d1_cert = ParametricPcfCert::BauerMuir {
+            source: d0_pcf.clone(),
+            source_cert: Box::new(d0_cert.clone()),
+            w: must_biv(&[&[], &[], &[1]]),
+            prefix_scales: Vec::new(),
+            convergence: ParametricConvergenceCert::BauerMuirContraction {
+                n0: 2,
+                eps: rat_from_i64(1),
+            },
+        };
+
+        // Depth 2: w_2 = n^2 - 2n
+        let d2_pcf = ParametricPcf {
+            param: "p".to_string(),
+            p_min: p_min.clone(),
+            b0: must_biv(&[&[1]]),
+            a1: None,
+            b1: None,
+            a2: None,
+            b2: None,
+            a_overrides: vec![
+                (1, UniPoly::from_i64(&[-1])),
+                (2, UniPoly::from_i64(&[0, 24])),
+            ],
+            b_overrides: vec![
+                (1, UniPoly::from_i64(&[0, 6])),
+                (2, UniPoly::from_i64(&[0, 20])),
+            ],
+            a: must_biv(&[&[], &[0, -20], &[0, 38], &[0, -22], &[0, 4]]),
+            b: must_biv(&[&[], &[4, 2], &[-1, 4]]),
+        };
+        let d2_cert = ParametricPcfCert::BauerMuir {
+            source: d1_pcf.clone(),
+            source_cert: Box::new(d1_cert.clone()),
+            w: must_biv(&[&[], &[-2], &[1]]),
+            prefix_scales: Vec::new(),
+            convergence: ParametricConvergenceCert::BauerMuirContraction {
+                n0: 4,
+                eps: rat_from_i64(1),
+            },
+        };
+
+        // Depth 3: w_3 = n^2 - 4n, with prefix scale c_3(p) = 7p - 1
+        let d3_pcf = ParametricPcf {
+            param: "p".to_string(),
+            p_min: p_min.clone(),
+            b0: must_biv(&[&[1]]),
+            a1: None,
+            b1: None,
+            a2: None,
+            b2: None,
+            a_overrides: vec![
+                (1, UniPoly::from_i64(&[-1])),
+                (2, UniPoly::from_i64(&[-12, 84])),
+                (3, UniPoly::from_i64(&[0, 0, 360])),
+                (4, UniPoly::from_i64(&[0, -24, 168])),
+            ],
+            b_overrides: vec![
+                (1, UniPoly::from_i64(&[-3, 6])),
+                (2, UniPoly::from_i64(&[-4, 20])),
+                (3, UniPoly::from_i64(&[0, 3, 294])),
+            ],
+            a: must_biv(&[&[], &[0, -42], &[0, 68], &[0, -30], &[0, 4]]),
+            b: must_biv(&[&[], &[6, 2], &[-1, 4]]),
+        };
+        let d3_cert = ParametricPcfCert::BauerMuir {
+            source: d2_pcf.clone(),
+            source_cert: Box::new(d2_cert.clone()),
+            w: must_biv(&[&[], &[-4], &[1]]),
+            prefix_scales: vec![(3, UniPoly::from_i64(&[-1, 7]))],
+            convergence: ParametricConvergenceCert::BauerMuirContraction {
+                n0: 6,
+                eps: rat_from_i64(1),
+            },
+        };
+
+        // Depth 4: w_4 = n^2 - 6n, with prefix scales c_3, c_4, c_5
+        let d4_pcf = ParametricPcf {
+            param: "p".to_string(),
+            p_min,
+            b0: must_biv(&[&[1]]),
+            a1: None,
+            b1: None,
+            a2: None,
+            b2: None,
+            a_overrides: vec![
+                (1, UniPoly::from_i64(&[-1])),
+                (2, UniPoly::from_i64(&[-72, 184])),
+                (3, UniPoly::from_i64(&[108, -792, -3816, 28476])),
+                (4, UniPoly::from_i64(&[0, 0, 0, -84240, 192600, 57960])),
+                (5, UniPoly::from_i64(&[0, 3360, -24640, -118720, 885920])),
+                (6, UniPoly::from_i64(&[0, 9360, 2520])),
+            ],
+            b_overrides: vec![
+                (1, UniPoly::from_i64(&[-8, 6])),
+                (2, UniPoly::from_i64(&[-12, 20])),
+                (3, UniPoly::from_i64(&[36, -219, -882, 6762])),
+                (4, UniPoly::from_i64(&[0, -8, 128, 8136])),
+                (5, UniPoly::from_i64(&[420, 2860, 770])),
+            ],
+            a: must_biv(&[&[], &[0, -72], &[0, 106], &[0, -38], &[0, 4]]),
+            b: must_biv(&[&[], &[8, 2], &[-1, 4]]),
+        };
+        let d4_cert = ParametricPcfCert::BauerMuir {
+            source: d3_pcf.clone(),
+            source_cert: Box::new(d3_cert.clone()),
+            w: must_biv(&[&[], &[-6], &[1]]),
+            prefix_scales: vec![
+                (3, UniPoly::from_i64(&[-9, 23])),
+                (4, UniPoly::from_i64(&[-3, 1, 113])),
+                (5, UniPoly::from_i64(&[26, 7])),
+            ],
+            convergence: ParametricConvergenceCert::BauerMuirContraction {
+                n0: 8,
+                eps: rat_from_i64(1),
+            },
+        };
+
+        vec![
+            (d0_pcf, d0_cert),
+            (d1_pcf, d1_cert),
+            (d2_pcf, d2_cert),
+            (d3_pcf, d3_cert),
+            (d4_pcf, d4_cert),
+        ]
+    }
+
+    /// Computes exact partial sum of `2F1(1, 1; 3/2; -1/(4p)) = sum_{k=0}^terms (-1)^k (k!)^2 / ((2k+1)! * p^k)`.
+    fn hypergeometric_r1_series(p_val: &BigRational, terms: usize) -> BigRational {
+        let mut sum = BigRational::one();
+        let mut term = BigRational::one();
+        for k in 1..=terms {
+            let kf = k as i64;
+            let num = rat_from_i64(-(kf * kf));
+            let den = rat_from_i64(4 * kf * kf + 2 * kf) * p_val;
+            term *= num / den;
+            sum += &term;
+        }
+        sum
+    }
+
+    #[test]
+    fn verifies_depth3_and_depth4_iterated_bauer_muir_hypergeometric_chain() {
+        let chain = hypergeometric_r1_chain();
+        for (depth, (pcf, cert)) in chain.iter().enumerate() {
+            assert_eq!(
+                verify_parametric_pcf(pcf, cert),
+                Ok(()),
+                "depth-{depth} verification failed"
+            );
+        }
+
+        // Check helper methods `a_at`, `b_at`, `max_override_idx`, `override_end` on Depth 3.
+        let d3 = &chain[3].0;
+        assert_eq!(d3.max_override_idx(), 4);
+        assert_eq!(d3.override_end(), 5);
+        assert_eq!(d3.a_at(3), UniPoly::from_i64(&[0, 0, 360]));
+        assert_eq!(d3.b_at(3), UniPoly::from_i64(&[0, 3, 294]));
+        assert_eq!(d3.a_at(4), UniPoly::from_i64(&[0, -24, 168]));
+        assert_eq!(d3.b_at(4), UniPoly::from_i64(&[8, 72]));
+        assert_eq!(d3.a_at(5), UniPoly::from_i64(&[0, 240]));
+
+        // Exact rational cross-check against 2F1(1, 1; 3/2; -1/(4p)) at p = 2, 3, 5:
+        // verifies progressive acceleration d0 -> d1 -> d2 -> d3 -> d4 at depth 10.
+        let tol = rat(1, 1_000_000_000_000_000);
+        for p_int in [2_i64, 3, 5] {
+            let p_val = rat_from_i64(p_int);
+            let ref_val = hypergeometric_r1_series(&p_val, 50);
+            let mut prev_err: Option<BigRational> = None;
+            for (depth, (pcf, _)) in chain.iter().enumerate() {
+                let Some(c10) = pcf.convergent_at(&p_val, 10) else {
+                    panic!("depth-{depth} convergent vanished at p = {p_int}");
+                };
+                let err10 = (&c10 - &ref_val).abs();
+                if let Some(pe) = &prev_err {
+                    assert!(
+                        &err10 < pe,
+                        "expected acceleration at depth {depth} for p={p_int}: {err10} >= {pe}"
+                    );
+                }
+                prev_err = Some(err10);
+
+                let Some(c20) = pcf.convergent_at(&p_val, 20) else {
+                    panic!("depth-{depth} depth-20 convergent vanished at p = {p_int}");
+                };
+                assert!(
+                    (&c20 - &ref_val).abs() < tol,
+                    "depth-{depth} failed accuracy check at p={p_int}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn verifies_unscaled_bauer_muir_on_source_with_n2_overrides_and_legacy_serde() {
+        // Apply unscaled Bauer-Muir (prefix_scales = []) with w = 0 on the Depth-2 source
+        // (which has a_2, b_2 overrides) to verify arbitrary-override handling without scaling.
+        let chain = hypergeometric_r1_chain();
+        let (d2_pcf, d2_cert) = chain[2].clone();
+        let cert = ParametricPcfCert::BauerMuir {
+            source: d2_pcf.clone(),
+            source_cert: Box::new(d2_cert),
+            w: BivPoly::zero(),
+            prefix_scales: Vec::new(),
+            convergence: ParametricConvergenceCert::BauerMuirContraction {
+                n0: 4,
+                eps: rat_from_i64(1),
+            },
+        };
+        assert_eq!(verify_parametric_pcf(&d2_pcf, &cert), Ok(()));
+
+        // Check `specialize()` rejects n >= 2 overrides and accepts n = 1 override via `a_overrides`.
+        assert!(d2_pcf.specialize(&rat_from_i64(3)).is_none());
+        let d0_pcf = &chain[0].0;
+        let Some(concrete) = d0_pcf.specialize(&rat_from_i64(2)) else {
+            panic!("expected specialization for n = 1 override in a_overrides/b_overrides");
+        };
+        assert_eq!(concrete.eval_a(1), rat_from_i64(-1));
+        assert_eq!(concrete.eval_b(1), rat_from_i64(12));
+
+        // Backward-compatible serde round-trip omitting `a_overrides`, `b_overrides`, `prefix_scales`.
+        let (bm_pcf, bm_cert) = bauer_muir_p_ln_pcf(rat_from_i64(2));
+        let Ok(pcf_json) = serde_json::to_string(&bm_pcf) else {
+            panic!("failed to serialize ParametricPcf");
+        };
+        assert!(!pcf_json.contains("a_overrides"));
+        assert!(!pcf_json.contains("b_overrides"));
+        let Ok(cert_json) = serde_json::to_string(&bm_cert) else {
+            panic!("failed to serialize ParametricPcfCert");
+        };
+        assert!(!cert_json.contains("prefix_scales"));
+        let Ok(rt_pcf) = serde_json::from_str::<ParametricPcf>(&pcf_json) else {
+            panic!("failed to deserialize ParametricPcf");
+        };
+        let Ok(rt_cert) = serde_json::from_str::<ParametricPcfCert>(&cert_json) else {
+            panic!("failed to deserialize ParametricPcfCert");
+        };
+        assert_eq!(verify_parametric_pcf(&rt_pcf, &rt_cert), Ok(()));
+    }
+
+    #[test]
+    fn rejects_override_index_bounds_and_duplicates() {
+        let chain = hypergeometric_r1_chain();
+        let (d3_pcf, d3_cert) = chain[3].clone();
+
+        // 1. Duplicate override index in `a_overrides`.
+        let mut dup_a = d3_pcf.clone();
+        dup_a.a_overrides.push((3, UniPoly::from_i64(&[0, 0, 360])));
+        assert!(matches!(
+            verify_parametric_pcf(&dup_a, &d3_cert),
+            Err(ParametricVerifyError::InvalidPcf(_))
+        ));
+
+        // 2. Duplicate override index in `b_overrides`.
+        let mut dup_b = d3_pcf.clone();
+        dup_b.b_overrides.push((2, UniPoly::from_i64(&[-4, 20])));
+        assert!(matches!(
+            verify_parametric_pcf(&dup_b, &d3_cert),
+            Err(ParametricVerifyError::InvalidPcf(_))
+        ));
+
+        // 3. Conflict between legacy `a1` and `a_overrides` entry at index 1.
+        let mut conflict_a1 = d3_pcf.clone();
+        conflict_a1.a1 = Some(must_biv(&[&[-1]]));
+        assert!(matches!(
+            verify_parametric_pcf(&conflict_a1, &d3_cert),
+            Err(ParametricVerifyError::InvalidPcf(_))
+        ));
+
+        // 4. Out-of-bounds override indices: `idx == 0` and `idx == MAX_OVERRIDE_IDX + 1`.
+        let mut idx_zero = d3_pcf.clone();
+        idx_zero.a_overrides.push((0, UniPoly::from_i64(&[1])));
+        assert!(matches!(
+            verify_parametric_pcf(&idx_zero, &d3_cert),
+            Err(ParametricVerifyError::InvalidPcf(_))
+        ));
+        let mut idx_too_high = d3_pcf.clone();
+        idx_too_high
+            .b_overrides
+            .push((MAX_OVERRIDE_IDX + 1, UniPoly::from_i64(&[1])));
+        assert!(matches!(
+            verify_parametric_pcf(&idx_too_high, &d3_cert),
+            Err(ParametricVerifyError::InvalidPcf(_))
+        ));
+
+        // 5. Duplicate and out-of-bounds indices in `prefix_scales`.
+        let dup_scale_cert = match d3_cert.clone() {
+            ParametricPcfCert::BauerMuir {
+                source,
+                source_cert,
+                w,
+                mut prefix_scales,
+                convergence,
+            } => {
+                prefix_scales.push((3, UniPoly::from_i64(&[-1, 7])));
+                ParametricPcfCert::BauerMuir {
+                    source,
+                    source_cert,
+                    w,
+                    prefix_scales,
+                    convergence,
+                }
+            }
+            other => other,
+        };
+        assert!(matches!(
+            verify_parametric_pcf(&d3_pcf, &dup_scale_cert),
+            Err(ParametricVerifyError::InvalidBauerMuir(_))
+        ));
+
+        let oob_scale_cert = match d3_cert {
+            ParametricPcfCert::BauerMuir {
+                source,
+                source_cert,
+                w,
+                mut prefix_scales,
+                convergence,
+            } => {
+                prefix_scales.push((MAX_OVERRIDE_IDX + 1, UniPoly::from_i64(&[1])));
+                ParametricPcfCert::BauerMuir {
+                    source,
+                    source_cert,
+                    w,
+                    prefix_scales,
+                    convergence,
+                }
+            }
+            other => other,
+        };
+        assert!(matches!(
+            verify_parametric_pcf(&d3_pcf, &oob_scale_cert),
+            Err(ParametricVerifyError::InvalidBauerMuir(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_mutated_depth3_overrides_and_vanishing_phi_or_scale() {
+        let chain = hypergeometric_r1_chain();
+        let (d2_pcf, d2_cert) = chain[2].clone();
+        let (d3_pcf, d3_cert) = chain[3].clone();
+
+        // 1. Mutated `a_3` override on Depth-3 chain.
+        let mut bad_a3 = d3_pcf.clone();
+        for (idx, poly) in &mut bad_a3.a_overrides {
+            if *idx == 3 {
+                *poly = UniPoly::from_i64(&[1, 0, 360]);
+            }
+        }
+        assert!(matches!(
+            verify_parametric_pcf(&bad_a3, &d3_cert),
+            Err(ParametricVerifyError::InvalidBauerMuir(_))
+        ));
+
+        // 2. Mutated `b_3` override on Depth-3 chain.
+        let mut bad_b3 = d3_pcf.clone();
+        for (idx, poly) in &mut bad_b3.b_overrides {
+            if *idx == 3 {
+                *poly = UniPoly::from_i64(&[1, 3, 294]);
+            }
+        }
+        assert!(matches!(
+            verify_parametric_pcf(&bad_b3, &d3_cert),
+            Err(ParametricVerifyError::InvalidBauerMuir(_))
+        ));
+
+        // 3. Mutated `a_4` override on Depth-3 chain.
+        let mut bad_a4 = d3_pcf.clone();
+        for (idx, poly) in &mut bad_a4.a_overrides {
+            if *idx == 4 {
+                *poly = UniPoly::from_i64(&[0, -23, 168]);
+            }
+        }
+        assert!(matches!(
+            verify_parametric_pcf(&bad_a4, &d3_cert),
+            Err(ParametricVerifyError::InvalidBauerMuir(_))
+        ));
+
+        // 4. `phi_2(p)` vanishing at overridden index `n = 2` on `p = p_min = 2`:
+        //    On Depth-2 source, a_2 = 24p, b_2 = 20p. With w(n, p) = 7n - 6:
+        //    w(0) = -6, w(1) = 1, w(2) = 8 => phi_2(p) = 24p - 1*(20p + 8) = 4*(p - 2),
+        //    which vanishes at p = 2 = p_min!
+        let mut bad_phi2_target = d3_pcf.clone();
+        bad_phi2_target.b0 = must_biv(&[&[-5]]); // b0 + w(0) = 1 - 6 = -5
+        let bad_phi2_cert = ParametricPcfCert::BauerMuir {
+            source: d2_pcf,
+            source_cert: Box::new(d2_cert),
+            w: must_biv(&[&[-6], &[7]]),
+            prefix_scales: Vec::new(),
+            convergence: ParametricConvergenceCert::BauerMuirContraction {
+                n0: 6,
+                eps: rat_from_i64(1),
+            },
+        };
+        let err = verify_parametric_pcf(&bad_phi2_target, &bad_phi2_cert);
+        assert!(
+            matches!(err, Err(ParametricVerifyError::InvalidBauerMuir(ref msg)) if msg.contains("phi_2")),
+            "expected phi_2 vanishing rejection, got {err:?}"
+        );
+
+        // 5. Vanishing `prefix_scales` polynomial `c_3(p) = p - 2` at `p = p_min = 2`.
+        let bad_scale_cert = match d3_cert {
+            ParametricPcfCert::BauerMuir {
+                source,
+                source_cert,
+                w,
+                convergence,
+                ..
+            } => ParametricPcfCert::BauerMuir {
+                source,
+                source_cert,
+                w,
+                prefix_scales: vec![(3, UniPoly::from_i64(&[-2, 1]))],
+                convergence,
+            },
+            other => other,
+        };
+        assert!(matches!(
+            verify_parametric_pcf(&d3_pcf, &bad_scale_cert),
+            Err(ParametricVerifyError::InvalidBauerMuir(_))
+        ));
+
+        // 6. EulerDirect rejects `n >= 2` override specified in `a_overrides`.
+        let (mut bad_euler, euler_cert) = chain[0].clone();
+        bad_euler.a_overrides.push((2, UniPoly::from_i64(&[0, 12])));
+        assert!(matches!(
+            verify_parametric_pcf(&bad_euler, &euler_cert),
+            Err(ParametricVerifyError::InvalidEulerIdentity(_))
+        ));
     }
 }

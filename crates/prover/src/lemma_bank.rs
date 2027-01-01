@@ -14,15 +14,15 @@ use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use proof::CertBuilder;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet, HashMap},
-    fs::File,
-    io::{BufRead, BufReader},
+    fs::{File, OpenOptions},
+    io::{BufRead, BufReader, Write},
     path::Path,
     sync::{
-        OnceLock,
+        Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -38,7 +38,9 @@ type Bindings = BTreeMap<String, Expr>;
 static HITS: AtomicUsize = AtomicUsize::new(0);
 static LOCAL_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
 static LOCAL_TERM_HITS: AtomicUsize = AtomicUsize::new(0);
+static LOCAL_ARITY2_TERM_HITS: AtomicUsize = AtomicUsize::new(0);
 static LOCAL_HITS: AtomicUsize = AtomicUsize::new(0);
+static LOCAL_ARITY2_HITS: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     static IN_LOCAL_REWRITE: Cell<bool> = const { Cell::new(false) };
@@ -82,9 +84,87 @@ pub fn local_term_hits() -> usize {
     LOCAL_TERM_HITS.load(Ordering::Relaxed)
 }
 
+/// Total number of individual additive terms rewritten by `try_prove_local` using 2-var lemmas.
+pub fn local_arity2_term_hits() -> usize {
+    LOCAL_ARITY2_TERM_HITS.load(Ordering::Relaxed)
+}
+
 /// Total number of independently verified proofs returned by `try_prove_local`.
 pub fn local_hits() -> usize {
     LOCAL_HITS.load(Ordering::Relaxed)
+}
+
+/// Total number of independently verified proofs returned by `try_prove_local` using at least one 2-var lemma.
+pub fn local_arity2_hits() -> usize {
+    LOCAL_ARITY2_HITS.load(Ordering::Relaxed)
+}
+
+#[derive(Serialize)]
+struct StatsEvent<'a> {
+    event: &'a str,
+    goal: String,
+    term_hits: usize,
+    arity1_term_hits: usize,
+    arity2_term_hits: usize,
+    used_arity2: bool,
+    cum_hits: usize,
+    cum_local_attempts: usize,
+    cum_local_term_hits: usize,
+    cum_local_arity2_term_hits: usize,
+    cum_local_hits: usize,
+    cum_local_arity2_hits: usize,
+}
+
+fn stats_log_file() -> Option<&'static Mutex<File>> {
+    static STATS_LOG: OnceLock<Option<Mutex<File>>> = OnceLock::new();
+    STATS_LOG
+        .get_or_init(|| {
+            let path = std::env::var("GENESIS_LEMMAS_STATS").ok()?;
+            if path.is_empty() {
+                return None;
+            }
+            let p = Path::new(&path);
+            if let Some(parent) = p.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let file = OpenOptions::new().create(true).append(true).open(p).ok()?;
+            Some(Mutex::new(file))
+        })
+        .as_ref()
+}
+
+fn log_stats_event(
+    event: &str,
+    problem: &Problem,
+    term_hits: usize,
+    arity1_term_hits: usize,
+    arity2_term_hits: usize,
+    used_arity2: bool,
+) {
+    let Some(lock) = stats_log_file() else {
+        return;
+    };
+    let rec = StatsEvent {
+        event,
+        goal: problem.goal.to_string(),
+        term_hits,
+        arity1_term_hits,
+        arity2_term_hits,
+        used_arity2,
+        cum_hits: hits(),
+        cum_local_attempts: local_attempts(),
+        cum_local_term_hits: local_term_hits(),
+        cum_local_arity2_term_hits: local_arity2_term_hits(),
+        cum_local_hits: local_hits(),
+        cum_local_arity2_hits: local_arity2_hits(),
+    };
+    if let Ok(mut guard) = lock.lock()
+        && serde_json::to_writer(&mut *guard, &rec).is_ok()
+    {
+        let _ = writeln!(guard);
+    }
 }
 
 #[derive(Deserialize)]
@@ -386,14 +466,16 @@ pub struct LemmaBank {
 
 const MAX_LOCAL_AST_SIZE: usize = 64;
 const MAX_CANDIDATE_SUBTERMS: usize = 24;
+const MAX_PAIR_SUBTERMS: usize = 12;
+const MAX_CANDIDATE_PAIRS: usize = 24;
 const MAX_LOCAL_CANDIDATES: usize = 2;
 const SYM_TEST_VAR: &str = "__lb_sym_t";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum BoundDir {
-    /// `pattern(x) >= bound(x)`
+    /// `pattern(...) >= bound(...)`
     Ge,
-    /// `pattern(x) <= bound(x)`
+    /// `pattern(...) <= bound(...)`
     Le,
 }
 
@@ -407,10 +489,27 @@ enum SignReq {
     Pos,
 }
 
+impl SignReq {
+    fn strengthen(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Pos, _) | (_, Self::Pos) => Self::Pos,
+            (Self::NonNeg, _) | (_, Self::NonNeg) => Self::NonNeg,
+            (Self::Any, Self::Any) => Self::Any,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AssumeSpec {
+    var_slot: usize,
+    req: SignReq,
+}
+
 /// Lexicographic complexity score: strictly smaller is simpler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct ExprCost {
     radicals: usize,
+    coupled_denoms: usize,
     var_denoms: usize,
     max_degree: u32,
     ast_size: usize,
@@ -418,120 +517,234 @@ struct ExprCost {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum ShapeNode {
-    VarSlot,
+    VarSlot(u8),
     Num(BigRational),
     Neg(Box<ShapeNode>),
-    Add(Box<ShapeNode>, Box<ShapeNode>),
-    Sub(Box<ShapeNode>, Box<ShapeNode>),
-    Mul(Box<ShapeNode>, Box<ShapeNode>),
+    Add(Vec<ShapeNode>),
+    Mul(Vec<ShapeNode>),
     Div(Box<ShapeNode>, Box<ShapeNode>),
     Pow(Box<ShapeNode>, Box<ShapeNode>),
     Call(String, Vec<ShapeNode>),
 }
 
-/// Structural shape key for 1-variable local-bound lookup in expected `O(1)`.
-/// Encodes operator skeleton, literal exponents, rational constants, and repeated
-/// occurrences of the single pattern variable.
+/// Structural shape key for 1-variable and 2-variable local-bound lookup in expected `O(1)`.
+/// Encodes AC-normalized operator skeleton, literal exponents, rational constants, and repeated
+/// occurrences of each pattern variable slot (`VarSlot(0)`, `VarSlot(1)`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ShapeKey(ShapeNode);
 
 impl ShapeKey {
-    fn from_pattern(expr: &Expr, pat_var: &str) -> Option<Self> {
-        let mut saw_var = false;
-        let node = Self::build_pattern(expr, pat_var, &mut saw_var)?;
-        saw_var.then_some(Self(node))
+    fn from_pattern(expr: &Expr, pat_vars: &[String]) -> Option<Self> {
+        if pat_vars.is_empty() || pat_vars.len() > 2 {
+            return None;
+        }
+        let mut saw_mask = 0u8;
+        let node = Self::build_generic(expr, &mut |e| {
+            if let Expr::Var(v) = e
+                && let Some(idx) = pat_vars.iter().position(|pv| pv == v)
+            {
+                saw_mask |= 1u8 << idx;
+                return Some(ShapeNode::VarSlot(idx as u8));
+            }
+            None
+        })?;
+        let expected_mask = (1u8 << pat_vars.len()) - 1;
+        (saw_mask == expected_mask).then_some(Self(node))
     }
 
-    fn build_pattern(expr: &Expr, pat_var: &str, saw_var: &mut bool) -> Option<ShapeNode> {
-        match expr {
-            Expr::Var(v) if v == pat_var => {
-                *saw_var = true;
-                Some(ShapeNode::VarSlot)
-            }
-            Expr::Var(_) => None,
-            Expr::Num(r) => Some(ShapeNode::Num(r.clone())),
-            Expr::Neg(a) => Some(ShapeNode::Neg(Box::new(Self::build_pattern(
-                a, pat_var, saw_var,
-            )?))),
-            Expr::Add(a, b) => {
-                let sa = Self::build_pattern(a, pat_var, saw_var)?;
-                let sb = Self::build_pattern(b, pat_var, saw_var)?;
-                let (lo, hi) = if sa <= sb { (sa, sb) } else { (sb, sa) };
-                Some(ShapeNode::Add(Box::new(lo), Box::new(hi)))
-            }
-            Expr::Sub(a, b) => Some(ShapeNode::Sub(
-                Box::new(Self::build_pattern(a, pat_var, saw_var)?),
-                Box::new(Self::build_pattern(b, pat_var, saw_var)?),
-            )),
-            Expr::Mul(a, b) => {
-                let sa = Self::build_pattern(a, pat_var, saw_var)?;
-                let sb = Self::build_pattern(b, pat_var, saw_var)?;
-                let (lo, hi) = if sa <= sb { (sa, sb) } else { (sb, sa) };
-                Some(ShapeNode::Mul(Box::new(lo), Box::new(hi)))
-            }
-            Expr::Div(a, b) => Some(ShapeNode::Div(
-                Box::new(Self::build_pattern(a, pat_var, saw_var)?),
-                Box::new(Self::build_pattern(b, pat_var, saw_var)?),
-            )),
-            Expr::Pow(a, b) => Some(ShapeNode::Pow(
-                Box::new(Self::build_pattern(a, pat_var, saw_var)?),
-                Box::new(Self::build_pattern(b, pat_var, saw_var)?),
-            )),
-            Expr::Call(f, args) => {
-                let mut out = Vec::with_capacity(args.len());
-                for a in args {
-                    out.push(Self::build_pattern(a, pat_var, saw_var)?);
+    fn from_target_slots(target: &Expr, slots: &[&Expr]) -> Option<Self> {
+        if slots.is_empty() || slots.len() > 2 {
+            return None;
+        }
+        let mut saw_mask = 0u8;
+        let node = Self::build_generic(target, &mut |e| {
+            for (idx, slot) in slots.iter().enumerate() {
+                if e == *slot {
+                    saw_mask |= 1u8 << idx;
+                    return Some(ShapeNode::VarSlot(idx as u8));
                 }
-                Some(ShapeNode::Call(f.clone(), out))
+            }
+            None
+        })?;
+        let expected_mask = (1u8 << slots.len()) - 1;
+        (saw_mask == expected_mask).then_some(Self(node))
+    }
+
+    fn negate_node(node: ShapeNode) -> ShapeNode {
+        match node {
+            ShapeNode::Neg(inner) => *inner,
+            ShapeNode::Num(r) => ShapeNode::Num(-r),
+            other => ShapeNode::Neg(Box::new(other)),
+        }
+    }
+
+    fn flatten_add<F>(
+        expr: &Expr,
+        negated: bool,
+        out: &mut Vec<ShapeNode>,
+        match_leaf: &mut F,
+    ) -> Option<()>
+    where
+        F: FnMut(&Expr) -> Option<ShapeNode>,
+    {
+        if let Some(leaf) = match_leaf(expr) {
+            out.push(if negated {
+                Self::negate_node(leaf)
+            } else {
+                leaf
+            });
+            return Some(());
+        }
+        match expr {
+            Expr::Add(a, b) => {
+                Self::flatten_add(a, negated, out, match_leaf)?;
+                Self::flatten_add(b, negated, out, match_leaf)?;
+                Some(())
+            }
+            Expr::Sub(a, b) => {
+                Self::flatten_add(a, negated, out, match_leaf)?;
+                Self::flatten_add(b, !negated, out, match_leaf)?;
+                Some(())
+            }
+            Expr::Neg(a) => Self::flatten_add(a, !negated, out, match_leaf),
+            Expr::Num(r) => {
+                out.push(ShapeNode::Num(if negated { -r } else { r.clone() }));
+                Some(())
+            }
+            _ => {
+                let node = Self::build_generic(expr, match_leaf)?;
+                out.push(if negated {
+                    Self::negate_node(node)
+                } else {
+                    node
+                });
+                Some(())
             }
         }
     }
 
-    fn from_target_slot(target: &Expr, slot: &Expr) -> Option<Self> {
-        let mut saw_slot = false;
-        let node = Self::build_target(target, slot, &mut saw_slot)?;
-        saw_slot.then_some(Self(node))
+    fn flatten_mul<F>(
+        expr: &Expr,
+        coeff: &mut BigRational,
+        factors: &mut Vec<ShapeNode>,
+        match_leaf: &mut F,
+    ) -> Option<()>
+    where
+        F: FnMut(&Expr) -> Option<ShapeNode>,
+    {
+        if let Some(leaf) = match_leaf(expr) {
+            factors.push(leaf);
+            return Some(());
+        }
+        match expr {
+            Expr::Mul(a, b) => {
+                Self::flatten_mul(a, coeff, factors, match_leaf)?;
+                Self::flatten_mul(b, coeff, factors, match_leaf)?;
+                Some(())
+            }
+            Expr::Div(a, b) => {
+                if let Expr::Num(r) = b.as_ref()
+                    && !r.is_zero()
+                {
+                    *coeff = coeff.clone() / r;
+                    Self::flatten_mul(a, coeff, factors, match_leaf)?;
+                    return Some(());
+                }
+                factors.push(Self::build_generic(expr, match_leaf)?);
+                Some(())
+            }
+            Expr::Neg(a) => {
+                *coeff = -coeff.clone();
+                Self::flatten_mul(a, coeff, factors, match_leaf)
+            }
+            Expr::Num(r) => {
+                *coeff *= r;
+                Some(())
+            }
+            _ => {
+                factors.push(Self::build_generic(expr, match_leaf)?);
+                Some(())
+            }
+        }
     }
 
-    fn build_target(expr: &Expr, slot: &Expr, saw_slot: &mut bool) -> Option<ShapeNode> {
-        if expr == slot {
-            *saw_slot = true;
-            return Some(ShapeNode::VarSlot);
+    fn build_generic<F>(expr: &Expr, match_leaf: &mut F) -> Option<ShapeNode>
+    where
+        F: FnMut(&Expr) -> Option<ShapeNode>,
+    {
+        if let Some(leaf) = match_leaf(expr) {
+            return Some(leaf);
         }
         match expr {
             Expr::Var(_) => None,
             Expr::Num(r) => Some(ShapeNode::Num(r.clone())),
-            Expr::Neg(a) => Some(ShapeNode::Neg(Box::new(Self::build_target(
-                a, slot, saw_slot,
-            )?))),
-            Expr::Add(a, b) => {
-                let sa = Self::build_target(a, slot, saw_slot)?;
-                let sb = Self::build_target(b, slot, saw_slot)?;
-                let (lo, hi) = if sa <= sb { (sa, sb) } else { (sb, sa) };
-                Some(ShapeNode::Add(Box::new(lo), Box::new(hi)))
+            Expr::Neg(a) => Some(Self::negate_node(Self::build_generic(a, match_leaf)?)),
+            Expr::Add(_, _) | Expr::Sub(_, _) => {
+                let mut items = Vec::new();
+                Self::flatten_add(expr, false, &mut items, match_leaf)?;
+                items.sort();
+                if items.len() == 1 {
+                    items.into_iter().next()
+                } else {
+                    Some(ShapeNode::Add(items))
+                }
             }
-            Expr::Sub(a, b) => Some(ShapeNode::Sub(
-                Box::new(Self::build_target(a, slot, saw_slot)?),
-                Box::new(Self::build_target(b, slot, saw_slot)?),
-            )),
-            Expr::Mul(a, b) => {
-                let sa = Self::build_target(a, slot, saw_slot)?;
-                let sb = Self::build_target(b, slot, saw_slot)?;
-                let (lo, hi) = if sa <= sb { (sa, sb) } else { (sb, sa) };
-                Some(ShapeNode::Mul(Box::new(lo), Box::new(hi)))
+            Expr::Mul(_, _) => {
+                let mut coeff = BigRational::one();
+                let mut factors = Vec::new();
+                Self::flatten_mul(expr, &mut coeff, &mut factors, match_leaf)?;
+                if coeff.is_zero() || factors.is_empty() {
+                    return Some(ShapeNode::Num(coeff));
+                }
+                let neg = coeff.is_negative();
+                let abs_c = coeff.abs();
+                if !abs_c.is_one() {
+                    factors.push(ShapeNode::Num(abs_c));
+                }
+                factors.sort();
+                let core = if factors.len() == 1 {
+                    factors.into_iter().next()?
+                } else {
+                    ShapeNode::Mul(factors)
+                };
+                Some(if neg { Self::negate_node(core) } else { core })
             }
-            Expr::Div(a, b) => Some(ShapeNode::Div(
-                Box::new(Self::build_target(a, slot, saw_slot)?),
-                Box::new(Self::build_target(b, slot, saw_slot)?),
-            )),
+            Expr::Div(a, b) => {
+                if let Expr::Num(r) = b.as_ref()
+                    && !r.is_zero()
+                {
+                    let mut coeff = r.recip();
+                    let mut factors = Vec::new();
+                    Self::flatten_mul(a, &mut coeff, &mut factors, match_leaf)?;
+                    if coeff.is_zero() || factors.is_empty() {
+                        return Some(ShapeNode::Num(coeff));
+                    }
+                    let neg = coeff.is_negative();
+                    let abs_c = coeff.abs();
+                    if !abs_c.is_one() {
+                        factors.push(ShapeNode::Num(abs_c));
+                    }
+                    factors.sort();
+                    let core = if factors.len() == 1 {
+                        factors.into_iter().next()?
+                    } else {
+                        ShapeNode::Mul(factors)
+                    };
+                    return Some(if neg { Self::negate_node(core) } else { core });
+                }
+                Some(ShapeNode::Div(
+                    Box::new(Self::build_generic(a, match_leaf)?),
+                    Box::new(Self::build_generic(b, match_leaf)?),
+                ))
+            }
             Expr::Pow(a, b) => Some(ShapeNode::Pow(
-                Box::new(Self::build_target(a, slot, saw_slot)?),
-                Box::new(Self::build_target(b, slot, saw_slot)?),
+                Box::new(Self::build_generic(a, match_leaf)?),
+                Box::new(Self::build_generic(b, match_leaf)?),
             )),
             Expr::Call(f, args) => {
                 let mut out = Vec::with_capacity(args.len());
                 for a in args {
-                    out.push(Self::build_target(a, slot, saw_slot)?);
+                    out.push(Self::build_generic(a, match_leaf)?);
                 }
                 Some(ShapeNode::Call(f.clone(), out))
             }
@@ -540,12 +753,13 @@ impl ShapeKey {
 }
 
 struct LocalEntry {
-    var: String,
-    pattern: Expr,
+    vars: Vec<String>,
+    dir: BoundDir,
     bound: Expr,
     bound_cost: ExprCost,
-    sign_req: SignReq,
-    has_radicals: bool,
+    assume_specs: Vec<AssumeSpec>,
+    var_sign_reqs: Vec<SignReq>,
+    symmetric: bool,
     problem: Problem,
     leaf: ProofCert,
     /// Precomputed sign (`+1`, `-1`, or `0`) of each `leaf.denom_guards` expression on the domain.
@@ -556,6 +770,7 @@ struct LocalEntry {
 struct LocalIndex {
     buckets: HashMap<(BoundDir, ShapeKey), Vec<usize>>,
     entries: Vec<LocalEntry>,
+    arity2_count: usize,
 }
 
 impl LocalIndex {
@@ -567,8 +782,13 @@ impl LocalIndex {
         self.entries.len()
     }
 
+    fn arity2_len(&self) -> usize {
+        self.arity2_count
+    }
+
     fn index_verified(&mut self, problem: &Problem, leaf: &ProofCert) {
-        if problem.variables.len() != 1
+        let arity = problem.variables.len();
+        if !(arity == 1 || arity == 2)
             || !matches!(problem.goal.op, RelOp::Ge | RelOp::Le)
             || leaf.homogenization.is_some()
             || leaf.case_split.is_some()
@@ -582,12 +802,12 @@ impl LocalIndex {
         {
             return;
         }
-        let var = &problem.variables[0];
-        let Some(sign_req) = extract_single_sign_req(&problem.assumptions, var) else {
+        let Some((assume_specs, var_sign_reqs)) =
+            extract_assume_specs(&problem.assumptions, &problem.variables)
+        else {
             return;
         };
-        let guard_signs = infer_lemma_guard_signs(var, leaf);
-        let has_radicals = !leaf.radical_lifts.is_empty();
+        let guard_signs = infer_lemma_guard_signs(&problem.variables, leaf);
 
         let candidates = match problem.goal.op {
             RelOp::Ge => [
@@ -610,21 +830,38 @@ impl LocalIndex {
             if bound_cost >= pat_cost {
                 continue;
             }
-            let Some(shape) = ShapeKey::from_pattern(pattern, var) else {
+            let Some(shape) = ShapeKey::from_pattern(pattern, &problem.variables) else {
                 continue;
+            };
+            let symmetric = if arity == 2 && var_sign_reqs[0] == var_sign_reqs[1] {
+                let swapped = vec![problem.variables[1].clone(), problem.variables[0].clone()];
+                ShapeKey::from_pattern(pattern, &swapped).as_ref() == Some(&shape)
+                    && matches!(
+                        (
+                            ShapeKey::from_pattern(bound, &problem.variables),
+                            ShapeKey::from_pattern(bound, &swapped),
+                        ),
+                        (Some(a), Some(b)) if a == b
+                    )
+            } else {
+                false
             };
             let idx = self.entries.len();
             self.entries.push(LocalEntry {
-                var: var.clone(),
-                pattern: pattern.clone(),
+                vars: problem.variables.clone(),
+                dir,
                 bound: bound.clone(),
                 bound_cost,
-                sign_req,
-                has_radicals,
+                assume_specs: assume_specs.clone(),
+                var_sign_reqs: var_sign_reqs.clone(),
+                symmetric,
                 problem: problem.clone(),
                 leaf: leaf.clone(),
                 guard_signs: guard_signs.clone(),
             });
+            if arity == 2 {
+                self.arity2_count += 1;
+            }
             let bucket = self.buckets.entry((dir, shape)).or_default();
             bucket.push(idx);
             let entries = &self.entries;
@@ -689,27 +926,26 @@ fn structural_degree(e: &Expr) -> u32 {
 }
 
 fn expr_cost(e: &Expr) -> ExprCost {
-    let var_denoms = e
-        .denominators()
-        .into_iter()
-        .filter(|d| !d.free_vars().is_empty())
-        .count();
+    let denoms = e.denominators();
+    let mut var_denoms = 0usize;
+    let mut coupled_denoms = 0usize;
+    for d in &denoms {
+        let nv = d.free_vars().len();
+        if nv >= 1 {
+            var_denoms += 1;
+            coupled_denoms += nv.saturating_sub(1);
+        }
+    }
     ExprCost {
         radicals: radical_count(e),
+        coupled_denoms,
         var_denoms,
         max_degree: structural_degree(e),
         ast_size: ast_size(e),
     }
 }
 
-fn extract_single_sign_req(assumptions: &[Relation], var: &str) -> Option<SignReq> {
-    if assumptions.is_empty() {
-        return Some(SignReq::Any);
-    }
-    if assumptions.len() != 1 {
-        return None;
-    }
-    let a = &assumptions[0];
+fn match_var_sign(a: &Relation, var: &str) -> Option<SignReq> {
     let v = Expr::var(var);
     let zero = Expr::int(0);
     match a.op {
@@ -719,6 +955,30 @@ fn extract_single_sign_req(assumptions: &[Relation], var: &str) -> Option<SignRe
         RelOp::Le if a.lhs == zero && a.rhs == v => Some(SignReq::NonNeg),
         _ => None,
     }
+}
+
+fn extract_assume_specs(
+    assumptions: &[Relation],
+    vars: &[String],
+) -> Option<(Vec<AssumeSpec>, Vec<SignReq>)> {
+    let mut specs = Vec::with_capacity(assumptions.len());
+    let mut var_reqs = vec![SignReq::Any; vars.len()];
+    for a in assumptions {
+        let mut matched = None;
+        for (slot, var) in vars.iter().enumerate() {
+            if let Some(req) = match_var_sign(a, var) {
+                matched = Some((slot, req));
+                break;
+            }
+        }
+        let (slot, req) = matched?;
+        specs.push(AssumeSpec {
+            var_slot: slot,
+            req,
+        });
+        var_reqs[slot] = var_reqs[slot].strengthen(req);
+    }
+    Some((specs, var_reqs))
 }
 
 fn unlift_radicals(expr: &Expr, lifts: &[RadicalLift]) -> Expr {
@@ -739,68 +999,81 @@ fn unlift_radicals(expr: &Expr, lifts: &[RadicalLift]) -> Expr {
     cur
 }
 
-fn infer_lemma_guard_signs(var: &str, leaf: &ProofCert) -> Vec<i8> {
-    let samples = [
-        BigRational::from_integer(BigInt::from(1)),
-        BigRational::from_integer(BigInt::from(2)),
-        BigRational::new(BigInt::from(1), BigInt::from(2)),
-        BigRational::from_integer(BigInt::from(3)),
-    ];
+fn infer_lemma_guard_signs(vars: &[String], leaf: &ProofCert) -> Vec<i8> {
+    let envs: Vec<BTreeMap<String, expr::Interval>> = if vars.len() == 1 {
+        let samples = [
+            BigRational::from_integer(BigInt::from(1)),
+            BigRational::from_integer(BigInt::from(2)),
+            BigRational::new(BigInt::from(1), BigInt::from(2)),
+            BigRational::from_integer(BigInt::from(3)),
+        ];
+        samples
+            .into_iter()
+            .map(|s| {
+                let mut env = BTreeMap::new();
+                env.insert(vars[0].clone(), expr::Interval::point(s));
+                env
+            })
+            .collect()
+    } else if vars.len() == 2 {
+        let pairs = [
+            (
+                BigRational::from_integer(BigInt::from(1)),
+                BigRational::from_integer(BigInt::from(1)),
+            ),
+            (
+                BigRational::from_integer(BigInt::from(2)),
+                BigRational::from_integer(BigInt::from(1)),
+            ),
+            (
+                BigRational::from_integer(BigInt::from(1)),
+                BigRational::from_integer(BigInt::from(2)),
+            ),
+            (
+                BigRational::new(BigInt::from(1), BigInt::from(2)),
+                BigRational::from_integer(BigInt::from(3)),
+            ),
+            (
+                BigRational::from_integer(BigInt::from(3)),
+                BigRational::new(BigInt::from(1), BigInt::from(2)),
+            ),
+        ];
+        pairs
+            .into_iter()
+            .map(|(s0, s1)| {
+                let mut env = BTreeMap::new();
+                env.insert(vars[0].clone(), expr::Interval::point(s0));
+                env.insert(vars[1].clone(), expr::Interval::point(s1));
+                env
+            })
+            .collect()
+    } else {
+        vec![]
+    };
     leaf.denom_guards
         .iter()
         .map(|(g_expr, _)| {
             let unlifted = unlift_radicals(g_expr, &leaf.radical_lifts);
-            for s in &samples {
-                let mut env = BTreeMap::new();
-                env.insert(var.to_string(), expr::Interval::point(s.clone()));
-                if let Ok(iv) = unlifted.eval_interval(&env, 64) {
-                    if iv.lo().is_positive() {
-                        return 1;
-                    }
-                    if iv.hi().is_negative() {
-                        return -1;
+            let mut inferred = 0i8;
+            for env in &envs {
+                if let Ok(iv) = unlifted.eval_interval(env, 64) {
+                    let s = if iv.lo().is_positive() {
+                        1i8
+                    } else if iv.hi().is_negative() {
+                        -1i8
+                    } else {
+                        continue;
+                    };
+                    if inferred == 0 {
+                        inferred = s;
+                    } else if inferred != s {
+                        return 0;
                     }
                 }
             }
-            0
+            inferred
         })
         .collect()
-}
-
-fn matches_with_binding(
-    pat: &Expr,
-    target: &Expr,
-    pat_var: &str,
-    bound: &Expr,
-    comm: bool,
-) -> bool {
-    match (pat, target) {
-        (Expr::Var(v), _) => v == pat_var && target == bound,
-        (Expr::Num(a), Expr::Num(b)) => a == b,
-        (Expr::Neg(a), Expr::Neg(b)) => matches_with_binding(a, b, pat_var, bound, comm),
-        (Expr::Add(a, b), Expr::Add(u, v)) | (Expr::Mul(a, b), Expr::Mul(u, v)) => {
-            (matches_with_binding(a, u, pat_var, bound, comm)
-                && matches_with_binding(b, v, pat_var, bound, comm))
-                || (comm
-                    && matches_with_binding(a, v, pat_var, bound, comm)
-                    && matches_with_binding(b, u, pat_var, bound, comm))
-        }
-        (Expr::Sub(a, b), Expr::Sub(u, v))
-        | (Expr::Div(a, b), Expr::Div(u, v))
-        | (Expr::Pow(a, b), Expr::Pow(u, v)) => {
-            matches_with_binding(a, u, pat_var, bound, comm)
-                && matches_with_binding(b, v, pat_var, bound, comm)
-        }
-        (Expr::Call(f, xs), Expr::Call(g, ys)) => {
-            f == g
-                && xs.len() == ys.len()
-                && xs
-                    .iter()
-                    .zip(ys)
-                    .all(|(x, y)| matches_with_binding(x, y, pat_var, bound, comm))
-        }
-        _ => false,
-    }
 }
 
 fn is_poly_binding(e: &Expr) -> bool {
@@ -847,6 +1120,118 @@ fn collect_candidate_slots(target: &Expr, target_vars: &BTreeSet<String>, out: &
         }
     }
     walk(target, target, target_vars, out);
+}
+
+fn collect_candidate_slot_pairs(
+    target: &Expr,
+    target_vars: &BTreeSet<String>,
+    out: &mut Vec<(Expr, Expr)>,
+) {
+    if target_vars.len() < 2 {
+        return;
+    }
+    let mut subterms: Vec<(Expr, BTreeSet<String>)> = Vec::new();
+    if target_vars.len() == 2 {
+        for v in target_vars {
+            let mut s = BTreeSet::new();
+            s.insert(v.clone());
+            subterms.push((Expr::var(v), s));
+        }
+    }
+    fn walk(
+        expr: &Expr,
+        root: &Expr,
+        target_vars: &BTreeSet<String>,
+        out: &mut Vec<(Expr, BTreeSet<String>)>,
+    ) {
+        if out.len() >= MAX_PAIR_SUBTERMS {
+            return;
+        }
+        if expr != root && !matches!(expr, Expr::Num(_)) && is_poly_binding(expr) {
+            let fv = expr.free_vars();
+            if !fv.is_empty()
+                && fv.len() < target_vars.len()
+                && fv.is_subset(target_vars)
+                && !out.iter().any(|(e, _)| e == expr)
+            {
+                out.push((expr.clone(), fv));
+            }
+        }
+        match expr {
+            Expr::Num(_) | Expr::Var(_) => {}
+            Expr::Neg(a) => walk(a, root, target_vars, out),
+            Expr::Add(a, b)
+            | Expr::Sub(a, b)
+            | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Pow(a, b) => {
+                walk(a, root, target_vars, out);
+                walk(b, root, target_vars, out);
+            }
+            Expr::Call(_, args) => {
+                for a in args {
+                    walk(a, root, target_vars, out);
+                }
+            }
+        }
+    }
+    walk(target, target, target_vars, &mut subterms);
+
+    let needed = target_vars.len();
+    for i in 0..subterms.len() {
+        for j in (i + 1)..subterms.len() {
+            if out.len() >= MAX_CANDIDATE_PAIRS {
+                return;
+            }
+            let (ref ei, ref fvi) = subterms[i];
+            let (ref ej, ref fvj) = subterms[j];
+            if fvi.len() + fvj.len() == needed && fvi.is_disjoint(fvj) {
+                out.push((ei.clone(), ej.clone()));
+                if out.len() < MAX_CANDIDATE_PAIRS {
+                    out.push((ej.clone(), ei.clone()));
+                }
+            }
+        }
+    }
+}
+
+fn collect_poly_radicands(expr: &Expr, limits: PolyLimits) -> BTreeMap<(Poly, u32), Expr> {
+    fn walk(e: &Expr, limits: PolyLimits, out: &mut BTreeMap<(Poly, u32), Expr>) {
+        match e {
+            Expr::Num(_) | Expr::Var(_) => {}
+            Expr::Neg(a) => walk(a, limits, out),
+            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) => {
+                walk(a, limits, out);
+                walk(b, limits, out);
+            }
+            Expr::Pow(base, exp) => {
+                if let Ok(r) = exp.eval_rational(&BTreeMap::new())
+                    && !r.is_integer()
+                    && r.is_positive()
+                    && let Some(deg) = r.denom().to_u32()
+                    && let Ok(p) = Poly::from_expr(base, limits)
+                {
+                    out.entry((p, deg)).or_insert_with(|| (**base).clone());
+                }
+                walk(base, limits, out);
+                walk(exp, limits, out);
+            }
+            Expr::Call(name, args) => {
+                if name == "sqrt"
+                    && args.len() == 1
+                    && let Ok(p) = Poly::from_expr(&args[0], limits)
+                {
+                    out.entry((p, 2)).or_insert_with(|| args[0].clone());
+                }
+                for a in args {
+                    walk(a, limits, out);
+                }
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(expr, limits, &mut out);
+    out
 }
 
 fn flatten_additive_terms(e: &Expr, scale: BigRational, out: &mut Vec<(BigRational, Expr)>) {
@@ -1018,9 +1403,9 @@ fn is_eq_step(cert: &ProofCert, problem: &Problem, mut step_idx: usize) -> bool 
 }
 
 #[derive(Clone, Copy)]
-enum AssumeMode {
+enum AssumeMode<'a> {
     ProblemDirect,
-    SingleSignStep(Option<usize>),
+    SignSteps(&'a [usize]),
 }
 
 struct CertComposer {
@@ -1057,8 +1442,9 @@ impl CertComposer {
         &mut self,
         cert: &ProofCert,
         var_subst: &Bindings,
-        assume_mode: AssumeMode,
+        assume_mode: AssumeMode<'_>,
         guard_signs: Option<&[i8]>,
+        rad_overrides: Option<&BTreeMap<(Poly, u32), Expr>>,
     ) -> Option<usize> {
         if cert.homogenization.is_some() || cert.case_split.is_some() {
             return None;
@@ -1068,7 +1454,13 @@ impl CertComposer {
         let mut new_lift_patches: Vec<(usize, usize)> = Vec::new();
 
         for lift in &cert.radical_lifts {
-            let new_rad = lift.radicand.substitute(&local_subst);
+            let mut new_rad = lift.radicand.substitute(&local_subst);
+            if let Some(overrides) = rad_overrides
+                && let Ok(rp) = Poly::from_expr(&new_rad, self.builder.limits)
+                && let Some(target_rad) = overrides.get(&(rp, lift.degree))
+            {
+                new_rad = target_rad.clone();
+            }
             let key = (new_rad.clone(), lift.degree);
             if let Some(&(existing_idx, ref existing_var)) = self.rad_lifts_by_key.get(&key) {
                 local_subst.insert(lift.var.clone(), Expr::var(existing_var));
@@ -1094,12 +1486,7 @@ impl CertComposer {
             let mapped_id = match rule {
                 L0Rule::Assume(i) => match assume_mode {
                     AssumeMode::ProblemDirect => self.builder.push_step(L0Rule::Assume(*i)),
-                    AssumeMode::SingleSignStep(opt_step) => {
-                        if *i != 0 {
-                            return None;
-                        }
-                        opt_step?
-                    }
+                    AssumeMode::SignSteps(steps) => *steps.get(*i)?,
                 },
                 L0Rule::ConstPos(c) => self.builder.push_step(L0Rule::ConstPos(c.clone())),
                 L0Rule::ConstZero => self.builder.push_step(L0Rule::ConstZero),
@@ -1446,9 +1833,11 @@ fn ensure_lifted_denoms_guarded(lifted: &Expr, builder: &mut CertBuilder) -> boo
 struct MatchedRewrite {
     entry_idx: usize,
     eff_coeff: BigRational,
+    matched_term: Expr,
     bound_expr: Expr,
-    binding: Expr,
+    bindings: Vec<Expr>,
     tight_at_sym: bool,
+    arity: usize,
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -1719,6 +2108,9 @@ fn reduced_passes_probes(reduced_lhs: &Expr, probes: &[BTreeMap<String, BigRatio
 struct LocalSolveStats {
     attempted: bool,
     term_hits: usize,
+    arity1_term_hits: usize,
+    arity2_term_hits: usize,
+    used_arity2: bool,
 }
 
 impl LemmaBank {
@@ -1781,9 +2173,14 @@ impl LemmaBank {
         self.entries.is_empty()
     }
 
-    /// Number of indexed 1-variable local-bound lemma orientations.
+    /// Number of indexed 1-variable and 2-variable local-bound lemma orientations.
     pub fn local_len(&self) -> usize {
         self.local_index.len()
+    }
+
+    /// Number of indexed 2-variable local-bound lemma orientations.
+    pub fn local_arity2_len(&self) -> usize {
+        self.local_index.arity2_len()
     }
 
     pub fn solve(&self, problem: &Problem, limits: PolyLimits) -> Option<ProofCert> {
@@ -1813,10 +2210,11 @@ impl LemmaBank {
         None
     }
 
-    /// Compositional 1-variable local-lemma rewriting for root additive inequalities.
-    /// Guards against recursion via `IN_LOCAL_REWRITE`, builds at most one reduced problem,
-    /// inlines and alpha-renames all matched lemma proofs, and replays the composed
-    /// certificate independently through `verify::verify_proof`.
+    /// Compositional 1-variable and 2-variable local-lemma rewriting for root additive inequalities.
+    /// Guards against recursion via `IN_LOCAL_REWRITE`, tests up to two reduced problems (each
+    /// capped at `min(timeout / 5, 1200 ms)` when `timeout > 0`), inlines and alpha-renames all
+    /// matched lemma proofs, and replays every composed certificate independently through
+    /// `verify::verify_proof`.
     pub fn solve_local(
         &self,
         problem: &Problem,
@@ -1826,6 +2224,92 @@ impl LemmaBank {
     ) -> Option<ProofCert> {
         self.solve_local_with_stats(problem, strategy, config, limits)
             .0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn score_bucket_matches(
+        &self,
+        coeff: &BigRational,
+        term: &Expr,
+        term_cost: ExprCost,
+        term_iv: Option<&expr::Interval>,
+        coeff_iv: &expr::Interval,
+        dir: BoundDir,
+        slots: &[&Expr],
+        ctx: &mut MatchCtx<'_>,
+        out: &mut Vec<(MatchScore, MatchedRewrite)>,
+    ) {
+        let Some(shape) = ShapeKey::from_target_slots(term, slots) else {
+            return;
+        };
+        let Some(bucket) = self.local_index.buckets.get(&(dir, shape)) else {
+            return;
+        };
+        let arity = slots.len();
+        let sym_skip = arity == 2 && slots[0].to_string() > slots[1].to_string();
+        for &entry_idx in bucket {
+            let entry = &self.local_index.entries[entry_idx];
+            if entry.vars.len() != arity || (entry.symmetric && sym_skip) {
+                continue;
+            }
+            let mut subst = Bindings::new();
+            for (v, s) in entry.vars.iter().zip(slots.iter()) {
+                subst.insert(v.clone(), (*s).clone());
+            }
+            let bound_inst = entry.bound.substitute(&subst);
+            let bound_cost = expr_cost(&bound_inst);
+            if bound_cost >= term_cost {
+                continue;
+            }
+            let mut signs_ok = true;
+            for (&slot_expr, &req) in slots.iter().zip(entry.var_sign_reqs.iter()) {
+                if req != SignReq::Any {
+                    let probe = ctx.sign_probe.get_or_insert_with(|| {
+                        let mut b = CertBuilder::new(ctx.limits);
+                        b.seed_assumptions(ctx.problem);
+                        b
+                    });
+                    if prove_sign_req(probe, slot_expr, req).is_none() {
+                        signs_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !signs_ok {
+                continue;
+            }
+            let (gap_rank, gap_mag, tight_at_sym) =
+                match (term_iv, eval_point_interval(&bound_inst, ctx.sym_env)) {
+                    (Some(t_iv), Some(b_iv)) => {
+                        let loss = coeff_iv.mul(&t_iv.sub(&b_iv));
+                        if loss.hi().is_negative() {
+                            (3u8, loss.hi().abs(), false)
+                        } else if loss.lo().is_zero() && loss.hi().is_zero() {
+                            (0u8, BigRational::zero(), true)
+                        } else {
+                            (1u8, loss.hi().abs(), false)
+                        }
+                    }
+                    _ => (2u8, BigRational::zero(), false),
+                };
+            out.push((
+                MatchScore {
+                    gap_rank,
+                    gap_mag,
+                    bound_cost,
+                    entry_idx,
+                },
+                MatchedRewrite {
+                    entry_idx,
+                    eff_coeff: coeff.clone(),
+                    matched_term: term.clone(),
+                    bound_expr: bound_inst,
+                    bindings: slots.iter().map(|s| (*s).clone()).collect(),
+                    tight_at_sym,
+                    arity,
+                },
+            ));
+        }
     }
 
     fn collect_term_matches(
@@ -1849,73 +2333,43 @@ impl LemmaBank {
         } else {
             return;
         };
-        let mut slots = Vec::new();
-        collect_candidate_slots(term, &target_vars, &mut slots);
         let term_cost = expr_cost(term);
         let term_iv = eval_point_interval(term, ctx.sym_env);
         let coeff_iv = expr::Interval::point(coeff.clone());
 
+        // 1-variable slot matching.
+        let mut slots = Vec::new();
+        collect_candidate_slots(term, &target_vars, &mut slots);
         for slot in &slots {
-            let Some(shape) = ShapeKey::from_target_slot(term, slot) else {
-                continue;
-            };
-            let Some(bucket) = self.local_index.buckets.get(&(dir, shape)) else {
-                continue;
-            };
-            for &entry_idx in bucket {
-                let entry = &self.local_index.entries[entry_idx];
-                let comm = !entry.has_radicals;
-                if !matches_with_binding(&entry.pattern, term, &entry.var, slot, comm) {
-                    continue;
-                }
-                let mut subst = Bindings::new();
-                subst.insert(entry.var.clone(), slot.clone());
-                let bound_inst = entry.bound.substitute(&subst);
-                let bound_cost = expr_cost(&bound_inst);
-                if bound_cost >= term_cost {
-                    continue;
-                }
-                if entry.sign_req != SignReq::Any {
-                    let probe = ctx.sign_probe.get_or_insert_with(|| {
-                        let mut b = CertBuilder::new(ctx.limits);
-                        b.seed_assumptions(ctx.problem);
-                        b
-                    });
-                    if prove_sign_req(probe, slot, entry.sign_req).is_none() {
-                        continue;
-                    }
-                }
-                let (gap_rank, gap_mag, tight_at_sym) = match (
+            self.score_bucket_matches(
+                coeff,
+                term,
+                term_cost,
+                term_iv.as_ref(),
+                &coeff_iv,
+                dir,
+                &[slot],
+                ctx,
+                out,
+            );
+        }
+
+        // 2-variable slot-pair matching.
+        if self.local_index.arity2_len() > 0 && target_vars.len() >= 2 {
+            let mut pairs = Vec::new();
+            collect_candidate_slot_pairs(term, &target_vars, &mut pairs);
+            for (s0, s1) in &pairs {
+                self.score_bucket_matches(
+                    coeff,
+                    term,
+                    term_cost,
                     term_iv.as_ref(),
-                    eval_point_interval(&bound_inst, ctx.sym_env),
-                ) {
-                    (Some(t_iv), Some(b_iv)) => {
-                        let loss = coeff_iv.mul(&t_iv.sub(&b_iv));
-                        if loss.hi().is_negative() {
-                            (3u8, loss.hi().abs(), false)
-                        } else if loss.lo().is_zero() && loss.hi().is_zero() {
-                            (0u8, BigRational::zero(), true)
-                        } else {
-                            (1u8, loss.hi().abs(), false)
-                        }
-                    }
-                    _ => (2u8, BigRational::zero(), false),
-                };
-                out.push((
-                    MatchScore {
-                        gap_rank,
-                        gap_mag,
-                        bound_cost,
-                        entry_idx,
-                    },
-                    MatchedRewrite {
-                        entry_idx,
-                        eff_coeff: coeff.clone(),
-                        bound_expr: bound_inst,
-                        binding: slot.clone(),
-                        tight_at_sym,
-                    },
-                ));
+                    &coeff_iv,
+                    dir,
+                    &[s0, s1],
+                    ctx,
+                    out,
+                );
             }
         }
     }
@@ -2008,6 +2462,11 @@ impl LemmaBank {
             let ranked = self.match_term_ranked(c, t, &mut match_ctx);
             if let Some(first) = ranked.first() {
                 stats.term_hits += 1;
+                if first.arity == 2 {
+                    stats.arity2_term_hits += 1;
+                } else {
+                    stats.arity1_term_hits += 1;
+                }
                 if first.tight_at_sym {
                     has_tight = true;
                 } else {
@@ -2126,6 +2585,7 @@ impl LemmaBank {
                 &rewrites,
                 limits,
             ) {
+                stats.used_arity2 = rewrites.iter().flatten().any(|rw| rw.arity == 2);
                 return (Some(cert), stats);
             }
         }
@@ -2143,10 +2603,11 @@ impl LemmaBank {
     ) -> Option<ProofCert> {
         let mut composer = CertComposer::new(problem, limits);
 
-        // 1. Splice all matched 1-variable local lemma certificates with fresh radical vars.
+        // 1. Splice all matched 1-variable and 2-variable local lemma certificates with fresh radical vars.
         struct SplicedTerm {
             entry_idx: usize,
-            binding: Expr,
+            matched_term: Expr,
+            bound_expr: Expr,
             abs_coeff: BigRational,
             concl_step: usize,
             concl_is_eq: bool,
@@ -2154,19 +2615,33 @@ impl LemmaBank {
         let mut spliced_terms: Vec<SplicedTerm> = Vec::new();
         for rw in rewrites.iter().flatten() {
             let entry = &self.local_index.entries[rw.entry_idx];
-            let sign_step = prove_sign_req(&mut composer.builder, &rw.binding, entry.sign_req)?;
+            if entry.vars.len() != rw.bindings.len() {
+                return None;
+            }
+            let mut sign_steps = Vec::with_capacity(entry.assume_specs.len());
+            for spec in &entry.assume_specs {
+                let b_expr = rw.bindings.get(spec.var_slot)?;
+                let sid = prove_sign_req(&mut composer.builder, b_expr, spec.req)??;
+                sign_steps.push(sid);
+            }
             let mut subst = Bindings::new();
-            subst.insert(entry.var.clone(), rw.binding.clone());
+            for (v, b) in entry.vars.iter().zip(rw.bindings.iter()) {
+                subst.insert(v.clone(), b.clone());
+            }
+            let term_rads = collect_poly_radicands(&rw.matched_term, limits);
+            let rad_overrides = (!term_rads.is_empty()).then_some(&term_rads);
             let concl_step = composer.splice_cert(
                 &entry.leaf,
                 &subst,
-                AssumeMode::SingleSignStep(sign_step),
+                AssumeMode::SignSteps(&sign_steps),
                 Some(&entry.guard_signs),
+                rad_overrides,
             )?;
             let concl_is_eq = is_eq_step(&entry.leaf, &entry.problem, entry.leaf.conclusion);
             spliced_terms.push(SplicedTerm {
                 entry_idx: rw.entry_idx,
-                binding: rw.binding.clone(),
+                matched_term: rw.matched_term.clone(),
+                bound_expr: rw.bound_expr.clone(),
                 abs_coeff: rw.eff_coeff.abs(),
                 concl_step,
                 concl_is_eq,
@@ -2178,6 +2653,7 @@ impl LemmaBank {
             reduced_cert,
             &Bindings::new(),
             AssumeMode::ProblemDirect,
+            None,
             None,
         )?;
         let red_is_eq = is_eq_step(reduced_cert, reduced_problem, reduced_cert.conclusion);
@@ -2257,12 +2733,12 @@ impl LemmaBank {
         // 5b. Matched local-lemma summands.
         for st in &spliced_terms {
             let entry = &self.local_index.entries[st.entry_idx];
-            let mut subst = Bindings::new();
-            subst.insert(entry.var.clone(), st.binding.clone());
-            let l_sub = entry.problem.goal.lhs.substitute(&subst);
-            let r_sub = entry.problem.goal.rhs.substitute(&subst);
-            let l_lifted = apply_radical_lifts_slice(&l_sub, &composer.builder.radical_lifts);
-            let r_lifted = apply_radical_lifts_slice(&r_sub, &composer.builder.radical_lifts);
+            let (l_sub, r_sub) = match entry.dir {
+                BoundDir::Ge => (&st.matched_term, &st.bound_expr),
+                BoundDir::Le => (&st.bound_expr, &st.matched_term),
+            };
+            let l_lifted = apply_radical_lifts_slice(l_sub, &composer.builder.radical_lifts);
+            let r_lifted = apply_radical_lifts_slice(r_sub, &composer.builder.radical_lifts);
             let (n1, d1) = Poly::rational_from_expr(&l_lifted, limits).ok()?;
             let (n2, d2) = Poly::rational_from_expr(&r_lifted, limits).ok()?;
             let f1 = decompose_denom(&l_lifted, &d1, &mut composer.builder, limits)?;
@@ -2273,15 +2749,10 @@ impl LemmaBank {
                 .ok()?
                 .sub(&n2.mul(&d1, limits).ok()?, limits)
                 .ok()?;
-            let signed_t = if term_den.sign < 0 {
+            let p_t = if term_den.sign < 0 {
                 raw_t.neg()
             } else {
                 raw_t
-            };
-            let p_t = match entry.problem.goal.op {
-                RelOp::Ge => signed_t,
-                RelOp::Le => signed_t.neg(),
-                _ => return None,
             };
             if !p_t.is_zero() {
                 let step_t = if st.concl_is_eq {
@@ -2449,12 +2920,13 @@ pub fn try_prove(problem: &Problem, limits: PolyLimits) -> Option<ProofCert> {
     let bank = global_bank()?;
     let cert = bank.solve(problem, limits)?;
     HITS.fetch_add(1, Ordering::Relaxed);
+    log_stats_event("whole_hit", problem, 0, 0, 0, false);
     Some(cert)
 }
 
-/// Root-only compositional 1-variable local-lemma rewriting tactic backed by `GENESIS_LEMMAS`.
-/// Returns `None` in `O(1)` when `GENESIS_LEMMAS` is unset, `GENESIS_LEMMAS_LOCAL=0`,
-/// `LocalIndex` is empty, or recursion is active.
+/// Root-only compositional 1-variable and 2-variable local-lemma rewriting tactic backed by
+/// `GENESIS_LEMMAS`. Returns `None` in `O(1)` when `GENESIS_LEMMAS` is unset,
+/// `GENESIS_LEMMAS_LOCAL=0`, `LocalIndex` is empty, or recursion is active.
 pub fn try_prove_local(
     problem: &Problem,
     strategy: &dyn Strategy,
@@ -2475,9 +2947,35 @@ pub fn try_prove_local(
     if stats.term_hits > 0 {
         LOCAL_TERM_HITS.fetch_add(stats.term_hits, Ordering::Relaxed);
     }
-    let cert = cert?;
-    LOCAL_HITS.fetch_add(1, Ordering::Relaxed);
-    Some(cert)
+    if stats.arity2_term_hits > 0 {
+        LOCAL_ARITY2_TERM_HITS.fetch_add(stats.arity2_term_hits, Ordering::Relaxed);
+    }
+    if let Some(cert) = cert {
+        LOCAL_HITS.fetch_add(1, Ordering::Relaxed);
+        if stats.used_arity2 {
+            LOCAL_ARITY2_HITS.fetch_add(1, Ordering::Relaxed);
+        }
+        log_stats_event(
+            "local_hit",
+            problem,
+            stats.term_hits,
+            stats.arity1_term_hits,
+            stats.arity2_term_hits,
+            stats.used_arity2,
+        );
+        return Some(cert);
+    }
+    if stats.attempted {
+        log_stats_event(
+            "local_attempt",
+            problem,
+            stats.term_hits,
+            stats.arity1_term_hits,
+            stats.arity2_term_hits,
+            false,
+        );
+    }
+    None
 }
 
 #[cfg(test)]

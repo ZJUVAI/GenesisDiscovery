@@ -1,11 +1,12 @@
-//! Leak-free 1-variable local-lemma synthesizer and exporter for `LemmaBank::LocalIndex`.
+//! Leak-free 1-variable and 2-variable local-lemma synthesizer and exporter for
+//! `LemmaBank::LocalIndex`.
 //!
-//! Synthesizes sharp 1-variable rational and radical local bounds `f(x) >= g(x)` and
-//! `f(x) <= g(x)` from pure mathematical templates at standard simplex centers
-//! `x_0 in {1, 1/2, 1/3, 1/4}`, proves each with a flat pure-L0 certificate (no case-splits
-//! or homogenization), independently verifies every certificate through both
-//! `verify::verify_proof` and `verify::logic::Certificate::check`, writes
-//! `LemmaBank::load_files`-compatible JSONL records, and validates reload via `LemmaBank`.
+//! Synthesizes sharp 1-variable and 2-variable rational and radical local bounds `f >= g` and
+//! `f <= g` from pure mathematical templates at standard simplex centers
+//! `x_0 in {1, 1/2, 1/3, 1/4}` and homogeneous/symmetric 2-variable forms, proves each with a
+//! flat pure-L0 certificate (no case-splits or homogenization), independently verifies every
+//! certificate through both `verify::verify_proof` and `verify::logic::Certificate::check`,
+//! writes `LemmaBank::load_files`-compatible JSONL records, and validates reload via `LemmaBank`.
 
 use clap::Parser;
 use discover::evidence::{Attempt, Evidence, Record, Source};
@@ -24,7 +25,7 @@ use std::{
     time::Instant,
 };
 use verify::{
-    Problem, ProofCert,
+    L0Rule, Problem, ProofCert, RadicalLift,
     logic::{Certificate, Node, Rule},
     verify_proof,
 };
@@ -184,6 +185,16 @@ struct Candidate {
     priority: u8, // lower = preferred sharp bound for this (pattern, op, slot_key)
 }
 
+impl Candidate {
+    fn vars(&self) -> Vec<String> {
+        if self.pattern.free_vars().contains("y") || self.bound.free_vars().contains("y") {
+            vec!["x".into(), "y".into()]
+        } else {
+            vec!["x".into()]
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DomainKind {
     Any,
@@ -192,19 +203,25 @@ enum DomainKind {
 }
 
 impl DomainKind {
-    fn assumptions(self) -> Vec<Relation> {
+    fn assumptions_for(self, vars: &[String]) -> Vec<Relation> {
         match self {
             DomainKind::Any => vec![],
-            DomainKind::NonNeg => vec![Relation {
-                lhs: E::var("x"),
-                rhs: E::int(0),
-                op: RelOp::Ge,
-            }],
-            DomainKind::Pos => vec![Relation {
-                lhs: E::var("x"),
-                rhs: E::int(0),
-                op: RelOp::Gt,
-            }],
+            DomainKind::NonNeg => vars
+                .iter()
+                .map(|v| Relation {
+                    lhs: E::var(v),
+                    rhs: E::int(0),
+                    op: RelOp::Ge,
+                })
+                .collect(),
+            DomainKind::Pos => vars
+                .iter()
+                .map(|v| Relation {
+                    lhs: E::var(v),
+                    rhs: E::int(0),
+                    op: RelOp::Gt,
+                })
+                .collect(),
         }
     }
 
@@ -298,40 +315,311 @@ impl DomainKind {
     }
 }
 
-fn screen(lhs: &E, op: RelOp, rhs: &E, domain: DomainKind) -> bool {
-    for &x in domain.grid() {
-        let env: BTreeMap<String, f64> = [("x".into(), x)].into();
-        let (Some(lv), Some(rv)) = (lhs.eval_f64(&env), rhs.eval_f64(&env)) else {
-            return false;
-        };
-        if !lv.is_finite() || !rv.is_finite() {
-            return false;
+fn screen(vars: &[String], lhs: &E, op: RelOp, rhs: &E, domain: DomainKind) -> bool {
+    if vars.len() == 1 {
+        let v = &vars[0];
+        for &x in domain.grid() {
+            let env: BTreeMap<String, f64> = [(v.clone(), x)].into();
+            let (Some(lv), Some(rv)) = (lhs.eval_f64(&env), rhs.eval_f64(&env)) else {
+                return false;
+            };
+            if !lv.is_finite() || !rv.is_finite() {
+                return false;
+            }
+            let ok = match op {
+                RelOp::Ge => lv >= rv - 1e-9,
+                RelOp::Le => lv <= rv + 1e-9,
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
         }
-        let ok = match op {
-            RelOp::Ge => lv >= rv - 1e-9,
-            RelOp::Le => lv <= rv + 1e-9,
-            _ => false,
-        };
-        if !ok {
-            return false;
-        }
+        return true;
     }
-    true
+    if vars.len() == 2 {
+        let pts: &[f64] = match domain {
+            DomainKind::Any => &[-5.0, -1.0, -0.3, 0.0, 0.25, 0.5, 1.0, 2.0, 5.0],
+            DomainKind::NonNeg => &[0.0, 0.05, 0.25, 0.5, 1.0, 1.5, 3.0, 9.0],
+            DomainKind::Pos => &[0.02, 0.1, 0.25, 0.3333333333, 0.5, 1.0, 1.5, 3.0, 9.0],
+        };
+        let (v0, v1) = (&vars[0], &vars[1]);
+        for &x in pts {
+            for &y in pts {
+                let env: BTreeMap<String, f64> = [(v0.clone(), x), (v1.clone(), y)].into();
+                let (Some(lv), Some(rv)) = (lhs.eval_f64(&env), rhs.eval_f64(&env)) else {
+                    return false;
+                };
+                if !lv.is_finite() || !rv.is_finite() {
+                    return false;
+                }
+                let ok = match op {
+                    RelOp::Ge => lv >= rv - 1e-9,
+                    RelOp::Le => lv <= rv + 1e-9,
+                    _ => false,
+                };
+                if !ok {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// Direct flat pure-L0 builder for `sqrt(R) >= B` or `sqrt(R) <= B` (and `1/sqrt(R) >= B` / `<= B`)
+/// when `BaselineStrategy` chose homogenization or timed out on a higher-degree Padé bound.
+fn try_prove_flat_sqrt_bound(prob: &Problem, limits: PolyLimits) -> Option<ProofCert> {
+    let (rad_expr, is_recip, bound_expr, op) = match &prob.goal.lhs {
+        E::Call(name, args) if name == "sqrt" && args.len() == 1 => {
+            (args[0].clone(), false, prob.goal.rhs.clone(), prob.goal.op)
+        }
+        E::Div(num, den) => {
+            let one = num.eval_rational(&BTreeMap::new()).ok()?;
+            if !one.is_one() {
+                return None;
+            }
+            let E::Call(name, args) = den.as_ref() else {
+                return None;
+            };
+            if name != "sqrt" || args.len() != 1 {
+                return None;
+            }
+            (args[0].clone(), true, prob.goal.rhs.clone(), prob.goal.op)
+        }
+        _ => return None,
+    };
+    if bound_expr.has_radicals() || rad_expr.has_radicals() {
+        return None;
+    }
+    let (bn, bd) = Poly::rational_from_expr(&bound_expr, limits).ok()?;
+    let rad_p = Poly::from_expr(&rad_expr, limits).ok()?;
+    // Determine cleared squared gap `P >= 0`:
+    // - sqrt(R) >= N/D  <=>  R*D^2 - N^2 >= 0  (requires D > 0, N >= 0, R >= 0)
+    // - sqrt(R) <= N/D  <=>  N^2 - R*D^2 >= 0  (requires D > 0, N >= 0, R >= 0)
+    // - 1/sqrt(R) >= N/D <=> D^2 - R*N^2 >= 0  (requires D > 0, N >= 0, R > 0)
+    // - 1/sqrt(R) <= N/D <=> R*N^2 - D^2 >= 0  (requires D > 0, N >= 0, R > 0)
+    let bn2 = bn.mul(&bn, limits).ok()?;
+    let bd2 = bd.mul(&bd, limits).ok()?;
+    let (lhs_lin_e, rhs_lin_e, sq_diff_p) = match (is_recip, op) {
+        (false, RelOp::Ge) => (
+            E::mk_mul(E::var("_r"), bd.to_expr()),
+            bn.to_expr(),
+            rad_p.mul(&bd2, limits).ok()?.sub(&bn2, limits).ok()?,
+        ),
+        (false, RelOp::Le) => (
+            bn.to_expr(),
+            E::mk_mul(E::var("_r"), bd.to_expr()),
+            bn2.sub(&rad_p.mul(&bd2, limits).ok()?, limits).ok()?,
+        ),
+        (true, RelOp::Ge) => (
+            bd.to_expr(),
+            E::mk_mul(E::var("_r"), bn.to_expr()),
+            bd2.sub(&rad_p.mul(&bn2, limits).ok()?, limits).ok()?,
+        ),
+        (true, RelOp::Le) => (
+            E::mk_mul(E::var("_r"), bn.to_expr()),
+            bd.to_expr(),
+            rad_p.mul(&bn2, limits).ok()?.sub(&bd2, limits).ok()?,
+        ),
+        _ => return None,
+    };
+
+    // Prove the pure polynomial squared difference `sq_diff_p >= 0` without homogenization.
+    let sq_prob = Problem {
+        variables: prob.variables.clone(),
+        assumptions: prob.assumptions.clone(),
+        goal: Relation {
+            lhs: sq_diff_p.to_expr(),
+            op: RelOp::Ge,
+            rhs: E::int(0),
+        },
+    };
+    let sq_cert =
+        prover::sos::prove_inequality_sos_no_homog(&sq_prob, 2, 10, 3, limits).filter(|c| {
+            c.homogenization.is_none() && c.case_split.is_none() && c.radical_lifts.is_empty()
+        })?;
+
+    let mut builder = proof::CertBuilder::new(limits);
+    builder.seed_assumptions(prob);
+
+    // Helper to splice a flat pure-L0 polynomial proof cert into `builder`.
+    let splice_flat = |builder: &mut proof::CertBuilder, cert: &ProofCert| -> Option<usize> {
+        let mut remap = Vec::with_capacity(cert.steps.len());
+        for rule in &cert.steps {
+            let mapped = match rule {
+                L0Rule::Assume(i) => builder.push_step(L0Rule::Assume(*i)),
+                L0Rule::ConstPos(c) => builder.push_step(L0Rule::ConstPos(c.clone())),
+                L0Rule::ConstZero => builder.push_step(L0Rule::ConstZero),
+                L0Rule::SquareNonNeg(e) => builder.push_step(L0Rule::SquareNonNeg(e.clone())),
+                L0Rule::AddNonNeg(a, b) => {
+                    builder.push_step(L0Rule::AddNonNeg(*remap.get(*a)?, *remap.get(*b)?))
+                }
+                L0Rule::MulNonNeg(a, b) => {
+                    builder.push_step(L0Rule::MulNonNeg(*remap.get(*a)?, *remap.get(*b)?))
+                }
+                L0Rule::MulPos(a, b) => {
+                    builder.push_step(L0Rule::MulPos(*remap.get(*a)?, *remap.get(*b)?))
+                }
+                L0Rule::WeakenGtToGe(a) => builder.push_step(L0Rule::WeakenGtToGe(*remap.get(*a)?)),
+                L0Rule::PolyIdentity {
+                    target,
+                    base,
+                    ideal_terms,
+                } => {
+                    let mb = match base {
+                        Some(b) => Some(*remap.get(*b)?),
+                        None => None,
+                    };
+                    let mut mi = Vec::with_capacity(ideal_terms.len());
+                    for (ce, eid) in ideal_terms {
+                        mi.push((ce.clone(), *remap.get(*eid)?));
+                    }
+                    builder.push_step(L0Rule::PolyIdentity {
+                        target: target.clone(),
+                        base: mb,
+                        ideal_terms: mi,
+                    })
+                }
+                L0Rule::InvertPos(a) => builder.push_step(L0Rule::InvertPos(*remap.get(*a)?)),
+                L0Rule::InvertNeg(a) => builder.push_step(L0Rule::InvertNeg(*remap.get(*a)?)),
+                L0Rule::DivPosFactor {
+                    product_step,
+                    pos_factor_step,
+                    quotient,
+                } => builder.push_step(L0Rule::DivPosFactor {
+                    product_step: *remap.get(*product_step)?,
+                    pos_factor_step: *remap.get(*pos_factor_step)?,
+                    quotient: quotient.clone(),
+                }),
+                L0Rule::NonNegSquareDiff {
+                    lhs_nonneg,
+                    rhs_nonneg,
+                    sq_diff,
+                } => builder.push_step(L0Rule::NonNegSquareDiff {
+                    lhs_nonneg: *remap.get(*lhs_nonneg)?,
+                    rhs_nonneg: *remap.get(*rhs_nonneg)?,
+                    sq_diff: *remap.get(*sq_diff)?,
+                }),
+                _ => return None,
+            };
+            remap.push(mapped);
+        }
+        remap.get(cert.conclusion).copied()
+    };
+
+    // Guard bound denominators and prove D > 0, N >= 0, R >= 0 (or R > 0 if in denom).
+    for d in bound_expr.denominators() {
+        builder.guard_denominator(&d)?;
+    }
+    let d_pos = builder.prove_pos(&bd.to_expr())?;
+    let n_nonneg = builder.prove_nonneg(&bn.to_expr())?;
+    let rad_nonneg = if is_recip {
+        builder.prove_pos(&rad_expr)?
+    } else if let Some(sid) = builder.prove_nonneg(&rad_expr) {
+        sid
+    } else {
+        let rad_prob = Problem {
+            variables: prob.variables.clone(),
+            assumptions: prob.assumptions.clone(),
+            goal: Relation {
+                lhs: rad_expr.clone(),
+                op: RelOp::Ge,
+                rhs: E::int(0),
+            },
+        };
+        let rad_cert = prover::sos::prove_inequality_sos_no_homog(&rad_prob, 2, 6, 3, limits)
+            .filter(|c| {
+                c.homogenization.is_none() && c.case_split.is_none() && c.radical_lifts.is_empty()
+            })?;
+        splice_flat(&mut builder, &rad_cert)?
+    };
+    let rad_idx = builder.radical_lifts.len();
+    builder.radical_lifts.push(RadicalLift {
+        var: "_r".into(),
+        radicand: rad_expr.clone(),
+        nonneg_step: rad_nonneg,
+        degree: 2,
+    });
+    let r_nonneg = builder.push_step(L0Rule::RadicalNonNeg(rad_idx));
+    let r_eq = builder.push_step(L0Rule::RadicalEq(rad_idx));
+    if is_recip {
+        let zero_step = builder.push_step(L0Rule::SquareNonNeg(E::int(0)));
+        let r2_pos = builder.push_step(L0Rule::PolyIdentity {
+            target: E::mk_pow(E::var("_r"), E::int(2)),
+            base: Some(rad_nonneg),
+            ideal_terms: vec![(E::int(1), r_eq)],
+        });
+        let r_pos = builder.push_step(L0Rule::NonNegSquareDiff {
+            lhs_nonneg: r_nonneg,
+            rhs_nonneg: zero_step,
+            sq_diff: r2_pos,
+        });
+        builder
+            .denom_guards
+            .push((E::Call("sqrt".into(), vec![rad_expr.clone()]), r_pos));
+    }
+
+    let sq_step = splice_flat(&mut builder, &sq_cert)?;
+
+    let (lhs_nonneg, rhs_nonneg, ideal_coeff) = match (is_recip, op) {
+        (false, RelOp::Ge) => (
+            builder.push_step(L0Rule::MulNonNeg(r_nonneg, d_pos)),
+            n_nonneg,
+            bd2.to_expr(),
+        ),
+        (false, RelOp::Le) => (
+            n_nonneg,
+            builder.push_step(L0Rule::MulNonNeg(r_nonneg, d_pos)),
+            bd2.neg().to_expr(),
+        ),
+        (true, RelOp::Ge) => (
+            d_pos,
+            builder.push_step(L0Rule::MulNonNeg(r_nonneg, n_nonneg)),
+            bn2.neg().to_expr(),
+        ),
+        (true, RelOp::Le) => (
+            builder.push_step(L0Rule::MulNonNeg(r_nonneg, n_nonneg)),
+            d_pos,
+            bn2.to_expr(),
+        ),
+        _ => return None,
+    };
+
+    let sq_target = E::mk_sub(
+        E::mk_pow(lhs_lin_e, E::int(2)),
+        E::mk_pow(rhs_lin_e, E::int(2)),
+    );
+    let sq_lifted = builder.push_step(L0Rule::PolyIdentity {
+        target: sq_target,
+        base: Some(sq_step),
+        ideal_terms: vec![(ideal_coeff, r_eq)],
+    });
+    let concl = builder.push_step(L0Rule::NonNegSquareDiff {
+        lhs_nonneg,
+        rhs_nonneg,
+        sq_diff: sq_lifted,
+    });
+    let cert = builder.finish(concl);
+    verify_proof(prob, &cert, limits).ok()?;
+    Some(cert)
 }
 
 fn try_prove_on_domain(
+    vars: &[String],
     lhs: &E,
     op: RelOp,
     rhs: &E,
     domain: DomainKind,
     limits: PolyLimits,
 ) -> Option<(Problem, ProofCert)> {
-    if !screen(lhs, op, rhs, domain) {
+    if !screen(vars, lhs, op, rhs, domain) {
         return None;
     }
     let prob = Problem {
-        variables: vec!["x".into()],
-        assumptions: domain.assumptions(),
+        variables: vars.to_vec(),
+        assumptions: domain.assumptions_for(vars),
         goal: Relation {
             lhs: lhs.clone(),
             rhs: rhs.clone(),
@@ -340,7 +628,7 @@ fn try_prove_on_domain(
     };
     let cfg = ProverConfig {
         max_counterexample_samples: 32,
-        max_sos_vars: 2,
+        max_sos_vars: 3,
         max_sos_degree: 8,
         max_multiplier_degree: 2,
         max_multistep_depth: 1,
@@ -352,19 +640,32 @@ fn try_prove_on_domain(
                 && cert.homogenization.is_none()
                 && verify_proof(&prob, &cert, limits).is_ok() =>
         {
-            Some((prob, cert))
+            return Some((prob, cert));
         }
-        _ => None,
+        _ => {}
     }
+    // Flat-L0 fallback without homogenization (important for homogeneous 2-var lemmas).
+    if let Some(cert) = prover::sos::prove_inequality_sos_no_homog(&prob, 2, 10, 3, limits)
+        && cert.case_split.is_none()
+        && cert.homogenization.is_none()
+        && verify_proof(&prob, &cert, limits).is_ok()
+    {
+        return Some((prob, cert));
+    }
+    if let Some(cert) = try_prove_flat_sqrt_bound(&prob, limits) {
+        return Some((prob, cert));
+    }
+    None
 }
 
 fn prove_most_general(
     cand: &Candidate,
     limits: PolyLimits,
 ) -> Option<(DomainKind, Problem, ProofCert)> {
+    let vars = cand.vars();
     for domain in [DomainKind::Any, DomainKind::NonNeg, DomainKind::Pos] {
         if let Some((prob, cert)) =
-            try_prove_on_domain(&cand.pattern, cand.op, &cand.bound, domain, limits)
+            try_prove_on_domain(&vars, &cand.pattern, cand.op, &cand.bound, domain, limits)
         {
             return Some((domain, prob, cert));
         }
@@ -1183,12 +1484,609 @@ fn generate_candidates(limits: PolyLimits) -> Vec<Candidate> {
         }
     }
 
+    generate_2var_candidates(&mut out, limits);
+
     out
+}
+
+fn pow_var(name: &str, p: u32) -> E {
+    match p {
+        0 => E::int(1),
+        1 => E::var(name),
+        k => E::mk_pow(E::var(name), E::int(i64::from(k))),
+    }
+}
+
+fn lin_xy(a: i64, b: i64) -> E {
+    E::mk_add(scale_term(a, E::var("x")), scale_term(b, E::var("y")))
+}
+
+fn quad_xy(k: i64) -> E {
+    let x2 = pow_var("x", 2);
+    let y2 = pow_var("y", 2);
+    let xy = E::mk_mul(E::var("x"), E::var("y"));
+    if k == 0 {
+        E::mk_add(x2, y2)
+    } else if k == 1 {
+        E::mk_add(E::mk_add(x2, xy), y2)
+    } else if k == -1 {
+        E::mk_add(E::mk_sub(x2, xy), y2)
+    } else if k > 0 {
+        E::mk_add(E::mk_add(x2, E::mk_mul(E::int(k), xy)), y2)
+    } else {
+        E::mk_add(E::mk_sub(x2, E::mk_mul(E::int(-k), xy)), y2)
+    }
+}
+
+fn canonical_rat_expr(e: &E, limits: PolyLimits) -> E {
+    if let Ok((n, d)) = Poly::rational_from_expr(e, limits) {
+        if d == Poly::one() {
+            n.to_expr()
+        } else {
+            E::mk_div(n.to_expr(), d.to_expr())
+        }
+    } else {
+        e.clone()
+    }
+}
+
+/// Stage 3 `[1/1]` Padé rational lower bound for `sqrt(x^2 + 2*a*x*y + y^2)` at rational `c`:
+/// `c*(x + y) + 2*(1 - c)*(x - y)^2*(x + y) / ((1 + c)*(x + y)^2 + (1 - c)*(x - y)^2)`.
+fn pade11_lower_bound(c: &Q, limits: PolyLimits) -> E {
+    let x = E::var("x");
+    let y = E::var("y");
+    let xpy = E::mk_add(x.clone(), y.clone());
+    let xmy = E::mk_sub(x, y);
+    let xpy2 = E::mk_pow(xpy.clone(), E::int(2));
+    let xmy2 = E::mk_pow(xmy, E::int(2));
+    let one_minus_c = Q::one() - c;
+    let one_plus_c = Q::one() + c;
+    let num_extra = E::mk_mul(
+        E::Num(q(2, 1) * &one_minus_c),
+        E::mk_mul(xmy2.clone(), xpy.clone()),
+    );
+    let den_extra = E::mk_add(
+        E::mk_mul(E::Num(one_plus_c), xpy2),
+        E::mk_mul(E::Num(one_minus_c), xmy2),
+    );
+    let raw = E::mk_add(
+        E::mk_mul(E::Num(c.clone()), xpy),
+        E::mk_div(num_extra, den_extra),
+    );
+    canonical_rat_expr(&raw, limits)
+}
+
+fn generate_2var_candidates(out: &mut Vec<Candidate>, limits: PolyLimits) {
+    let x = E::var("x");
+    let y = E::var("y");
+    let xpy = E::mk_add(x.clone(), y.clone());
+    let xmy = E::mk_sub(x.clone(), y.clone());
+    let xy = E::mk_mul(x.clone(), y.clone());
+    let x2 = pow_var("x", 2);
+    let y2 = pow_var("y", 2);
+    let x3 = pow_var("x", 3);
+    let y3 = pow_var("y", 3);
+    let centers = simplex_centers();
+
+    // -------------------------------------------------------------------------
+    // Family 8 (2-var): sqrt(x^2 + 2*a*x*y + y^2) lower & upper rational bounds
+    // -------------------------------------------------------------------------
+    // a = -1/2: sqrt(x^2 - x*y + y^2) (exact rational c = 1/2)
+    let rad_m1 = E::Call("sqrt".into(), vec![quad_xy(-1)]);
+    out.push(Candidate {
+        family: "bi_rad_quad",
+        slot_key: "lin".into(),
+        pattern: rad_m1.clone(),
+        op: RelOp::Ge,
+        bound: E::mk_div(xpy.clone(), E::int(2)),
+        priority: 0,
+    });
+    out.push(Candidate {
+        family: "bi_rad_quad",
+        slot_key: "secant".into(),
+        pattern: rad_m1.clone(),
+        op: RelOp::Ge,
+        bound: E::mk_div(E::mk_add(x2.clone(), y2.clone()), xpy.clone()),
+        priority: 1,
+    });
+    out.push(Candidate {
+        family: "bi_rad_quad",
+        slot_key: "pade11".into(),
+        pattern: rad_m1.clone(),
+        op: RelOp::Ge,
+        bound: pade11_lower_bound(&q(1, 2), limits),
+        priority: 1,
+    });
+    out.push(Candidate {
+        family: "bi_rad_quad",
+        slot_key: "upper".into(),
+        pattern: rad_m1.clone(),
+        op: RelOp::Le,
+        bound: xpy.clone(),
+        priority: 1,
+    });
+    out.push(Candidate {
+        family: "bi_rad_quad_recip",
+        slot_key: "upper".into(),
+        pattern: E::mk_div(E::int(1), rad_m1),
+        op: RelOp::Le,
+        bound: E::mk_div(E::int(2), xpy.clone()),
+        priority: 0,
+    });
+
+    // a = 0: sqrt(x^2 + y^2) (rationalized lower & upper bounds + Stage 3 [1/1] Pade)
+    let rad_0 = E::Call("sqrt".into(), vec![quad_xy(0)]);
+    out.push(Candidate {
+        family: "bi_rad_quad",
+        slot_key: "lin_7_10".into(),
+        pattern: rad_0.clone(),
+        op: RelOp::Ge,
+        bound: poly_expr_canonical(&E::mk_mul(E::Num(q(7, 10)), xpy.clone()), limits),
+        priority: 1,
+    });
+    out.push(Candidate {
+        family: "bi_rad_quad",
+        slot_key: "lin_12_17".into(),
+        pattern: rad_0.clone(),
+        op: RelOp::Ge,
+        bound: poly_expr_canonical(&E::mk_mul(E::Num(q(12, 17)), xpy.clone()), limits),
+        priority: 0,
+    });
+    out.push(Candidate {
+        family: "bi_rad_quad",
+        slot_key: "quad_rat".into(),
+        pattern: rad_0.clone(),
+        op: RelOp::Ge,
+        bound: canonical_rat_expr(
+            &E::mk_add(
+                E::mk_div(xpy.clone(), E::int(2)),
+                E::mk_div(E::mk_pow(xmy, E::int(2)), E::mk_mul(E::int(4), xpy.clone())),
+            ),
+            limits,
+        ),
+        priority: 2,
+    });
+    out.push(Candidate {
+        family: "bi_rad_quad",
+        slot_key: "secant".into(),
+        pattern: rad_0.clone(),
+        op: RelOp::Ge,
+        bound: E::mk_div(E::mk_add(x2.clone(), y2.clone()), xpy.clone()),
+        priority: 2,
+    });
+    out.push(Candidate {
+        family: "bi_rad_quad",
+        slot_key: "pade11_12_17".into(),
+        pattern: rad_0.clone(),
+        op: RelOp::Ge,
+        bound: pade11_lower_bound(&q(12, 17), limits),
+        priority: 1,
+    });
+    out.push(Candidate {
+        family: "bi_rad_quad",
+        slot_key: "upper_lin".into(),
+        pattern: rad_0.clone(),
+        op: RelOp::Le,
+        bound: xpy.clone(),
+        priority: 1,
+    });
+    out.push(Candidate {
+        family: "bi_rad_quad",
+        slot_key: "upper_rat".into(),
+        pattern: rad_0.clone(),
+        op: RelOp::Le,
+        bound: E::mk_div(quad_xy(1), xpy.clone()),
+        priority: 0,
+    });
+    out.push(Candidate {
+        family: "bi_rad_quad_recip",
+        slot_key: "lower".into(),
+        pattern: E::mk_div(E::int(1), rad_0),
+        op: RelOp::Ge,
+        bound: E::mk_div(E::int(1), xpy.clone()),
+        priority: 1,
+    });
+
+    // a = +1/2: sqrt(x^2 + x*y + y^2) (rationalized lower & upper bounds + Stage 3 [1/1] Pade)
+    let rad_p1 = E::Call("sqrt".into(), vec![quad_xy(1)]);
+    out.push(Candidate {
+        family: "bi_rad_quad",
+        slot_key: "lin_5_6".into(),
+        pattern: rad_p1.clone(),
+        op: RelOp::Ge,
+        bound: poly_expr_canonical(&E::mk_mul(E::Num(q(5, 6)), xpy.clone()), limits),
+        priority: 1,
+    });
+    out.push(Candidate {
+        family: "bi_rad_quad",
+        slot_key: "lin_6_7".into(),
+        pattern: rad_p1.clone(),
+        op: RelOp::Ge,
+        bound: poly_expr_canonical(&E::mk_mul(E::Num(q(6, 7)), xpy.clone()), limits),
+        priority: 0,
+    });
+    out.push(Candidate {
+        family: "bi_rad_quad",
+        slot_key: "pade11_6_7".into(),
+        pattern: rad_p1.clone(),
+        op: RelOp::Ge,
+        bound: pade11_lower_bound(&q(6, 7), limits),
+        priority: 1,
+    });
+    out.push(Candidate {
+        family: "bi_rad_quad",
+        slot_key: "upper_lin".into(),
+        pattern: rad_p1.clone(),
+        op: RelOp::Le,
+        bound: xpy.clone(),
+        priority: 1,
+    });
+    out.push(Candidate {
+        family: "bi_rad_quad",
+        slot_key: "upper_rat".into(),
+        pattern: rad_p1.clone(),
+        op: RelOp::Le,
+        bound: canonical_rat_expr(
+            &E::mk_div(
+                E::mk_add(
+                    E::mk_add(
+                        E::mk_mul(E::int(2), x2.clone()),
+                        E::mk_mul(E::int(3), xy.clone()),
+                    ),
+                    E::mk_mul(E::int(2), y2.clone()),
+                ),
+                E::mk_mul(E::int(2), xpy.clone()),
+            ),
+            limits,
+        ),
+        priority: 0,
+    });
+    out.push(Candidate {
+        family: "bi_rad_quad_recip",
+        slot_key: "lower".into(),
+        pattern: E::mk_div(E::int(1), rad_p1),
+        op: RelOp::Ge,
+        bound: E::mk_div(E::int(1), xpy.clone()),
+        priority: 1,
+    });
+
+    // Exact QM-AM and quadratic-radical Cauchy upper bounds:
+    // sqrt(2*x^2 + 2*y^2) >= x + y, sqrt(x^2 + 7*x*y + y^2) <= 3*(x+y)/2, sqrt(x^2 + 14*x*y + y^2) <= 2*(x+y)
+    let rad_2x2_2y2 = E::Call(
+        "sqrt".into(),
+        vec![E::mk_add(
+            E::mk_mul(E::int(2), x2.clone()),
+            E::mk_mul(E::int(2), y2.clone()),
+        )],
+    );
+    out.push(Candidate {
+        family: "bi_rad_quad",
+        slot_key: "qmam".into(),
+        pattern: rad_2x2_2y2.clone(),
+        op: RelOp::Ge,
+        bound: xpy.clone(),
+        priority: 0,
+    });
+    out.push(Candidate {
+        family: "bi_rad_quad_recip",
+        slot_key: "qmam".into(),
+        pattern: E::mk_div(E::int(1), rad_2x2_2y2),
+        op: RelOp::Le,
+        bound: E::mk_div(E::int(1), xpy.clone()),
+        priority: 0,
+    });
+    for (k, mult) in [(7i64, q(3, 2)), (14, q(2, 1))] {
+        out.push(Candidate {
+            family: "bi_rad_quad",
+            slot_key: "exact_upper".into(),
+            pattern: E::Call("sqrt".into(), vec![quad_xy(k)]),
+            op: RelOp::Le,
+            bound: poly_expr_canonical(&E::mk_mul(E::Num(mult), xpy.clone()), limits),
+            priority: 0,
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Family 9 (2-var): Geometric mean sqrt(x*y) and 1 / sqrt(x*y)
+    // -------------------------------------------------------------------------
+    let sqrt_xy = E::Call("sqrt".into(), vec![xy.clone()]);
+    out.push(Candidate {
+        family: "bi_rad_geom",
+        slot_key: "amgm".into(),
+        pattern: sqrt_xy.clone(),
+        op: RelOp::Le,
+        bound: E::mk_div(xpy.clone(), E::int(2)),
+        priority: 0,
+    });
+    out.push(Candidate {
+        family: "bi_rad_geom",
+        slot_key: "gmhm".into(),
+        pattern: sqrt_xy.clone(),
+        op: RelOp::Ge,
+        bound: E::mk_div(E::mk_mul(E::int(2), xy.clone()), xpy.clone()),
+        priority: 0,
+    });
+    out.push(Candidate {
+        family: "bi_rad_geom",
+        slot_key: "hmgm".into(),
+        pattern: E::mk_div(E::int(1), sqrt_xy),
+        op: RelOp::Ge,
+        bound: E::mk_div(E::int(2), xpy.clone()),
+        priority: 0,
+    });
+
+    // -------------------------------------------------------------------------
+    // Family 10 (2-var): Homogeneous rational Cauchy/AM-GM tangent lower bounds
+    //   x^2 / (a*x + b*y), x^3 / (x + y)^2, x^3 / (x^2 + y^2),
+    //   x^3 / (x^2 + x*y + y^2), x^p / y^(p-1)
+    // -------------------------------------------------------------------------
+    for a in 1..=3i64 {
+        for b in 1..=3i64 {
+            let pat = E::mk_div(x2.clone(), lin_xy(a, b));
+            let denom_sq = (a + b) * (a + b);
+            let bound = poly_expr_canonical(
+                &E::mk_div(
+                    E::mk_sub(
+                        E::mk_mul(E::int(a + 2 * b), x.clone()),
+                        scale_term(b, y.clone()),
+                    ),
+                    E::int(denom_sq),
+                ),
+                limits,
+            );
+            out.push(Candidate {
+                family: "bi_rat_x2_over_lin",
+                slot_key: "homog".into(),
+                pattern: pat,
+                op: RelOp::Ge,
+                bound,
+                priority: 0,
+            });
+        }
+    }
+    out.push(Candidate {
+        family: "bi_rat_x2_over_lin",
+        slot_key: "homog".into(),
+        pattern: E::mk_div(x3.clone(), E::mk_pow(xpy.clone(), E::int(2))),
+        op: RelOp::Ge,
+        bound: poly_expr_canonical(
+            &E::mk_div(
+                E::mk_sub(E::mk_mul(E::int(2), x.clone()), y.clone()),
+                E::int(4),
+            ),
+            limits,
+        ),
+        priority: 0,
+    });
+    out.push(Candidate {
+        family: "bi_rat_x2_over_lin",
+        slot_key: "homog".into(),
+        pattern: E::mk_div(x3.clone(), quad_xy(0)),
+        op: RelOp::Ge,
+        bound: poly_expr_canonical(
+            &E::mk_div(
+                E::mk_sub(E::mk_mul(E::int(2), x.clone()), y.clone()),
+                E::int(2),
+            ),
+            limits,
+        ),
+        priority: 0,
+    });
+    out.push(Candidate {
+        family: "bi_rat_x2_over_lin",
+        slot_key: "homog".into(),
+        pattern: E::mk_div(x3.clone(), quad_xy(1)),
+        op: RelOp::Ge,
+        bound: poly_expr_canonical(
+            &E::mk_div(
+                E::mk_sub(E::mk_mul(E::int(2), x.clone()), y.clone()),
+                E::int(3),
+            ),
+            limits,
+        ),
+        priority: 0,
+    });
+    for p in 2..=4u32 {
+        let pat = E::mk_div(pow_var("x", p), pow_var("y", p - 1));
+        let bound = poly_expr_canonical(
+            &E::mk_sub(
+                E::mk_mul(E::int(i64::from(p)), x.clone()),
+                scale_term(i64::from(p - 1), y.clone()),
+            ),
+            limits,
+        );
+        out.push(Candidate {
+            family: "bi_rat_xp_over_ym",
+            slot_key: "homog".into(),
+            pattern: pat,
+            op: RelOp::Ge,
+            bound,
+            priority: 0,
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Family 11 (2-var): Symmetric rational means & x*y / (a*x + b*y)
+    // -------------------------------------------------------------------------
+    let contra = E::mk_div(E::mk_add(x2.clone(), y2.clone()), xpy.clone());
+    out.push(Candidate {
+        family: "bi_rat_mean_sym",
+        slot_key: "lower".into(),
+        pattern: contra.clone(),
+        op: RelOp::Ge,
+        bound: E::mk_div(xpy.clone(), E::int(2)),
+        priority: 0,
+    });
+    out.push(Candidate {
+        family: "bi_rat_mean_sym",
+        slot_key: "upper".into(),
+        pattern: contra,
+        op: RelOp::Le,
+        bound: xpy.clone(),
+        priority: 0,
+    });
+
+    let lehmer3 = E::mk_div(
+        E::mk_add(x3.clone(), y3.clone()),
+        E::mk_add(x2.clone(), y2.clone()),
+    );
+    out.push(Candidate {
+        family: "bi_rat_mean_sym",
+        slot_key: "lower".into(),
+        pattern: lehmer3.clone(),
+        op: RelOp::Ge,
+        bound: E::mk_div(xpy.clone(), E::int(2)),
+        priority: 0,
+    });
+    out.push(Candidate {
+        family: "bi_rat_mean_sym",
+        slot_key: "upper".into(),
+        pattern: lehmer3,
+        op: RelOp::Le,
+        bound: xpy.clone(),
+        priority: 0,
+    });
+
+    let sum_cubes_div = E::mk_div(E::mk_add(x3, y3), xpy.clone());
+    out.push(Candidate {
+        family: "bi_rat_mean_sym",
+        slot_key: "lower_quad".into(),
+        pattern: sum_cubes_div,
+        op: RelOp::Ge,
+        bound: poly_expr_canonical(
+            &E::mk_div(E::mk_pow(xpy.clone(), E::int(2)), E::int(4)),
+            limits,
+        ),
+        priority: 0,
+    });
+
+    for a in 1..=3i64 {
+        for b in 1..=3i64 {
+            let pat = E::mk_div(xy.clone(), lin_xy(a, b));
+            let denom_sq = (a + b) * (a + b);
+            let bound = poly_expr_canonical(&E::mk_div(lin_xy(b, a), E::int(denom_sq)), limits);
+            out.push(Candidate {
+                family: "bi_rat_xy_over_lin",
+                slot_key: "homog".into(),
+                pattern: pat,
+                op: RelOp::Le,
+                bound,
+                priority: 0,
+            });
+        }
+    }
+    for k in [-1i64, 0, 1, 2] {
+        out.push(Candidate {
+            family: "bi_rat_xy_over_quad",
+            slot_key: "global".into(),
+            pattern: E::mk_div(xy.clone(), quad_xy(k)),
+            op: RelOp::Le,
+            bound: E::Num(q(1, k + 2)),
+            priority: 0,
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Family 12 (2-var): 1 / (a*x + b*y) rational AM-GM decoupling upper bounds
+    //   and multi-center linear tangent lower bounds
+    // -------------------------------------------------------------------------
+    for a in 1..=3i64 {
+        for b in 1..=3i64 {
+            let pat = E::mk_div(E::int(1), lin_xy(a, b));
+            let sep_bound = E::mk_div(
+                E::mk_add(
+                    E::mk_div(E::int(1), scale_term(a, x.clone())),
+                    E::mk_div(E::int(1), scale_term(b, y.clone())),
+                ),
+                E::int(4),
+            );
+            out.push(Candidate {
+                family: "bi_rat_recip_lin",
+                slot_key: "decouple".into(),
+                pattern: pat.clone(),
+                op: RelOp::Le,
+                bound: sep_bound,
+                priority: 0,
+            });
+            if a <= 2 && b <= 2 {
+                for (c0, clabel) in &centers {
+                    let s = q(a + b, 1) * c0;
+                    let s2 = &s * &s;
+                    let tan_lo = poly_expr_canonical(
+                        &E::mk_div(E::mk_sub(E::Num(q(2, 1) * &s), lin_xy(a, b)), E::Num(s2)),
+                        limits,
+                    );
+                    out.push(Candidate {
+                        family: "bi_rat_recip_lin",
+                        slot_key: (*clabel).to_string(),
+                        pattern: pat.clone(),
+                        op: RelOp::Ge,
+                        bound: tan_lo,
+                        priority: 1,
+                    });
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Family 13 (2-var): Quadratic-denominator decoupling bounds
+    //   1 / (x^2 + k*x*y + y^2), (x + y) / (x^2 + k*x*y + y^2), x / (x^2 + k*x*y + y^2)
+    // -------------------------------------------------------------------------
+    for k in [-1i64, 0, 1, 2] {
+        let qd = quad_xy(k);
+        let c_den = k + 2;
+        out.push(Candidate {
+            family: "bi_rat_quad_decouple",
+            slot_key: "sep_sq".into(),
+            pattern: E::mk_div(E::int(1), qd.clone()),
+            op: RelOp::Le,
+            bound: E::mk_div(
+                E::mk_add(
+                    E::mk_div(E::int(1), x2.clone()),
+                    E::mk_div(E::int(1), y2.clone()),
+                ),
+                E::int(2 * c_den),
+            ),
+            priority: 0,
+        });
+        out.push(Candidate {
+            family: "bi_rat_quad_decouple",
+            slot_key: "amgm_xy".into(),
+            pattern: E::mk_div(E::int(1), qd.clone()),
+            op: RelOp::Le,
+            bound: E::mk_div(E::int(1), scale_term(c_den, xy.clone())),
+            priority: 1,
+        });
+        out.push(Candidate {
+            family: "bi_rat_quad_decouple",
+            slot_key: "sep_lin".into(),
+            pattern: E::mk_div(xpy.clone(), qd.clone()),
+            op: RelOp::Le,
+            bound: E::mk_div(
+                E::mk_add(
+                    E::mk_div(E::int(1), x.clone()),
+                    E::mk_div(E::int(1), y.clone()),
+                ),
+                E::int(c_den),
+            ),
+            priority: 0,
+        });
+        out.push(Candidate {
+            family: "bi_rat_quad_decouple",
+            slot_key: "sep_x".into(),
+            pattern: E::mk_div(x.clone(), qd),
+            op: RelOp::Le,
+            bound: E::mk_div(E::int(1), scale_term(c_den, y.clone())),
+            priority: 0,
+        });
+    }
 }
 
 struct ProvedLemma {
     family: &'static str,
     slot_key: String,
+    arity: usize,
     domain: DomainKind,
     priority: u8,
     has_radical: bool,
@@ -1265,6 +2163,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 Some(ProvedLemma {
                     family: cand.family,
                     slot_key: cand.slot_key.clone(),
+                    arity: prob.variables.len(),
                     domain,
                     priority: cand.priority,
                     has_radical: !cert.radical_lifts.is_empty(),
@@ -1353,6 +2252,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut by_family: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut by_center: BTreeMap<String, usize> = BTreeMap::new();
+    let mut n_arity1 = 0usize;
+    let mut n_arity2 = 0usize;
     let mut n_any = 0usize;
     let mut n_nonneg = 0usize;
     let mut n_pos = 0usize;
@@ -1360,6 +2261,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     for item in &selected {
         *by_family.entry(item.family).or_default() += 1;
         *by_center.entry(item.slot_key.clone()).or_default() += 1;
+        if item.arity == 2 {
+            n_arity2 += 1;
+        } else {
+            n_arity1 += 1;
+        }
         match item.domain {
             DomainKind::Any => n_any += 1,
             DomainKind::NonNeg => n_nonneg += 1,
@@ -1371,16 +2277,19 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!(
-        "Exported {} L0-verified local lemmas (from {} candidates) -> {} in {:.2}s",
+        "Exported {} L0-verified local lemmas (1-var={}, 2-var={}, from {} candidates) -> {} in {:.2}s",
         selected.len(),
+        n_arity1,
+        n_arity2,
         total_cands,
         cli.out.display(),
         started.elapsed().as_secs_f64()
     );
     println!(
-        "  LemmaBank::load_files verified: entries={}, local_orientations={}",
+        "  LemmaBank::load_files verified: entries={}, local_orientations={} (arity2_orientations={})",
         bank.len(),
-        bank.local_len()
+        bank.local_len(),
+        bank.local_arity2_len()
     );
     println!(
         "  Domains: any={n_any}, nonneg={n_nonneg}, pos={n_pos} | radical_lift_lemmas={n_rad}"

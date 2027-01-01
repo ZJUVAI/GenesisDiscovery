@@ -190,17 +190,67 @@ Detailed logs are archived in [docs/HISTORY.md](docs/HISTORY.md).
   legacy `tools/discovery_*.py`, `tools/v7/`, and `tools/v9/` while keeping all `.md` docs and
   core Track B replay files green.
 
-### Stage 4 — Track B Higher-Order Deformed Series & Multi-Parameter PCFs (Next)
-- Extend Track B discovery using `deform_series`, `fuss_catalan`, and `pcf::parametric`:
-  genuine 2-index deformed WZ harmonic identities with certified terminal boundary decay,
-  symbolic-$j$ pure-Rust proofs of Fuss–Catalan multi-shift cancellation laws ($p=3,4$), and
-  additional iterated depth-2/3 Bauer–Muir PCF hierarchies checked against `TrackBRegistry`.
+### Stage 4 — Track B Higher-Order Deformed Series & Multi-Parameter PCFs (Done)
+**Deliverables.**
+- **Discovery binary & report**: [track_b_stage4.rs](crates/discover/src/bin/track_b_stage4.rs) and
+  [TRACK_B_STAGE4_DISCOVERIES.md](docs/TRACK_B_STAGE4_DISCOVERIES.md) (`370/370` tested negative
+  mutations rejected, `0` accepted; audited by 47-query `Gemini Helium (High)` review and GPT 6.3
+  Astra strict read-only audit; all H1–H4 and M1–M11 findings resolved):
+  - **Target 4.1A** (`deform_series`, `proved` truncated polydisc profile; external analytic
+    derivation for 2D boundary decay): `18` `DeformedWzCert` (`9` genuine 2D `(n, k)` pairs across
+    `TailAxis::N` and `TailAxis::K`), `61` `DeformedHarmonicGoal` ($\rho_n = 1/4, 4/27, 1/16$;
+    positive quartic 4.1A-4 noted as exact 2-step regrouping of 4.1A-1).
+  - **Target 4.1B** (`deform_series`, `proved` polydisc profile): `3` `DeformedWzCert`, `15`
+    order-4 `TelescopingNegativeInitialG` goals (`48/48` mutations rejected).
+  - **Target 4.2A** (`checker.rs` + `fuss_catalan.rs`): `5` L0 `verify_proof` expanded polynomial
+    identities in $\mathbb{Q}[j, t, u]$, `44` exact residue checks, `22` `MultiShiftLiftCert`
+    (`checked`) + `22` $10^{-24}$ interval checks (`115/115` mutations rejected), exact
+    $C_3^{(d)}(j)/C_2^{(d)}(j)$ and $C_4^{(1)}(j)$ formulas, and asymptotic degree-bound exclusion
+    of normalized polynomial weights for $p=4, m=1$ (`unresolved`).
+  - **Target 4.2B** (`pcf::parametric`, `proved` for Euler-series equivalence over all real
+    $p \ge 2$): `14` accelerated parametric PCFs (`12,376` modifiers checked, `56/56` mutations
+    rejected, `56/56` label-restricted `no_match_within_bounds` exact-key registry lookups;
+    `known method, exact-form priority unresolved`), plus irreducible-Casoratian obstructions on
+    Catalan, $\operatorname{arsinh}^2$, and $\operatorname{Li}_2$.
+
+### Stage 5 — Track A 2-Variable Cyclic Local Bounds & Prover Loop (Done)
+**Deliverables.**
+- **9 sharp parametric theorems (3 families)**: [sharp_stage5.rs](crates/discover/src/bin/sharp_stage5.rs)
+  and [TRACK_A_STAGE5_DISCOVERIES.md](docs/TRACK_A_STAGE5_DISCOVERIES.md) (`18` pure-L0 sharpness
+  certificates, `2` strict-excess proofs, `3,765` L0 steps in `0.70 s`, `41/41` mutations rejected,
+  `18/18` exact 128-bit counterexamples, `5/5` structural mutations rejected; audited by 68-query
+  `Gemini Helium (High)` review and GPT 6.3 Astra strict read-only audit):
+  - **Family 5A** (`5A1`–`5A4`): cyclic 3-var Padé-radical (`5A3` at $a=1/2$ noted as `known` via
+    `567_pdf_P178`).
+  - **Family 5B** (`5B1` `unresolved`, `5B2` `known method, exact-form priority unresolved`):
+    curved quadratic phase boundary $a^2+3ab+4b^2=a+4b$ with asymmetric interior double-root
+    minimum (`5B1`), and cyclic $\sum x/(x+ay+bz)$ split at $a+b=2$ (`5B2`).
+  - **Family 5C** (`5C1`–`5C2` `known method, exact-form priority unresolved`; `5C3` `known`
+    elementary combination): Lehmer-3 / contraharmonic mean envelopes including irrational transition
+    $p^* = 1+\sqrt{2}/2$ (`5C2`).
+- **2-variable `LemmaBank::LocalIndex` & Suites 4, 5, 6 ablation**:
+  [lemma_bank.rs](crates/prover/src/lemma_bank.rs),
+  [lemma_bank_local.rs](crates/prover/tests/lemma_bank_local.rs) (`8/8` tests; Astra symmetry
+  `None == None` fix applied), and [local_lemma_export.rs](crates/discover/src/bin/local_lemma_export.rs)
+  (`2,122` verified leak-free lemmas: `2,022` 1-var + `100` 2-var). Equal-budget 3-way ablation
+  (`--threads 32 --timeout 15`, **`4,582/4,582` offline replays, 0 false proofs**): Suite 4
+  `628 / 628 / 628` (`2` disproved), Suite 5 `606 / 606 / 606`, Suite 6 `291 / 291 / 292`
+  (`local_attempts = 50`, `local_term_hits = 132` [`70` 2-var], `local_hits = 0`; sole Suite 6
+  `+1` flip is near-timeout timing variation, no demonstrated solve-rate gain).
+
+### Stage 6 — Track B Verifier Upgrades (`checked` -> `proved` & 2D Boundary Closure) + Depth-3 PCFs (Next)
+- Extend `verify::deform_series` with certified 2D diagonal-boundary vanishing
+  (`TwoIndexDeformedSumCert`) for unconditional infinite-sum equality
+  $\sum_{k\ge 0} F(0,k;s,t) = \sum_{n\ge 0} G(n,0;s,t)$.
+- Extend `verify::fuss_catalan` with exact `proved` Chu–Vandermonde / Lagrange-inversion
+  series evaluations at rational points $z_0 = u_0(1-u_0)^{p-1}$ ($u_0 \in \mathbb{Q} \cap (0, 1/p)$).
+- Generalize `verify::pcf::parametric` finite-prefix overrides to arbitrary `Vec<(usize, UniPoly)>`
+  and verify Depth-3 iterated parametric Bauer–Muir PCFs.
 - Run `Gemini Helium (High)` literature audit and GPT 6.3 Astra soundness review before commit.
 
-### Stage 5 — Track A 2-Variable Cyclic Local Bounds & Prover Loop (Planned)
-- Discover and pure-L0 verify 2-variable homogeneous and cyclic 3-variable sharp parametric
-  inequalities via `verify::sharp_param`.
-- Extend `LemmaBank::LocalIndex` to 2-variable local bounds for cyclic additive goals, export
-  a leak-free 1-var + 2-var lemma bank, and run an equal-budget paired ablation on Suites 4, 5,
-  and 6 with **0 false proofs**.
+### Stage 7 — Track A Multi-Phase ($K \ge 3$) Sharp Parametric Verifier & 3-/4-Var Discoveries (Planned)
+- Extend `verify::sharp_param` to `ExhaustiveChainSplit` ($K \ge 3$ ordered threshold regimes
+  with certified L0 adjacent ordering proofs).
+- Discover and pure-L0 verify multi-phase ($K = 3, 4$) sharp parametric inequalities in 3 and 4
+  variables with exact counterexamples beyond each threshold and 100% mutation rejection.
 - Run `Gemini Helium (High)` literature audit and GPT 6.3 Astra soundness review before commit.

@@ -420,3 +420,256 @@ fn positive_compound_bindings_and_weighted_partial_rewrite() -> TestResult {
 
     Ok(())
 }
+
+/// Verified 2-variable asymmetric rational lemma: `x > 0, y > 0 |- x^2 / (x + y) >= (3*x - y) / 4`.
+fn lemma_2var_x2_over_x_plus_y_ge_lin() -> Result<(Problem, ProofCert), Box<dyn std::error::Error>>
+{
+    let problem = Problem {
+        variables: vec!["x".into(), "y".into()],
+        assumptions: vec![parse_relation("x > 0")?, parse_relation("y > 0")?],
+        goal: parse_relation("x^2 / (x + y) >= (3*x - y) / 4")?,
+    };
+    let cert = ProofCert {
+        radical_lifts: vec![],
+        homogenization: None,
+        case_split: None,
+        steps: vec![
+            L0Rule::Assume(0),                     // 0: x > 0
+            L0Rule::Assume(1),                     // 1: y > 0
+            L0Rule::AddNonNeg(0, 1),               // 2: x + y > 0
+            L0Rule::SquareNonNeg(parse("x - y")?), // 3: (x - y)^2 >= 0
+            L0Rule::PolyIdentity {
+                // 4: 4*x^2 - (3*x - y)*(x + y) = (x - y)^2 >= 0
+                target: parse("4*x^2 - (3*x - y)*(x + y)")?,
+                base: Some(3),
+                ideal_terms: vec![],
+            },
+        ],
+        denom_guards: vec![(parse("x + y")?, 2)],
+        conclusion: 4,
+    };
+    Ok((problem, cert))
+}
+
+/// Verified 2-variable asymmetric rational decoupling lemma:
+/// `x > 0, y > 0 |- 1 / (x + 2*y) <= (1/x + 1/(2*y)) / 4`.
+fn lemma_2var_recip_x_plus_2y_le_sep() -> Result<(Problem, ProofCert), Box<dyn std::error::Error>> {
+    let problem = Problem {
+        variables: vec!["x".into(), "y".into()],
+        assumptions: vec![parse_relation("x > 0")?, parse_relation("y > 0")?],
+        goal: parse_relation("1 / (x + 2*y) <= (1/x + 1/(2*y)) / 4")?,
+    };
+    let cert = ProofCert {
+        radical_lifts: vec![],
+        homogenization: None,
+        case_split: None,
+        steps: vec![
+            L0Rule::Assume(0),                       // 0: x > 0
+            L0Rule::Assume(1),                       // 1: y > 0
+            L0Rule::ConstPos(rat(2, 1)),             // 2: 2 > 0
+            L0Rule::MulPos(2, 1),                    // 3: 2*y > 0
+            L0Rule::AddNonNeg(0, 3),                 // 4: x + 2*y > 0
+            L0Rule::SquareNonNeg(parse("x - 2*y")?), // 5: (x - 2*y)^2 >= 0
+            L0Rule::PolyIdentity {
+                // 6: (2*y + x)*(x + 2*y) - 8*x*y = (x - 2*y)^2 >= 0
+                target: parse("(2*y + x)*(x + 2*y) - 8*x*y")?,
+                base: Some(5),
+                ideal_terms: vec![],
+            },
+        ],
+        denom_guards: vec![(parse("x")?, 0), (parse("2*y")?, 3), (parse("x + 2*y")?, 4)],
+        conclusion: 6,
+    };
+    Ok((problem, cert))
+}
+
+/// Verified 2-variable radical lemma: `x > 0, y > 0 |- sqrt(x^2 - x*y + y^2) >= (x + y) / 2`.
+/// Uses lift variable `"r"` deliberately to test alpha-renaming against a problem variable `"r"`.
+fn lemma_2var_sqrt_quad_ge_lin() -> Result<(Problem, ProofCert), Box<dyn std::error::Error>> {
+    let problem = Problem {
+        variables: vec!["x".into(), "y".into()],
+        assumptions: vec![parse_relation("x > 0")?, parse_relation("y > 0")?],
+        goal: parse_relation("sqrt(x^2 - x*y + y^2) >= (x + y) / 2")?,
+    };
+    let cert = ProofCert {
+        radical_lifts: vec![RadicalLift {
+            var: "r".into(),
+            radicand: parse("x^2 - x*y + y^2")?,
+            nonneg_step: 4,
+            degree: 2,
+        }],
+        homogenization: None,
+        case_split: None,
+        steps: vec![
+            L0Rule::Assume(0),                     // 0: x > 0
+            L0Rule::Assume(1),                     // 1: y > 0
+            L0Rule::MulPos(0, 1),                  // 2: x*y > 0
+            L0Rule::SquareNonNeg(parse("x - y")?), // 3: (x - y)^2 >= 0
+            L0Rule::AddNonNeg(3, 2),               // 4: (x - y)^2 + x*y = x^2 - x*y + y^2 > 0
+            L0Rule::RadicalNonNeg(0),              // 5: r >= 0
+            L0Rule::RadicalEq(0),                  // 6: r^2 - (x^2 - x*y + y^2) = 0
+            L0Rule::ConstPos(rat(2, 1)),           // 7: 2 > 0
+            L0Rule::MulNonNeg(7, 5),               // 8: 2*r >= 0
+            L0Rule::AddNonNeg(0, 1),               // 9: x + y > 0
+            L0Rule::ConstPos(rat(3, 1)),           // 10: 3 > 0
+            L0Rule::MulNonNeg(10, 3),              // 11: 3*(x - y)^2 >= 0
+            L0Rule::PolyIdentity {
+                // 12: (2*r)^2 - (x + y)^2 = 3*(x - y)^2 + 4*(r^2 - (x^2 - x*y + y^2)) >= 0
+                target: parse("(2*r)^2 - (x + y)^2")?,
+                base: Some(11),
+                ideal_terms: vec![(parse("4")?, 6)],
+            },
+            L0Rule::NonNegSquareDiff {
+                // 13: 2*r - (x + y) >= 0
+                lhs_nonneg: 8,
+                rhs_nonneg: 9,
+                sq_diff: 12,
+            },
+        ],
+        denom_guards: vec![],
+        conclusion: 13,
+    };
+    Ok((problem, cert))
+}
+
+#[test]
+fn positive_2var_cyclic_3var_rational_and_radical_composition() -> TestResult {
+    let limits = PolyLimits::default();
+    let cfg = ProverConfig::default();
+
+    // 1. Asymmetric 2-var rational cyclic composition:
+    //    `a^2/(a+b) + b^2/(b+c) + c^2/(c+a) >= (a + b + c) / 2`.
+    let archive_rat = TempArchive::from_lemmas(&[lemma_2var_x2_over_x_plus_y_ge_lin()?])?;
+    let bank_rat = archive_rat.load_bank();
+    assert_eq!(bank_rat.local_len(), 1);
+    assert_eq!(bank_rat.local_arity2_len(), 1);
+
+    let prob_cyc_rat = Problem {
+        variables: vec!["a".into(), "b".into(), "c".into()],
+        assumptions: vec![
+            parse_relation("a > 0")?,
+            parse_relation("b > 0")?,
+            parse_relation("c > 0")?,
+        ],
+        goal: parse_relation("a^2 / (a + b) + b^2 / (b + c) + c^2 / (c + a) >= (a + b + c) / 2")?,
+    };
+    let cert_rat = bank_rat
+        .solve_local(&prob_cyc_rat, &BaselineStrategy, &cfg, limits)
+        .ok_or("expected 2-var cyclic rational LocalIndex proof")?;
+    verify_proof(&prob_cyc_rat, &cert_rat, limits)?;
+
+    // 2. Asymmetric 2-var denominator-decoupling cyclic composition (with commuted `2*c + b`):
+    //    `1/(a+2*b) + 1/(2*c+b) + 1/(c+2*a) <= 3/8 * (1/a + 1/b + 1/c)`.
+    let archive_dec = TempArchive::from_lemmas(&[lemma_2var_recip_x_plus_2y_le_sep()?])?;
+    let bank_dec = archive_dec.load_bank();
+    assert_eq!(bank_dec.local_arity2_len(), 1);
+
+    let prob_cyc_dec = Problem {
+        variables: vec!["a".into(), "b".into(), "c".into()],
+        assumptions: vec![
+            parse_relation("a > 0")?,
+            parse_relation("b > 0")?,
+            parse_relation("c > 0")?,
+        ],
+        goal: parse_relation(
+            "1 / (a + 2*b) + 1 / (2*c + b) + 1 / (c + 2*a) <= (3 / 8) * (1/a + 1/b + 1/c)",
+        )?,
+    };
+    let cert_dec = bank_dec
+        .solve_local(&prob_cyc_dec, &BaselineStrategy, &cfg, limits)
+        .ok_or("expected 2-var cyclic denominator-decoupling LocalIndex proof")?;
+    verify_proof(&prob_cyc_dec, &cert_dec, limits)?;
+
+    // 3. 2-var RadicalLift cyclic composition with AC-reordered radicands and colliding var `"r"`:
+    //    `sqrt(r^2 + b^2 - r*b) + sqrt(b^2 - b*c + c^2) + sqrt(c^2 + r^2 - r*c) >= r + b + c`.
+    let archive_rad = TempArchive::from_lemmas(&[lemma_2var_sqrt_quad_ge_lin()?])?;
+    let bank_rad = archive_rad.load_bank();
+    assert_eq!(bank_rad.local_arity2_len(), 1);
+
+    let prob_cyc_rad = Problem {
+        variables: vec!["r".into(), "b".into(), "c".into()],
+        assumptions: vec![
+            parse_relation("r > 0")?,
+            parse_relation("b > 0")?,
+            parse_relation("c > 0")?,
+        ],
+        goal: parse_relation(
+            "sqrt(r^2 + b^2 - r*b) + sqrt(b^2 - b*c + c^2) + sqrt(c^2 + r^2 - r*c) >= r + b + c",
+        )?,
+    };
+    let cert_rad = bank_rad
+        .solve_local(&prob_cyc_rad, &BaselineStrategy, &cfg, limits)
+        .ok_or("expected 2-var cyclic RadicalLift LocalIndex proof")?;
+    verify_proof(&prob_cyc_rad, &cert_rad, limits)?;
+    assert_eq!(cert_rad.radical_lifts.len(), 3);
+    assert!(cert_rad.radical_lifts.iter().all(|l| l.var != "r"));
+
+    Ok(())
+}
+
+#[test]
+fn negative_2var_missing_positivity_guard_on_one_var_must_reject() -> TestResult {
+    let limits = PolyLimits::default();
+    let cfg = ProverConfig::default();
+
+    // Bank lemma requires strict positivity on BOTH variables: `x > 0, y > 0`.
+    let archive = TempArchive::from_lemmas(&[lemma_2var_x2_over_x_plus_y_ge_lin()?])?;
+    let bank = archive.load_bank();
+    assert_eq!(bank.local_arity2_len(), 1);
+
+    // Negative case 1: `a > 0`, `b` unconstrained, `c > 0` — missing guard on `b`.
+    let missing_b = Problem {
+        variables: vec!["a".into(), "b".into(), "c".into()],
+        assumptions: vec![parse_relation("a > 0")?, parse_relation("c > 0")?],
+        goal: parse_relation("a^2 / (a + b) + b^2 / (b + c) + c^2 / (c + a) >= (a + b + c) / 2")?,
+    };
+    assert!(
+        bank.solve_local(&missing_b, &BaselineStrategy, &cfg, limits)
+            .is_none()
+    );
+
+    // Negative case 2: `a > 0, b >= 0` — only non-strict `b >= 0` when lemma requires `x > 0, y > 0`.
+    let nonstrict_b_pair = Problem {
+        variables: vec!["a".into(), "b".into()],
+        assumptions: vec![parse_relation("a > 0")?, parse_relation("b >= 0")?],
+        goal: parse_relation("a^2 / (a + b) + b^2 / (b + a) >= (a + b) / 2")?,
+    };
+    assert!(
+        bank.solve_local(&nonstrict_b_pair, &BaselineStrategy, &cfg, limits)
+            .is_none()
+    );
+
+    // Negative case 3: `a > 0, b >= 0, c > 0` on decoupling lemma requiring `x > 0, y > 0`
+    // (undefined at `b = 0`, must reject even with partial matching on `(c, a)`).
+    let archive_dec = TempArchive::from_lemmas(&[lemma_2var_recip_x_plus_2y_le_sep()?])?;
+    let bank_dec = archive_dec.load_bank();
+    let nonstrict_b_dec = Problem {
+        variables: vec!["a".into(), "b".into(), "c".into()],
+        assumptions: vec![
+            parse_relation("a > 0")?,
+            parse_relation("b >= 0")?,
+            parse_relation("c > 0")?,
+        ],
+        goal: parse_relation(
+            "1 / (a + 2*b) + 1 / (b + 2*c) + 1 / (c + 2*a) <= (3 / 8) * (1/a + 1/b + 1/c)",
+        )?,
+    };
+    assert!(
+        bank_dec
+            .solve_local(&nonstrict_b_dec, &BaselineStrategy, &cfg, limits)
+            .is_none()
+    );
+
+    // Negative case 4: 2-var single-pair goal with `a > 0` only (`b` missing positivity).
+    let single_pair_missing = Problem {
+        variables: vec!["a".into(), "b".into()],
+        assumptions: vec![parse_relation("a > 0")?],
+        goal: parse_relation("a^2 / (a + b) + b^2 / (b + a) >= (a + b) / 2")?,
+    };
+    assert!(
+        bank.solve_local(&single_pair_missing, &BaselineStrategy, &cfg, limits)
+            .is_none()
+    );
+
+    Ok(())
+}

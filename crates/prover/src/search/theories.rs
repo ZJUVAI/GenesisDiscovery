@@ -53,6 +53,11 @@ pub static THEORIES: &[ArithmeticTheory] = &[
     ArithmeticTheory {
         name: "factorization",
         tactics: &[
+            tactic!(crate::bound_rel::prove_via_radon_titu_l0, direct),
+            tactic!(crate::bound_rel::prove_via_holder_power_l0, direct),
+            tactic!(crate::bound_rel::prove_via_minkowski_cauchy_l0, direct),
+            tactic!(crate::bound_rel::prove_via_box_separable_l0, direct),
+            tactic!(crate::bound_rel::prove_via_schur_even_l0, direct),
             tactic!(amgm::prove_via_factor_amgm, direct),
             tactic!(cauchy::prove_via_cyclic_recip_pair, direct),
             tactic!(amgm::prove_via_univar_factor_bound, recursive),
@@ -141,6 +146,9 @@ pub static THEORIES: &[ArithmeticTheory] = &[
     ArithmeticTheory {
         name: "sos",
         tactics: &[
+            tactic!(crate::bound_rel::prove_via_box_affine_reduction, configured),
+            tactic!(sos::prove_via_conic_product_lp, direct),
+            tactic!(sos::prove_via_sparse_newton_sos, direct),
             tactic!(buffalo::prove_via_buffalo_way, false),
             tactic!(sos::prove_inequality_sos, degree),
             tactic!(crate::sparse_sos::prove_via_highvar_quadratic_sos, direct),
@@ -162,8 +170,8 @@ pub static THEORIES: &[ArithmeticTheory] = &[
     ArithmeticTheory {
         name: "composition",
         tactics: &[
-            tactic!(multistep::prove_multistep, recursive),
             tactic!(rad_env::prove_via_rational_sqrt_envelope, recursive),
+            tactic!(multistep::prove_multistep, recursive),
         ],
     },
     ArithmeticTheory {
@@ -174,7 +182,9 @@ pub static THEORIES: &[ArithmeticTheory] = &[
                 recursive
             ),
             tactic!(constraint_homog::prove_via_ineq_homog, recursive),
+            tactic!(constraint_homog::prove_via_expr_eq_homog, recursive),
             tactic!(constraint_homog::prove_via_rat_eq_homog, recursive),
+            tactic!(constraint_homog::prove_via_linear_eq_elim, recursive),
             tactic!(
                 constraint_homog::prove_via_real_prod_one_sq_amgm,
                 configured

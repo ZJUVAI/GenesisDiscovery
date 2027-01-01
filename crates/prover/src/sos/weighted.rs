@@ -93,7 +93,7 @@ pub(crate) fn solve_weighted_sos(
             }
         })
         .or_else(|| {
-            if (2..=4).contains(&vars.len()) && sos_deg <= 8 {
+            if (1..=4).contains(&vars.len()) && sos_deg <= 8 {
                 solve_weighted_sos_dynamic_facial(
                     &norm_target,
                     sos_deg,
@@ -162,7 +162,7 @@ pub(crate) fn solve_weighted_sos(
     // Pure fallback 2 (0% regression risk, 0ms cost on already-solved items):
     // Dynamically discover exact rational zeros (including asymmetric zeros like `(2, 4, 8)`,
     // `(4/5, 1/5, 0)`, `(1/6, 1/6, 2/3)`, `(1, 1, 1)`) and run exact rational Facial Reduction!
-    if (2..=4).contains(&vars.len()) && sos_deg <= 8 {
+    if (1..=4).contains(&vars.len()) && sos_deg <= 8 {
         return solve_weighted_sos_dynamic_facial(
             target,
             sos_deg,
@@ -200,6 +200,10 @@ fn solve_weighted_sos_unscaled(
         BigRational::new(BigInt::from(2), BigInt::from(n_i)),
         BigRational::new(BigInt::from(3), BigInt::from(n_i)),
         BigRational::new(BigInt::from(1), BigInt::from(2)),
+        BigRational::new(BigInt::from(1), BigInt::from(3)),
+        BigRational::new(BigInt::from(2), BigInt::from(3)),
+        BigRational::new(BigInt::from(1), BigInt::from(4)),
+        BigRational::new(BigInt::from(3), BigInt::from(4)),
         BigRational::from_integer(BigInt::from(2)),
     ];
     trial_cs.dedup();
@@ -320,6 +324,25 @@ fn solve_weighted_sos_unscaled(
         total_vars += basis.len();
     }
     if total_vars == 0 || total_vars > 1600 {
+        // If full product weight blocks exceeded 1600 SDP vars, retry with `[1]` + linear
+        // weights only for compact unconstrained problems so Clarabel runtime stays fast.
+        if vars.len() <= 3 && eq_constraints.is_empty() && sos_deg <= 6 && total_vars <= 2800 {
+            let linear_only: Vec<WeightBlock> = weights
+                .iter()
+                .filter(|wb| wb.step_id.is_none() || wb.poly.degree() <= 1)
+                .cloned()
+                .collect();
+            if linear_only.len() < weights.len() && !linear_only.is_empty() {
+                return solve_weighted_sos_unscaled(
+                    target,
+                    sos_deg,
+                    &linear_only,
+                    eq_constraints,
+                    vars,
+                    limits,
+                );
+            }
+        }
         return None;
     }
 

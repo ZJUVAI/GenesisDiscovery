@@ -49,6 +49,7 @@ use basis::{build_weight_blocks, eval_poly_at_ones, monomial_to_poly};
 pub(crate) use basis::{gen_monomials, rational_ldlt};
 
 mod reduction;
+pub(crate) use reduction::strip_lcm_excess_factor;
 use reduction::{detect_homog_sum_eq, homogenize_with_homog_eq, reduce_mod_monomial_eqs};
 
 mod weighted;
@@ -69,4 +70,7 @@ pub(crate) use certificate::emit_sos_steps;
 
 mod search;
 pub(crate) use search::prove_domain_obligation;
-pub use search::{prove_inequality_sos, prove_inequality_sos_no_homog};
+pub use search::{
+    prove_inequality_sos, prove_inequality_sos_no_homog, prove_via_conic_product_lp,
+    prove_via_sparse_newton_sos,
+};

@@ -20,14 +20,16 @@
 //!    `P_high - P_low = 0`. (Solves `mo_int_P13`, `chen_neq_P14`, etc. in pure L0!)
 
 use crate::counterexample::find_counterexample;
+use crate::sos::prove_domain_obligation;
 use crate::strategy::{ProverConfig, SolveOutcome, Strategy};
 use expr::{Expr, Poly, PolyLimits, RelOp, Relation};
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use num_traits::Signed;
+use num_traits::{One, Signed, Zero};
 use proof::CertBuilder;
 use proof::branches::lift_case_split_cert;
 use proof::relocate::shift_rule;
+use std::collections::BTreeMap;
 use verify::{L0Rule, Problem, ProofCert, verify_proof};
 
 /// Check if an expression is a pure homogeneous rational function, returning its net degree.
@@ -220,9 +222,61 @@ fn replace_const_in_poly_sum(e: &Expr, scale_expr: &Expr) -> Expr {
     }
 }
 
+/// Replace positive constants inside denominators of `Div(num, den)` where `num` is homogeneous
+/// of degree `target_deg` (or where homogenizing the denominator matches degree).
+fn replace_const_in_denom_sum(
+    e: &Expr,
+    scale_deg: u32,
+    scale_expr: &Expr,
+    limits: PolyLimits,
+) -> Expr {
+    match e {
+        Expr::Add(a, b) => Expr::mk_add(
+            replace_const_in_denom_sum(a, scale_deg, scale_expr, limits),
+            replace_const_in_denom_sum(b, scale_deg, scale_expr, limits),
+        ),
+        Expr::Div(num, den) => {
+            if !den.has_radicals()
+                && den.denominators().is_empty()
+                && let Ok(dp) = Poly::from_expr(den, limits)
+                && dp.is_homogeneous().is_none()
+                && dp.degree() == scale_deg
+            {
+                let new_den = replace_const_in_poly_sum(den, scale_expr);
+                if new_den != *den.as_ref() {
+                    return Expr::mk_div(num.as_ref().clone(), new_den);
+                }
+            }
+            e.clone()
+        }
+        Expr::Mul(a, b) => {
+            if let Ok(c) = a.eval_rational(&BTreeMap::new())
+                && c.is_positive()
+            {
+                return Expr::mk_mul(
+                    a.as_ref().clone(),
+                    replace_const_in_denom_sum(b, scale_deg, scale_expr, limits),
+                );
+            }
+            if let Ok(c) = b.eval_rational(&BTreeMap::new())
+                && c.is_positive()
+            {
+                return Expr::mk_mul(
+                    replace_const_in_denom_sum(a, scale_deg, scale_expr, limits),
+                    b.as_ref().clone(),
+                );
+            }
+            e.clone()
+        }
+        _ => e.clone(),
+    }
+}
+
 /// Inequality-constraint homogenization:
-/// Given `P(x) <= C` (or `C >= P(x)`) with `P` positive homogeneous of degree `d`,
-/// homogenize positive numerators in `>=` side by replacing constant `k` with `k * P(x) / C`.
+/// Given a positive homogeneous inequality assumption `P_small <= P_big` with `deg(P_small) != deg(P_big)`
+/// (e.g. `P(x) <= C`, `P(x) >= C`, or `2*(a+b+c) <= ab+bc+ca`), strengthens the goal into a
+/// homogeneous inequality by replacing constants in positive numerators/denominators or scaling
+/// one side, proves the homogeneous goal, and links back in pure L0 via `exact_poly_div`.
 pub fn prove_via_ineq_homog(
     problem: &Problem,
     strategy: &dyn Strategy,
@@ -235,48 +289,44 @@ pub fn prove_via_ineq_homog(
     if problem.goal.lhs.has_radicals() || problem.goal.rhs.has_radicals() {
         return None;
     }
-    let (ge_side, le_side, ge_on_lhs) = match problem.goal.op {
-        RelOp::Ge => (&problem.goal.lhs, &problem.goal.rhs, true),
-        RelOp::Le => (&problem.goal.rhs, &problem.goal.lhs, false),
+    let (ge_side, le_side) = match problem.goal.op {
+        RelOp::Ge => (&problem.goal.lhs, &problem.goal.rhs),
+        RelOp::Le => (&problem.goal.rhs, &problem.goal.lhs),
         _ => return None,
     };
-    // Require `le_side` to be a positive constant (degree 0).
-    let _le_const = le_side
-        .eval_rational(&std::collections::BTreeMap::new())
-        .ok()?;
 
-    // Find an assumption `P(x) <= C` or `C >= P(x)` with `P` homogeneous of degree `d >= 1`, `C > 0`.
-    let mut found: Option<(usize, Poly, BigRational, u32)> = None;
+    // Collect all homogeneous-pair inequality assumptions `P_small <= P_big` with `d_s != d_b`.
+    let mut candidates: Vec<(usize, Poly, Poly, u32, u32)> = Vec::new();
     for (idx, a) in problem.assumptions.iter().enumerate() {
-        let (p_expr, c_expr) = match a.op {
+        let (small_e, big_e) = match a.op {
             RelOp::Le | RelOp::Lt => (&a.lhs, &a.rhs),
             RelOp::Ge | RelOp::Gt => (&a.rhs, &a.lhs),
             _ => continue,
         };
-        if let Ok(c_val) = c_expr.eval_rational(&std::collections::BTreeMap::new())
-            && c_val.is_positive()
-            && !p_expr.has_radicals()
-            && p_expr.denominators().is_empty()
-            && let Ok(p_poly) = Poly::from_expr(p_expr, limits)
-            && let Some(d) = p_poly.is_homogeneous()
-            && d >= 1
+        if small_e.has_radicals()
+            || big_e.has_radicals()
+            || !small_e.denominators().is_empty()
+            || !big_e.denominators().is_empty()
         {
-            found = Some((idx, p_poly, c_val, d));
-            break;
+            continue;
+        }
+        if let (Ok(ps), Ok(pb)) = (
+            Poly::from_expr(small_e, limits),
+            Poly::from_expr(big_e, limits),
+        ) && !ps.is_zero()
+            && !pb.is_zero()
+            && let (Some(ds), Some(db)) = (ps.is_homogeneous(), pb.is_homogeneous())
+            && ds != db
+            && ps.terms().values().all(Signed::is_positive)
+            && pb.terms().values().all(Signed::is_positive)
+        {
+            candidates.push((idx, ps, pb, ds, db));
         }
     }
-    let (assump_idx, p_poly, c_val, deg_p) = found?;
-    let scale_expr = Expr::mk_div(p_poly.to_expr(), Expr::Num(c_val.clone()));
-    let homog_ge = replace_const_in_deg_sum(ge_side, deg_p, &scale_expr, limits);
-    if homog_ge == *ge_side {
-        return None;
-    }
-    // Check that `homog_ge` is now homogeneous of degree 0!
-    if homog_degree(&homog_ge, limits) != Some(0) {
+    if candidates.is_empty() {
         return None;
     }
 
-    // Build strengthened homogeneous problem (keep only sign assumptions).
     let mut keep_assums = Vec::new();
     let mut index_map = Vec::new();
     for (idx, a) in problem.assumptions.iter().enumerate() {
@@ -285,89 +335,1015 @@ pub fn prove_via_ineq_homog(
             index_map.push(idx);
         }
     }
-    let homog_prob = Problem {
-        variables: problem.variables.clone(),
-        assumptions: keep_assums,
-        goal: Relation {
-            lhs: homog_ge.clone(),
-            op: RelOp::Ge,
-            rhs: le_side.clone(),
-        },
-    };
-    if find_counterexample(&homog_prob, 256).is_some() {
-        return None;
-    }
-    let homog_cert = solve_homog_no_unit(&homog_prob, strategy, config, limits)?;
 
-    // Assemble pure-L0 proof!
-    // `orig_diff = n_orig * d_le - n_le * d_orig`
-    // `homog_diff = n_hom * d_le - n_le * d_hom` (proved by `homog_cert`)
-    // Check exact polynomial quotient `(d_hom * orig_diff - d_orig * homog_diff) == Q * (C - P)`
-    // where `Q >= 0`!
-    let (n_orig, d_orig) = Poly::rational_from_expr(ge_side, limits).ok()?;
-    let (n_hom, d_hom) = Poly::rational_from_expr(&homog_ge, limits).ok()?;
-    let (n_le, d_le) = Poly::rational_from_expr(le_side, limits).ok()?;
-    let orig_diff = n_orig
-        .mul(&d_le, limits)
+    let (n_ge_orig, d_ge_orig) = Poly::rational_from_expr(ge_side, limits).ok()?;
+    let (n_le_orig, d_le_orig) = Poly::rational_from_expr(le_side, limits).ok()?;
+    let orig_diff = n_ge_orig
+        .mul(&d_le_orig, limits)
         .ok()?
-        .sub(&n_le.mul(&d_orig, limits).ok()?, limits)
+        .sub(&n_le_orig.mul(&d_ge_orig, limits).ok()?, limits)
         .ok()?;
-    let gap_poly = d_hom
-        .mul(&n_orig, limits)
-        .ok()?
-        .sub(&d_orig.mul(&n_hom, limits).ok()?, limits)
-        .ok()?
-        .mul(&d_le, limits)
-        .ok()?;
-    let c_minus_p = Poly::constant(c_val).sub(&p_poly, limits).ok()?;
+    let orig_den = d_ge_orig.mul(&d_le_orig, limits).ok()?;
 
-    // Verify `gap_poly` is divisible by `c_minus_p` with positive quotient `Q`!
-    let q_poly = exact_poly_div(&gap_poly, &c_minus_p, limits)?;
-    let cert_opt = lift_case_split_cert(problem, &homog_cert, limits, &|leaf_prob, leaf_cert| {
-        let mut builder = CertBuilder::new(limits);
-        builder.seed_assumptions(leaf_prob);
-        if !builder.guard_all_denominators(&leaf_prob.goal.lhs)
-            || !builder.guard_all_denominators(&leaf_prob.goal.rhs)
-        {
+    for (assump_idx, p_small, p_big, ds, db) in candidates {
+        if crate::search::deadline_exceeded() {
             return None;
         }
-        let q_nn = builder
-            .prove_pos(&q_poly.to_expr())
-            .or_else(|| builder.prove_nonneg(&q_poly.to_expr()))?;
-        let d_orig_pos = builder.prove_pos(&d_orig.to_expr())?;
-        let d_hom_pos = builder.prove_pos(&d_hom.to_expr())?;
-        let assump_step = builder.push_step(L0Rule::Assume(assump_idx));
-        let gap_ge = builder.push_step(L0Rule::MulNonNeg(q_nn, assump_step));
+        let assump_poly = p_big.sub(&p_small, limits).ok()?;
+        let ratio_le_1 = Expr::mk_div(p_small.to_expr(), p_big.to_expr());
+        let ratio_ge_1 = Expr::mk_div(p_big.to_expr(), p_small.to_expr());
 
-        let mut leaf_index_map = index_map.clone();
-        for extra in problem.assumptions.len()..leaf_prob.assumptions.len() {
-            leaf_index_map.push(extra);
-        }
-        let remapped = remap_cert_assumptions(leaf_cert, &leaf_index_map);
-        let offset = builder.steps.len();
-        for rule in &remapped.steps {
-            builder.push_step(shift_rule(rule, offset));
-        }
-        for (g_expr, g_step) in &remapped.denom_guards {
-            builder.denom_guards.push((g_expr.clone(), g_step + offset));
-        }
-        let hom_concl = remapped.conclusion + offset;
+        // Generate candidate strengthened homogeneous pairs `(hom_ge, hom_le)` such that
+        // `hom_ge >= hom_le` implies `ge_side >= le_side` under `p_small <= p_big`.
+        let mut pair_cands: Vec<(Expr, Expr)> = Vec::new();
 
-        let scaled_hom = builder.push_step(L0Rule::MulNonNeg(d_orig_pos, hom_concl));
-        let sum_step = builder.push_step(L0Rule::AddNonNeg(scaled_hom, gap_ge));
-        let concl = builder.push_step(L0Rule::DivPosFactor {
-            product_step: sum_step,
-            pos_factor_step: d_hom_pos,
-            quotient: orig_diff.to_expr(),
+        // Case 1: `P(x) <= C` (`ds >= 1, db == 0`):
+        // - replace constants in positive numerators of `ge_side` by `* (P/C)`
+        // - replace constants in positive denominators of `le_side` by `* (P/C)`
+        if ds >= 1 && db == 0 {
+            let h_ge = replace_const_in_deg_sum(ge_side, ds, &ratio_le_1, limits);
+            if h_ge != *ge_side {
+                pair_cands.push((h_ge, le_side.clone()));
+            }
+            let h_le = replace_const_in_denom_sum(le_side, ds, &ratio_le_1, limits);
+            if h_le != *le_side {
+                pair_cands.push((ge_side.clone(), h_le));
+            }
+        }
+        // Case 2: `C <= P(x)` (`ds == 0, db >= 1`):
+        // - replace constants in positive denominators of `ge_side` by `* (P/C)`
+        // - replace constants in positive numerators of `le_side` by `* (P/C)`
+        if ds == 0 && db >= 1 {
+            let h_ge = replace_const_in_denom_sum(ge_side, db, &ratio_ge_1, limits);
+            if h_ge != *ge_side {
+                pair_cands.push((h_ge, le_side.clone()));
+            }
+            let h_le = replace_const_in_deg_sum(le_side, db, &ratio_ge_1, limits);
+            if h_le != *le_side {
+                pair_cands.push((ge_side.clone(), h_le));
+            }
+        }
+        // Case 3: Both sides already homogeneous of different degrees `dg != dl`:
+        if let (Some(dg), Some(dl)) = (homog_degree(ge_side, limits), homog_degree(le_side, limits))
+            && dg != dl
+        {
+            let delta = db as i32 - ds as i32; // nonzero
+            if (dg - dl) % delta == 0 {
+                let m = (dg - dl) / delta;
+                if (1..=2).contains(&m) {
+                    // `dg - dl == m * (db - ds)` => `ge * (p_small/p_big)^m` has deg `dl`
+                    // AND `ge * (p_small/p_big)^m <= ge`!
+                    let scaled_ge = Expr::mk_mul(
+                        ge_side.clone(),
+                        Expr::mk_pow(ratio_le_1.clone(), Expr::int(m as i64)),
+                    );
+                    pair_cands.push((scaled_ge, le_side.clone()));
+                }
+            }
+        }
+
+        for (hom_ge, hom_le) in pair_cands {
+            let (Some(dhg), Some(dhl)) =
+                (homog_degree(&hom_ge, limits), homog_degree(&hom_le, limits))
+            else {
+                continue;
+            };
+            if dhg != dhl {
+                continue;
+            }
+            let homog_prob = Problem {
+                variables: problem.variables.clone(),
+                assumptions: keep_assums.clone(),
+                goal: Relation {
+                    lhs: hom_ge.clone(),
+                    op: RelOp::Ge,
+                    rhs: hom_le.clone(),
+                },
+            };
+            if find_counterexample(&homog_prob, 256).is_some() {
+                continue;
+            }
+            let Some((n_hg, d_hg)) = Poly::rational_from_expr(&hom_ge, limits).ok() else {
+                continue;
+            };
+            let Some((n_hl, d_hl)) = Poly::rational_from_expr(&hom_le, limits).ok() else {
+                continue;
+            };
+            let Some(hom_diff) = n_hg.mul(&d_hl, limits).ok().and_then(|a| {
+                d_hg.mul(&n_hl, limits)
+                    .ok()
+                    .and_then(|b| a.sub(&b, limits).ok())
+            }) else {
+                continue;
+            };
+            let Some(hom_den) = d_hg.mul(&d_hl, limits).ok() else {
+                continue;
+            };
+            // `gap_poly = hom_den * orig_diff - orig_den * hom_diff == Q * (p_big - p_small)`
+            let Some(gap_poly) = hom_den.mul(&orig_diff, limits).ok().and_then(|a| {
+                orig_den
+                    .mul(&hom_diff, limits)
+                    .ok()
+                    .and_then(|b| a.sub(&b, limits).ok())
+            }) else {
+                continue;
+            };
+            let Some(q_poly) = exact_poly_div(&gap_poly, &assump_poly, limits) else {
+                continue;
+            };
+            // Quick check that `q_poly` is nonneg before running the full solver on `homog_prob`.
+            let mut probe_b = CertBuilder::new(limits);
+            probe_b.seed_assumptions(problem);
+            let mut probe_budget = 4usize;
+            let q_ok = probe_b.prove_pos(&q_poly.to_expr()).is_some()
+                || probe_b.prove_nonneg(&q_poly.to_expr()).is_some()
+                || {
+                    let ob = proof::DomainObligation {
+                        problem: Problem {
+                            variables: problem.variables.clone(),
+                            assumptions: keep_assums.clone(),
+                            goal: Relation {
+                                lhs: q_poly.to_expr(),
+                                op: RelOp::Ge,
+                                rhs: Expr::int(0),
+                            },
+                        },
+                        required_sign: proof::Sign::Nonnegative,
+                    };
+                    prove_domain_obligation(&ob, &mut probe_budget, limits).is_some()
+                };
+            if !q_ok {
+                continue;
+            }
+
+            let Some(homog_cert) = solve_homog_no_unit(&homog_prob, strategy, config, limits)
+            else {
+                continue;
+            };
+
+            if let Some(cert) =
+                lift_case_split_cert(problem, &homog_cert, limits, &|leaf_prob, leaf_cert| {
+                    let mut builder = CertBuilder::new(limits);
+                    builder.seed_assumptions(leaf_prob);
+                    let mut budget = 8usize;
+                    let mut guard_helper = |obligation: &proof::DomainObligation| {
+                        prove_domain_obligation(obligation, &mut budget, limits)
+                    };
+                    if !builder.guard_all_denominators_with(
+                        leaf_prob,
+                        &leaf_prob.goal.lhs,
+                        &mut guard_helper,
+                    ) || !builder.guard_all_denominators_with(
+                        leaf_prob,
+                        &leaf_prob.goal.rhs,
+                        &mut guard_helper,
+                    ) {
+                        return None;
+                    }
+                    let q_nn = builder
+                        .prove_pos(&q_poly.to_expr())
+                        .or_else(|| builder.prove_nonneg(&q_poly.to_expr()))
+                        .or_else(|| {
+                            let ob = proof::DomainObligation {
+                                problem: Problem {
+                                    variables: leaf_prob.variables.clone(),
+                                    assumptions: leaf_prob.assumptions.clone(),
+                                    goal: Relation {
+                                        lhs: q_poly.to_expr(),
+                                        op: RelOp::Ge,
+                                        rhs: Expr::int(0),
+                                    },
+                                },
+                                required_sign: proof::Sign::Nonnegative,
+                            };
+                            let c = prove_domain_obligation(&ob, &mut budget, limits)?;
+                            builder.import_domain_cert(&ob, &c)
+                        })?;
+                    let orig_den_pos = builder.prove_pos(&orig_den.to_expr())?;
+                    let hom_den_pos = builder.prove_pos(&hom_den.to_expr())?;
+                    let assump_step = builder.push_step(L0Rule::Assume(assump_idx));
+                    let gap_ge = builder.push_step(L0Rule::MulNonNeg(q_nn, assump_step));
+
+                    let mut leaf_index_map = index_map.clone();
+                    for extra in problem.assumptions.len()..leaf_prob.assumptions.len() {
+                        leaf_index_map.push(extra);
+                    }
+                    let remapped = remap_cert_assumptions(leaf_cert, &leaf_index_map);
+                    let offset = builder.steps.len();
+                    for rule in &remapped.steps {
+                        builder.push_step(shift_rule(rule, offset));
+                    }
+                    for (g_expr, g_step) in &remapped.denom_guards {
+                        builder.denom_guards.push((g_expr.clone(), g_step + offset));
+                    }
+                    let hom_concl = remapped.conclusion + offset;
+
+                    let scaled_hom = builder.push_step(L0Rule::MulNonNeg(orig_den_pos, hom_concl));
+                    let sum_step = builder.push_step(L0Rule::AddNonNeg(scaled_hom, gap_ge));
+                    let target_prod = hom_den.mul(&orig_diff, limits).ok()?;
+                    let aligned = builder.push_step(L0Rule::PolyIdentity {
+                        target: target_prod.to_expr(),
+                        base: Some(sum_step),
+                        ideal_terms: vec![],
+                    });
+                    let concl = builder.push_step(L0Rule::DivPosFactor {
+                        product_step: aligned,
+                        pos_factor_step: hom_den_pos,
+                        quotient: orig_diff.to_expr(),
+                    });
+                    let cert = builder.finish(concl);
+                    if verify_proof(leaf_prob, &cert, limits).is_ok() {
+                        return Some(cert);
+                    }
+                    None
+                })
+            {
+                return Some(cert);
+            }
+        }
+    }
+    None
+}
+
+/// Factor a homogeneous denominator polynomial `p` in `<= 3` variables by extracting monomial
+/// factors and `(v_i + v_j)` linear factors so expression-level homogenization exposes shared
+/// cyclic factors like `(a + b) * (a + c)` for LCM clearing!
+fn factor_homog_denom_expr(p: &Poly, vars: &[String], limits: PolyLimits) -> Expr {
+    if p.degree() < 2 || vars.len() > 3 {
+        return p.to_expr();
+    }
+    let mut rem = p.clone();
+    let mut factors: Vec<Expr> = Vec::new();
+    for v in vars {
+        let vp = Poly::var(v);
+        while rem.degree() >= 2
+            && let Some(q) = exact_poly_div(&rem, &vp, limits)
+        {
+            factors.push(Expr::Var(v.clone()));
+            rem = q;
+        }
+    }
+    for i in 0..vars.len() {
+        for j in (i + 1)..vars.len() {
+            if let Ok(sum_p) = Poly::var(&vars[i]).add(&Poly::var(&vars[j]), limits) {
+                while rem.degree() >= 2
+                    && let Some(q) = exact_poly_div(&rem, &sum_p, limits)
+                {
+                    factors.push(Expr::mk_add(
+                        Expr::Var(vars[i].clone()),
+                        Expr::Var(vars[j].clone()),
+                    ));
+                    rem = q;
+                }
+            }
+        }
+    }
+    if factors.is_empty() {
+        return p.to_expr();
+    }
+    if rem != Poly::one() {
+        factors.push(rem.to_expr());
+    }
+    factors
+        .into_iter()
+        .reduce(Expr::mk_mul)
+        .unwrap_or_else(|| p.to_expr())
+}
+
+/// Homogenize a polynomial `p` by multiplying lower-degree monomials by `(P_high / P_low)^k`
+/// where `deg(P_high) - deg(P_low) = delta > 0`.
+/// Returns `Some(expr)` when every monomial's degree deficit is a multiple of `delta`.
+fn homogenize_poly_with_pair(
+    p: &Poly,
+    p_high: &Poly,
+    p_low: &Poly,
+    delta: u32,
+    vars: &[String],
+    factor_denom: bool,
+    limits: PolyLimits,
+) -> Option<Expr> {
+    if p.is_zero() || p.is_homogeneous().is_some() {
+        return Some(if factor_denom {
+            factor_homog_denom_expr(p, vars, limits)
+        } else {
+            p.to_expr()
         });
-        let cert = builder.finish(concl);
-        if verify_proof(leaf_prob, &cert, limits).is_ok() {
+    }
+    let max_d = p.degree();
+    let mut max_steps = 0u32;
+    for m in p.terms().keys() {
+        let diff = max_d - m.degree();
+        if !diff.is_multiple_of(delta) {
+            return None;
+        }
+        max_steps = max_steps.max(diff / delta);
+    }
+    if max_steps == 0 || max_steps > 3 {
+        return None;
+    }
+    // Multiply `p` by `P_low^max_steps`, replacing each term `c*m` with
+    // `c * m * P_high^steps * P_low^(max_steps - steps)` so the numerator is a pure homogeneous Poly!
+    let mut num_poly = Poly::zero();
+    for (m, c) in p.terms() {
+        let steps = (max_d - m.degree()) / delta;
+        let mut term = Poly::constant(c.clone());
+        for (v, &e) in m.powers() {
+            term = term.mul(&Poly::var(v).pow(e, limits).ok()?, limits).ok()?;
+        }
+        if steps > 0 {
+            term = term.mul(&p_high.pow(steps, limits).ok()?, limits).ok()?;
+        }
+        let low_pow = max_steps - steps;
+        if low_pow > 0 {
+            term = term.mul(&p_low.pow(low_pow, limits).ok()?, limits).ok()?;
+        }
+        num_poly = num_poly.add(&term, limits).ok()?;
+    }
+    let den_poly = p_low.pow(max_steps, limits).ok()?;
+    let num_expr = if factor_denom {
+        factor_homog_denom_expr(&num_poly, vars, limits)
+    } else {
+        num_poly.to_expr()
+    };
+    if let Some(c_den) = den_poly.as_constant() {
+        if c_den.is_one() {
+            Some(num_expr)
+        } else {
+            Some(Expr::mk_div(num_expr, Expr::Num(c_den)))
+        }
+    } else {
+        Some(Expr::mk_div(num_expr, den_poly.to_expr()))
+    }
+}
+
+/// Recursively homogenize an inhomogeneous rational expression AST using `P_high = P_low`
+/// (`deg(P_high) - deg(P_low) = delta > 0`).
+fn homogenize_expr_with_pair(
+    e: &Expr,
+    p_high: &Poly,
+    p_low: &Poly,
+    delta: u32,
+    vars: &[String],
+    is_denom: bool,
+    limits: PolyLimits,
+) -> Option<Expr> {
+    if e.denominators().is_empty()
+        && let Ok(p) = Poly::from_expr(e, limits)
+    {
+        return homogenize_poly_with_pair(&p, p_high, p_low, delta, vars, is_denom, limits);
+    }
+    match e {
+        Expr::Add(a, b) => {
+            let ha = homogenize_expr_with_pair(a, p_high, p_low, delta, vars, false, limits)?;
+            let hb = homogenize_expr_with_pair(b, p_high, p_low, delta, vars, false, limits)?;
+            let da = homog_degree(&ha, limits)?;
+            let db = homog_degree(&hb, limits)?;
+            if da == db {
+                Some(Expr::mk_add(ha, hb))
+            } else {
+                let diff = (da - db).abs();
+                if diff % (delta as i32) != 0 {
+                    return None;
+                }
+                let m = (diff / (delta as i32)) as u32;
+                if m > 2 {
+                    return None;
+                }
+                let ratio = Expr::mk_pow(
+                    Expr::mk_div(p_high.to_expr(), p_low.to_expr()),
+                    Expr::int(m as i64),
+                );
+                if da < db {
+                    Some(Expr::mk_add(Expr::mk_mul(ha, ratio), hb))
+                } else {
+                    Some(Expr::mk_add(ha, Expr::mk_mul(hb, ratio)))
+                }
+            }
+        }
+        Expr::Sub(a, b) => {
+            let ha = homogenize_expr_with_pair(a, p_high, p_low, delta, vars, false, limits)?;
+            let hb = homogenize_expr_with_pair(b, p_high, p_low, delta, vars, false, limits)?;
+            let da = homog_degree(&ha, limits)?;
+            let db = homog_degree(&hb, limits)?;
+            if da == db {
+                Some(Expr::mk_sub(ha, hb))
+            } else {
+                let diff = (da - db).abs();
+                if diff % (delta as i32) != 0 {
+                    return None;
+                }
+                let m = (diff / (delta as i32)) as u32;
+                if m > 2 {
+                    return None;
+                }
+                let ratio = Expr::mk_pow(
+                    Expr::mk_div(p_high.to_expr(), p_low.to_expr()),
+                    Expr::int(m as i64),
+                );
+                if da < db {
+                    Some(Expr::mk_sub(Expr::mk_mul(ha, ratio), hb))
+                } else {
+                    Some(Expr::mk_sub(ha, Expr::mk_mul(hb, ratio)))
+                }
+            }
+        }
+        Expr::Neg(a) => Some(Expr::mk_neg(homogenize_expr_with_pair(
+            a, p_high, p_low, delta, vars, is_denom, limits,
+        )?)),
+        Expr::Mul(a, b) => Some(Expr::mk_mul(
+            homogenize_expr_with_pair(a, p_high, p_low, delta, vars, is_denom, limits)?,
+            homogenize_expr_with_pair(b, p_high, p_low, delta, vars, is_denom, limits)?,
+        )),
+        Expr::Div(a, b) => Some(Expr::mk_div(
+            homogenize_expr_with_pair(a, p_high, p_low, delta, vars, false, limits)?,
+            homogenize_expr_with_pair(b, p_high, p_low, delta, vars, true, limits)?,
+        )),
+        Expr::Pow(base, exp) => Some(Expr::mk_pow(
+            homogenize_expr_with_pair(base, p_high, p_low, delta, vars, is_denom, limits)?,
+            exp.as_ref().clone(),
+        )),
+        _ => None,
+    }
+}
+
+/// Expression-level equality-constraint homogenization:
+/// Given ANY equality assumption clearing to `P_high = P_low` with both nonzero homogeneous and
+/// `deg(P_high) - deg(P_low) = delta in 1..=4` (e.g. `a+b+c = 1`, `a+b+c = 3`, `ab+bc+ca = 1`,
+/// `a^2+b^2+c^2 = 3`, `abc = 1`, `a^3+b^3+c^3+abc = 4`, `a+b+c = abc`, `1/a+1/b+1/c = 1`),
+/// homogenizes EVERY inhomogeneous sub-expression in the goal (factoring 3-var denominators like
+/// `a^2 + ab + ac + bc -> (a+b)*(a+c)`), proves the homogeneous goal without `HomogUnit`, and
+/// links back in pure L0 via `PolyIdentity` + `DivPosFactor`.
+pub fn prove_via_expr_eq_homog(
+    problem: &Problem,
+    strategy: &dyn Strategy,
+    config: &ProverConfig,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    if !matches!(
+        problem.goal.op,
+        RelOp::Ge | RelOp::Le | RelOp::Gt | RelOp::Lt
+    ) {
+        return None;
+    }
+    if problem.goal.lhs.has_radicals()
+        || problem.goal.rhs.has_radicals()
+        || problem.goal.lhs.has_transcendental()
+        || problem.goal.rhs.has_transcendental()
+    {
+        return None;
+    }
+    // Skip if BOTH sides are already homogeneous of the SAME degree (`drop_unused_constraints` handles that).
+    if let (Some(dl), Some(dr)) = (
+        homog_degree(&problem.goal.lhs, limits),
+        homog_degree(&problem.goal.rhs, limits),
+    ) && dl == dr
+    {
+        return None;
+    }
+
+    let mut eq_cands: Vec<(usize, Poly, Poly, u32, Poly)> = Vec::new();
+    for (idx, a) in problem.assumptions.iter().enumerate() {
+        if a.op != RelOp::Eq || a.lhs.has_radicals() || a.rhs.has_radicals() {
+            continue;
+        }
+        let (Ok((nl, dla)), Ok((nr, dra))) = (
+            Poly::rational_from_expr(&a.lhs, limits),
+            Poly::rational_from_expr(&a.rhs, limits),
+        ) else {
+            continue;
+        };
+        let (Ok(p1), Ok(p2)) = (nl.mul(&dra, limits), nr.mul(&dla, limits)) else {
+            continue;
+        };
+        let Ok(eq_poly) = p1.sub(&p2, limits) else {
+            continue;
+        };
+        if p1.is_zero() || p2.is_zero() {
+            // Also detect `S - K = 0` when RHS was `0` (e.g. `a + b + c - 3 = 0`).
+            let const_c = eq_poly
+                .terms()
+                .get(&expr::Monomial::one())
+                .cloned()
+                .unwrap_or_else(BigRational::zero);
+            if !const_c.is_zero() {
+                let (norm, k_val) = if const_c.is_negative() {
+                    (eq_poly.clone(), -const_c)
+                } else {
+                    (eq_poly.neg(), const_c)
+                };
+                if let Ok(s_poly) = norm.add(&Poly::constant(k_val.clone()), limits)
+                    && let Some(d) = s_poly.is_homogeneous()
+                    && (1..=4).contains(&d)
+                {
+                    eq_cands.push((idx, s_poly, Poly::constant(k_val), d, eq_poly));
+                }
+            }
+            continue;
+        }
+        if let (Some(d1), Some(d2)) = (p1.is_homogeneous(), p2.is_homogeneous())
+            && d1 != d2
+        {
+            let (ph, pl, delta) = if d1 > d2 {
+                (p1, p2, d1 - d2)
+            } else {
+                (p2, p1, d2 - d1)
+            };
+            if (1..=4).contains(&delta) {
+                eq_cands.push((idx, ph, pl, delta, eq_poly));
+            }
+        }
+    }
+    if eq_cands.is_empty() {
+        return None;
+    }
+
+    let mut keep_assums = Vec::new();
+    let mut index_map = Vec::new();
+    for (idx, a) in problem.assumptions.iter().enumerate() {
+        if is_simple_var_sign(a, &problem.variables) {
+            keep_assums.push(a.clone());
+            index_map.push(idx);
+        }
+    }
+
+    let (nl, dl_g) = Poly::rational_from_expr(&problem.goal.lhs, limits).ok()?;
+    let (nr, dr_g) = Poly::rational_from_expr(&problem.goal.rhs, limits).ok()?;
+    let orig_den = dl_g.mul(&dr_g, limits).ok()?;
+    let is_strict = matches!(problem.goal.op, RelOp::Gt | RelOp::Lt);
+    let orig_diff = match problem.goal.op {
+        RelOp::Ge | RelOp::Gt => nl
+            .mul(&dr_g, limits)
+            .ok()?
+            .sub(&nr.mul(&dl_g, limits).ok()?, limits)
+            .ok()?,
+        RelOp::Le | RelOp::Lt => nr
+            .mul(&dl_g, limits)
+            .ok()?
+            .sub(&nl.mul(&dr_g, limits).ok()?, limits)
+            .ok()?,
+        _ => return None,
+    };
+
+    for (assump_idx, p_high, p_low, delta, eq_poly) in eq_cands {
+        if crate::search::deadline_exceeded() {
+            return None;
+        }
+        let Some(mut hom_l) = homogenize_expr_with_pair(
+            &problem.goal.lhs,
+            &p_high,
+            &p_low,
+            delta,
+            &problem.variables,
+            false,
+            limits,
+        ) else {
+            continue;
+        };
+        let Some(mut hom_r) = homogenize_expr_with_pair(
+            &problem.goal.rhs,
+            &p_high,
+            &p_low,
+            delta,
+            &problem.variables,
+            false,
+            limits,
+        ) else {
+            continue;
+        };
+        let (Some(dl), Some(dr)) = (homog_degree(&hom_l, limits), homog_degree(&hom_r, limits))
+        else {
+            continue;
+        };
+        if dl != dr {
+            let diff = (dl - dr).abs();
+            if diff % (delta as i32) != 0 {
+                continue;
+            }
+            let m = (diff / (delta as i32)) as u32;
+            if m == 0 || m > 3 {
+                continue;
+            }
+            let ratio_up = Expr::mk_pow(
+                Expr::mk_div(p_high.to_expr(), p_low.to_expr()),
+                Expr::int(m as i64),
+            );
+            if dl < dr {
+                hom_l = Expr::mk_mul(hom_l, ratio_up);
+            } else {
+                hom_r = Expr::mk_mul(hom_r, ratio_up);
+            }
+        }
+        if hom_l == problem.goal.lhs && hom_r == problem.goal.rhs {
+            continue;
+        }
+
+        let homog_prob = Problem {
+            variables: problem.variables.clone(),
+            assumptions: keep_assums.clone(),
+            goal: Relation {
+                lhs: hom_l.clone(),
+                op: problem.goal.op,
+                rhs: hom_r.clone(),
+            },
+        };
+        if find_counterexample(&homog_prob, 256).is_some() {
+            continue;
+        }
+
+        let Some((nhl, dhl)) = Poly::rational_from_expr(&hom_l, limits).ok() else {
+            continue;
+        };
+        let Some((nhr, dhr)) = Poly::rational_from_expr(&hom_r, limits).ok() else {
+            continue;
+        };
+        let Some(hom_den) = dhl.mul(&dhr, limits).ok() else {
+            continue;
+        };
+        let Some(hom_diff) = (match problem.goal.op {
+            RelOp::Ge | RelOp::Gt => nhl.mul(&dhr, limits).ok().and_then(|a| {
+                nhr.mul(&dhl, limits)
+                    .ok()
+                    .and_then(|b| a.sub(&b, limits).ok())
+            }),
+            RelOp::Le | RelOp::Lt => nhr.mul(&dhl, limits).ok().and_then(|a| {
+                nhl.mul(&dhr, limits)
+                    .ok()
+                    .and_then(|b| a.sub(&b, limits).ok())
+            }),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let Some(target_prod) = hom_den.mul(&orig_diff, limits).ok() else {
+            continue;
+        };
+        let Some(scaled_hom_poly) = orig_den.mul(&hom_diff, limits).ok() else {
+            continue;
+        };
+        let Some(gap) = target_prod.sub(&scaled_hom_poly, limits).ok() else {
+            continue;
+        };
+        let Some(h_ideal) = exact_poly_div(&gap, &eq_poly, limits) else {
+            continue;
+        };
+
+        let Some(homog_cert) = solve_homog_no_unit(&homog_prob, strategy, config, limits) else {
+            continue;
+        };
+
+        if let Some(cert) =
+            lift_case_split_cert(problem, &homog_cert, limits, &|leaf_prob, leaf_cert| {
+                let mut builder = CertBuilder::new(limits);
+                builder.seed_assumptions(leaf_prob);
+                let mut budget = 8usize;
+                let mut guard_helper = |obligation: &proof::DomainObligation| {
+                    prove_domain_obligation(obligation, &mut budget, limits)
+                };
+                if !builder.guard_all_denominators_with(
+                    leaf_prob,
+                    &leaf_prob.goal.lhs,
+                    &mut guard_helper,
+                ) || !builder.guard_all_denominators_with(
+                    leaf_prob,
+                    &leaf_prob.goal.rhs,
+                    &mut guard_helper,
+                ) {
+                    return None;
+                }
+                let eq_step = builder.push_step(L0Rule::Assume(assump_idx));
+                let orig_den_pos = builder.prove_pos(&orig_den.to_expr())?;
+                let hom_den_pos = builder.prove_pos(&hom_den.to_expr()).or_else(|| {
+                    let ob = proof::DomainObligation {
+                        problem: Problem {
+                            variables: leaf_prob.variables.clone(),
+                            assumptions: leaf_prob.assumptions.clone(),
+                            goal: Relation {
+                                lhs: hom_den.to_expr(),
+                                op: RelOp::Gt,
+                                rhs: Expr::int(0),
+                            },
+                        },
+                        required_sign: proof::Sign::Positive,
+                    };
+                    let c = prove_domain_obligation(&ob, &mut budget, limits)?;
+                    builder.import_domain_cert(&ob, &c)
+                })?;
+
+                let mut leaf_index_map = index_map.clone();
+                for extra in problem.assumptions.len()..leaf_prob.assumptions.len() {
+                    leaf_index_map.push(extra);
+                }
+                let remapped = remap_cert_assumptions(leaf_cert, &leaf_index_map);
+                let offset = builder.steps.len();
+                for rule in &remapped.steps {
+                    builder.push_step(shift_rule(rule, offset));
+                }
+                for (g_expr, g_step) in &remapped.denom_guards {
+                    builder.denom_guards.push((g_expr.clone(), g_step + offset));
+                }
+                let hom_concl = remapped.conclusion + offset;
+
+                let scaled_hom = if is_strict {
+                    builder.push_step(L0Rule::MulPos(orig_den_pos, hom_concl))
+                } else {
+                    builder.push_step(L0Rule::MulNonNeg(orig_den_pos, hom_concl))
+                };
+                let prod_step = builder.push_step(L0Rule::PolyIdentity {
+                    target: target_prod.to_expr(),
+                    base: Some(scaled_hom),
+                    ideal_terms: vec![(h_ideal.to_expr(), eq_step)],
+                });
+                let concl = builder.push_step(L0Rule::DivPosFactor {
+                    product_step: prod_step,
+                    pos_factor_step: hom_den_pos,
+                    quotient: orig_diff.to_expr(),
+                });
+                let cert = builder.finish(concl);
+                if verify_proof(leaf_prob, &cert, limits).is_ok() {
+                    return Some(cert);
+                }
+                None
+            })
+        {
             return Some(cert);
         }
-        None
+    }
+    None
+}
+
+/// Linear equality elimination for 2- and 3-variable constrained polynomial/rational inequalities
+/// (e.g. `x + y = k`, `a + b + c = k` where eliminating one variable drops dimension to 1 or 2).
+pub fn prove_via_linear_eq_elim(
+    problem: &Problem,
+    strategy: &dyn Strategy,
+    config: &ProverConfig,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    if !(2..=3).contains(&problem.variables.len()) {
+        return None;
+    }
+    if !matches!(
+        problem.goal.op,
+        RelOp::Ge | RelOp::Le | RelOp::Gt | RelOp::Lt
+    ) {
+        return None;
+    }
+    if problem.goal.lhs.has_radicals()
+        || problem.goal.rhs.has_radicals()
+        || problem.goal.lhs.has_transcendental()
+        || problem.goal.rhs.has_transcendental()
+    {
+        return None;
+    }
+
+    // Find a linear equality assumption `c_k * v_k + rest = 0` (`deg == 1`, `num_terms >= 2`).
+    let mut found: Option<(usize, String, Expr, Poly)> = None;
+    for (idx, a) in problem.assumptions.iter().enumerate() {
+        if a.op != RelOp::Eq
+            || a.lhs.has_radicals()
+            || a.rhs.has_radicals()
+            || !a.lhs.denominators().is_empty()
+            || !a.rhs.denominators().is_empty()
+        {
+            continue;
+        }
+        let (Ok(pl), Ok(pr)) = (
+            Poly::from_expr(&a.lhs, limits),
+            Poly::from_expr(&a.rhs, limits),
+        ) else {
+            continue;
+        };
+        let Ok(eq_p) = pl.sub(&pr, limits) else {
+            continue;
+        };
+        if eq_p.degree() != 1 || eq_p.num_terms() < 2 {
+            continue;
+        }
+        // Pick the last variable appearing in `eq_p`.
+        for v in problem.variables.iter().rev() {
+            if let Some(cv) = eq_p.terms().get(&expr::Monomial::var(v))
+                && !cv.is_zero()
+            {
+                let rest = eq_p.sub(&Poly::var(v).scale(cv), limits).ok()?;
+                let replacement = rest.scale(&(-cv.recip())).to_expr();
+                found = Some((idx, v.clone(), replacement, eq_p));
+                break;
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    let (eq_idx, elim_var, repl_expr, eq_poly) = found?;
+    let mut sub = BTreeMap::new();
+    sub.insert(elim_var.clone(), repl_expr);
+
+    let rem_vars: Vec<String> = problem
+        .variables
+        .iter()
+        .filter(|v| *v != &elim_var)
+        .cloned()
+        .collect();
+    if rem_vars.is_empty() {
+        return None;
+    }
+
+    let mut sub_assumps: Vec<Relation> = Vec::new();
+    let mut assum_orig_idx: Vec<usize> = Vec::new();
+    for (idx, a) in problem.assumptions.iter().enumerate() {
+        if idx == eq_idx || a.lhs.has_radicals() || a.rhs.has_radicals() {
+            continue;
+        }
+        sub_assumps.push(Relation {
+            lhs: a.lhs.substitute(&sub),
+            op: a.op,
+            rhs: a.rhs.substitute(&sub),
+        });
+        assum_orig_idx.push(idx);
+    }
+    let sub_goal = Relation {
+        lhs: problem.goal.lhs.substitute(&sub),
+        op: problem.goal.op,
+        rhs: problem.goal.rhs.substitute(&sub),
+    };
+    let sub_prob = Problem {
+        variables: rem_vars,
+        assumptions: sub_assumps,
+        goal: sub_goal.clone(),
+    };
+
+    let sub_cert = crate::sos::prove_inequality_sos_no_homog(
+        &sub_prob,
+        config.max_multiplier_degree,
+        config.max_sos_degree,
+        config.max_sos_vars,
+        limits,
+    )?;
+    if !sub_cert.radical_lifts.is_empty()
+        || sub_cert.homogenization.is_some()
+        || sub_cert.case_split.is_some()
+    {
+        return None;
+    }
+
+    // Link back in pure L0: replay every assumption of `sub_prob` modulo `eq_poly = 0`!
+    let mut builder = CertBuilder::new(limits);
+    builder.seed_assumptions(problem);
+    let mut budget = 8usize;
+    let mut guard_helper = |obligation: &proof::DomainObligation| {
+        prove_domain_obligation(obligation, &mut budget, limits)
+    };
+    if !builder.guard_all_denominators_with(problem, &problem.goal.lhs, &mut guard_helper)
+        || !builder.guard_all_denominators_with(problem, &problem.goal.rhs, &mut guard_helper)
+    {
+        return None;
+    }
+    let eq_step = builder.push_step(L0Rule::Assume(eq_idx));
+
+    // Precompute replacement step for each assumption index `j` of `sub_prob`.
+    let mut mapped_assump_steps: Vec<Option<usize>> =
+        Vec::with_capacity(sub_prob.assumptions.len());
+    for (j, sa) in sub_prob.assumptions.iter().enumerate() {
+        let orig_i = assum_orig_idx[j];
+        let oa = &problem.assumptions[orig_i];
+        if !oa.lhs.denominators().is_empty()
+            || !oa.rhs.denominators().is_empty()
+            || !sa.lhs.denominators().is_empty()
+            || !sa.rhs.denominators().is_empty()
+        {
+            mapped_assump_steps.push(None);
+            continue;
+        }
+        let (Ok(ol), Ok(or), Ok(sl), Ok(sr)) = (
+            Poly::from_expr(&oa.lhs, limits),
+            Poly::from_expr(&oa.rhs, limits),
+            Poly::from_expr(&sa.lhs, limits),
+            Poly::from_expr(&sa.rhs, limits),
+        ) else {
+            mapped_assump_steps.push(None);
+            continue;
+        };
+        let (od, sd) = match oa.op {
+            RelOp::Le | RelOp::Lt => (or.sub(&ol, limits).ok()?, sr.sub(&sl, limits).ok()?),
+            _ => (ol.sub(&or, limits).ok()?, sl.sub(&sr, limits).ok()?),
+        };
+        let diff = sd.sub(&od, limits).ok()?;
+        if let Some(q) = exact_poly_div(&diff, &eq_poly, limits) {
+            let base = builder.push_step(L0Rule::Assume(orig_i));
+            let s = builder.push_step(L0Rule::PolyIdentity {
+                target: sd.to_expr(),
+                base: Some(base),
+                ideal_terms: vec![(q.to_expr(), eq_step)],
+            });
+            mapped_assump_steps.push(Some(s));
+        } else {
+            mapped_assump_steps.push(None);
+        }
+    }
+
+    // Splice `sub_cert`, redirecting `Assume(j)` to `mapped_assump_steps[j]`.
+    let offset = builder.steps.len();
+    for rule in &sub_cert.steps {
+        let mapped = match rule {
+            L0Rule::Assume(j) => {
+                let target_step = (*mapped_assump_steps.get(*j)?)?;
+                let sa = &sub_prob.assumptions[*j];
+                let (sl, sr) = (
+                    Poly::from_expr(&sa.lhs, limits).ok()?,
+                    Poly::from_expr(&sa.rhs, limits).ok()?,
+                );
+                let sd = match sa.op {
+                    RelOp::Le | RelOp::Lt => sr.sub(&sl, limits).ok()?,
+                    _ => sl.sub(&sr, limits).ok()?,
+                };
+                L0Rule::PolyIdentity {
+                    target: sd.to_expr(),
+                    base: Some(target_step),
+                    ideal_terms: vec![],
+                }
+            }
+            other => shift_rule(other, offset),
+        };
+        builder.push_step(mapped);
+    }
+    let sub_concl = sub_cert.conclusion + offset;
+
+    // Link `sub_goal` polynomial to `problem.goal` polynomial modulo `eq_poly = 0`!
+    let (nl, dl) = Poly::rational_from_expr(&problem.goal.lhs, limits).ok()?;
+    let (nr, dr) = Poly::rational_from_expr(&problem.goal.rhs, limits).ok()?;
+    let orig_den = dl.mul(&dr, limits).ok()?;
+    let orig_diff = match problem.goal.op {
+        RelOp::Ge | RelOp::Gt => nl
+            .mul(&dr, limits)
+            .ok()?
+            .sub(&nr.mul(&dl, limits).ok()?, limits)
+            .ok()?,
+        RelOp::Le | RelOp::Lt => nr
+            .mul(&dl, limits)
+            .ok()?
+            .sub(&nl.mul(&dr, limits).ok()?, limits)
+            .ok()?,
+        _ => return None,
+    };
+    let (snl, sdl) = Poly::rational_from_expr(&sub_goal.lhs, limits).ok()?;
+    let (snr, sdr) = Poly::rational_from_expr(&sub_goal.rhs, limits).ok()?;
+    let sub_den = sdl.mul(&sdr, limits).ok()?;
+    let sub_diff = match sub_goal.op {
+        RelOp::Ge | RelOp::Gt => snl
+            .mul(&sdr, limits)
+            .ok()?
+            .sub(&snr.mul(&sdl, limits).ok()?, limits)
+            .ok()?,
+        RelOp::Le | RelOp::Lt => snr
+            .mul(&sdl, limits)
+            .ok()?
+            .sub(&snl.mul(&sdr, limits).ok()?, limits)
+            .ok()?,
+        _ => return None,
+    };
+    let target_prod = sub_den.mul(&orig_diff, limits).ok()?;
+    let scaled_sub_poly = orig_den.mul(&sub_diff, limits).ok()?;
+    let gap = target_prod.sub(&scaled_sub_poly, limits).ok()?;
+    let h_ideal = exact_poly_div(&gap, &eq_poly, limits)?;
+    let orig_den_pos = builder.prove_pos(&orig_den.to_expr())?;
+    let sub_den_pos = builder.prove_pos(&sub_den.to_expr()).or_else(|| {
+        let ob = proof::DomainObligation {
+            problem: Problem {
+                variables: problem.variables.clone(),
+                assumptions: problem.assumptions.clone(),
+                goal: Relation {
+                    lhs: sub_den.to_expr(),
+                    op: RelOp::Gt,
+                    rhs: Expr::int(0),
+                },
+            },
+            required_sign: proof::Sign::Positive,
+        };
+        let c = prove_domain_obligation(&ob, &mut budget, limits)?;
+        builder.import_domain_cert(&ob, &c)
+    })?;
+    let is_strict = matches!(problem.goal.op, RelOp::Gt | RelOp::Lt);
+    let scaled_sub = if is_strict {
+        builder.push_step(L0Rule::MulPos(orig_den_pos, sub_concl))
+    } else {
+        builder.push_step(L0Rule::MulNonNeg(orig_den_pos, sub_concl))
+    };
+    let prod_step = builder.push_step(L0Rule::PolyIdentity {
+        target: target_prod.to_expr(),
+        base: Some(scaled_sub),
+        ideal_terms: vec![(h_ideal.to_expr(), eq_step)],
     });
-    let _ = ge_on_lhs;
-    cert_opt
+    let concl = builder.push_step(L0Rule::DivPosFactor {
+        product_step: prod_step,
+        pos_factor_step: sub_den_pos,
+        quotient: orig_diff.to_expr(),
+    });
+    let cert = builder.finish(concl);
+    if verify_proof(problem, &cert, limits).is_ok() {
+        return Some(cert);
+    }
+    let _ = strategy;
+    None
 }
 
 /// Rational Equality-Constraint Homogenization:
@@ -609,6 +1585,8 @@ fn solve_homog_no_unit(
     config: &ProverConfig,
     limits: PolyLimits,
 ) -> Option<ProofCert> {
+    let _sub_guard =
+        crate::search::DeadlineGuard::enter_duration(std::time::Duration::from_secs(4));
     if let Some(c) = crate::sos::prove_inequality_sos_no_homog(
         homog_prob,
         config.max_multiplier_degree,

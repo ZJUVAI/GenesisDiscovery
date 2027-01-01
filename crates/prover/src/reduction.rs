@@ -132,6 +132,12 @@ pub fn prove_reduced(p: &Problem, cfg: &ProverConfig, lim: PolyLimits) -> Option
     if matches!(g.op, RelOp::Lt | RelOp::Le) ^ (negative == Some(true)) {
         target = target.neg()
     }
+    let raw_target = target.clone();
+    let (target, stripped_pos) = if matches!(g.op, RelOp::Ge | RelOp::Gt | RelOp::Le | RelOp::Lt) {
+        sos::strip_lcm_excess_factor(&mut b, &l, &r, &d, &e, &target, lim)
+    } else {
+        (target, None)
+    };
     if target.num_terms() > 256 {
         return None;
     }
@@ -182,11 +188,23 @@ pub fn prove_reduced(p: &Problem, cfg: &ProverConfig, lim: PolyLimits) -> Option
             Some(sum?)
         }
     };
-    let id = b.push_step(L0Rule::PolyIdentity {
+    let mut id = b.push_step(L0Rule::PolyIdentity {
         target: target.to_expr(),
         base,
         ideal_terms: terms,
     });
+    if let Some(pos_s) = stripped_pos {
+        let mul_s = if strict {
+            b.push_step(L0Rule::MulPos(id, pos_s))
+        } else {
+            b.push_step(L0Rule::MulNonNeg(id, pos_s))
+        };
+        id = b.push_step(L0Rule::PolyIdentity {
+            target: raw_target.to_expr(),
+            base: Some(mul_s),
+            ideal_terms: vec![],
+        });
+    }
     let cert = b.finish(id);
     p.check_proof(&cert, lim).ok()?;
     Some(cert)

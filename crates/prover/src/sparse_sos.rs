@@ -15,7 +15,7 @@
 
 use crate::sos::{
     WeightBlock, emit_sos_steps, extract_exact_rational_sos, gen_monomials,
-    prove_domain_obligation, rational_ldlt, solve_sdp, solve_weighted_sos,
+    prove_domain_obligation, rational_ldlt, solve_sdp, solve_weighted_sos, strip_lcm_excess_factor,
 };
 use clarabel::solver::SupportedConeT;
 use expr::{Monomial, Poly, PolyLimits, RelOp};
@@ -31,12 +31,62 @@ const MAX_CLIQUE_VARS: usize = 5;
 const MAX_BASIS_PER_BLOCK: usize = 128;
 const MAX_TOTAL_GRAM_ENTRIES: usize = 50_000;
 
+/// Lowered polynomial target with optional LCM-stripped positive denominator factor.
+pub(crate) struct LoweredPolyTarget {
+    pub(crate) builder: CertBuilder,
+    pub(crate) target: Poly,
+    pub(crate) raw_target: Poly,
+    pub(crate) stripped_pos: Option<usize>,
+    pub(crate) all_vars: Vec<String>,
+    pub(crate) is_strict: bool,
+}
+
+fn wrap_stripped_concl(
+    builder: &mut CertBuilder,
+    concl: usize,
+    raw_target: &Poly,
+    stripped_pos: Option<usize>,
+    is_strict: bool,
+) -> usize {
+    let Some(pos_s) = stripped_pos else {
+        return concl;
+    };
+    let mul_s = if is_strict {
+        builder.push_step(L0Rule::MulPos(concl, pos_s))
+    } else {
+        builder.push_step(L0Rule::MulNonNeg(concl, pos_s))
+    };
+    builder.push_step(L0Rule::PolyIdentity {
+        target: raw_target.to_expr(),
+        base: Some(mul_s),
+        ideal_terms: vec![],
+    })
+}
+
 /// Lower a real inequality problem to its cleared polynomial target and seeded `CertBuilder`
 /// without homogenization, using depth-1 domain guard escalation.
 pub(crate) fn lower_poly_target(
     problem: &Problem,
     limits: PolyLimits,
 ) -> Option<(CertBuilder, Poly, Vec<String>, bool)> {
+    let lowered = lower_poly_target_raw(problem, limits, false)?;
+    Some((
+        lowered.builder,
+        lowered.target,
+        lowered.all_vars,
+        lowered.is_strict,
+    ))
+}
+
+fn lower_poly_target_lcm(problem: &Problem, limits: PolyLimits) -> Option<LoweredPolyTarget> {
+    lower_poly_target_raw(problem, limits, true)
+}
+
+fn lower_poly_target_raw(
+    problem: &Problem,
+    limits: PolyLimits,
+    use_lcm: bool,
+) -> Option<LoweredPolyTarget> {
     if !matches!(
         problem.goal.op,
         RelOp::Ge | RelOp::Gt | RelOp::Le | RelOp::Lt
@@ -77,13 +127,33 @@ pub(crate) fn lower_poly_target(
         .ok()?
         .sub(&n2.mul(&d1, limits).ok()?, limits)
         .ok()?;
-    let target = if matches!(problem.goal.op, RelOp::Le | RelOp::Lt) ^ neg_denom {
+    let raw_target = if matches!(problem.goal.op, RelOp::Le | RelOp::Lt) ^ neg_denom {
         raw_diff.neg()
     } else {
         raw_diff
     };
+    let (target, stripped_pos) = if use_lcm {
+        strip_lcm_excess_factor(
+            &mut builder,
+            &lifted_lhs,
+            &lifted_rhs,
+            &d1,
+            &d2,
+            &raw_target,
+            limits,
+        )
+    } else {
+        (raw_target.clone(), None)
+    };
     let is_strict = matches!(problem.goal.op, RelOp::Gt | RelOp::Lt);
-    Some((builder, target, all_vars, is_strict))
+    Some(LoweredPolyTarget {
+        builder,
+        target,
+        raw_target,
+        stripped_pos,
+        all_vars,
+        is_strict,
+    })
 }
 
 /// Build the unique symmetric rational Gram matrix for a degree-2 polynomial over `basis = [1, x_1, ..., x_n]`.
@@ -132,7 +202,14 @@ pub(crate) fn quadratic_gram_matrix(
 
 /// Stage 5B.1a: High-variable degree-2 exact LDL^T & constrained quadratic SOS (`n <= 16`).
 pub fn prove_via_highvar_quadratic_sos(problem: &Problem, limits: PolyLimits) -> Option<ProofCert> {
-    let (mut builder, target, all_vars, is_strict) = lower_poly_target(problem, limits)?;
+    let LoweredPolyTarget {
+        mut builder,
+        target,
+        raw_target,
+        stripped_pos,
+        all_vars,
+        is_strict,
+    } = lower_poly_target_lcm(problem, limits)?;
     if target.degree() != 2 || target.is_zero() || all_vars.len() <= 6 {
         return None;
     }
@@ -160,6 +237,7 @@ pub fn prove_via_highvar_quadratic_sos(problem: &Problem, limits: PolyLimits) ->
             vec![],
             &strict_set,
         );
+        let concl = wrap_stripped_concl(&mut builder, concl, &raw_target, stripped_pos, is_strict);
         let cert = builder.finish(concl);
         if verify_proof(problem, &cert, limits).is_ok() {
             return Some(cert);
@@ -238,6 +316,7 @@ pub fn prove_via_highvar_quadratic_sos(problem: &Problem, limits: PolyLimits) ->
         eq_mults,
         &strict_steps,
     );
+    let concl = wrap_stripped_concl(&mut builder, concl, &raw_target, stripped_pos, is_strict);
     let cert = builder.finish(concl);
     if verify_proof(problem, &cert, limits).is_ok() {
         return Some(cert);
@@ -321,7 +400,14 @@ pub(crate) fn chordal_cliques(vars: &[String], polys: &[&Poly]) -> Option<Vec<Ve
 /// global affine coefficient matching in a single Clarabel SDP, then recovers exact
 /// rational LDL^T factors per block into a pure-L0 certificate.
 pub fn prove_via_chordal_sos(problem: &Problem, limits: PolyLimits) -> Option<ProofCert> {
-    let (mut builder, target, all_vars, is_strict) = lower_poly_target(problem, limits)?;
+    let LoweredPolyTarget {
+        mut builder,
+        target,
+        raw_target,
+        stripped_pos,
+        all_vars,
+        is_strict,
+    } = lower_poly_target_lcm(problem, limits)?;
     let deg = target.degree();
     if deg == 0 || deg > 6 || !deg.is_multiple_of(2) || target.is_zero() {
         return None;
@@ -413,6 +499,7 @@ pub fn prove_via_chordal_sos(problem: &Problem, limits: PolyLimits) -> Option<Pr
         eq_mults,
         &strict_steps,
     );
+    let concl = wrap_stripped_concl(&mut builder, concl, &raw_target, stripped_pos, is_strict);
     let cert = builder.finish(concl);
     if verify_proof(problem, &cert, limits).is_ok() {
         return Some(cert);
@@ -634,102 +721,128 @@ pub fn prove_via_symmetry_sos(problem: &Problem, limits: PolyLimits) -> Option<P
     if crate::search::deadline_exceeded() {
         return None;
     }
-    let (mut builder, target, all_vars, is_strict) = lower_poly_target(problem, limits)?;
+    let _sub_guard =
+        crate::search::DeadlineGuard::enter_duration(std::time::Duration::from_millis(1500));
+    let LoweredPolyTarget {
+        mut builder,
+        target,
+        raw_target,
+        stripped_pos,
+        all_vars,
+        is_strict,
+    } = lower_poly_target_lcm(problem, limits)?;
     if !builder.radical_lifts.is_empty() || is_strict || target.is_zero() {
         return None;
     }
     let deg = target.degree();
-    if deg == 0 || deg > 8 || !deg.is_multiple_of(2) {
+    let sym_max_deg = if all_vars.len() <= 3 && target.is_homogeneous().is_some() {
+        12
+    } else if all_vars.len() == 4 && target.is_homogeneous().is_some() {
+        10
+    } else {
+        8
+    };
+    let is_homog = target.is_homogeneous() == Some(deg);
+    if deg == 0 || deg > sym_max_deg {
         return None;
     }
+    // Allow odd degrees when homogeneous (via odd-degree positive-orthant weights) or when
+    // lifting to even `sos_deg = deg + 1` for compact inhomogeneous problems.
+    let sos_deg = if deg.is_multiple_of(2) || is_homog {
+        deg
+    } else if all_vars.len() <= 4 && deg < sym_max_deg {
+        deg + 1
+    } else {
+        return None;
+    };
     let group = detect_symmetry(problem, &target, &all_vars, limits);
     if group == SymGroup::None {
         return None;
     }
-    let half_deg = deg / 2;
-    let is_homog = target.is_homogeneous() == Some(deg);
-    let min_deg = if is_homog { half_deg } else { 0 };
-    let base_basis = gen_monomials(&all_vars, min_deg, half_deg);
-    if base_basis.is_empty() || base_basis.len() > MAX_BASIS_PER_BLOCK {
-        return None;
-    }
-
-    // Build symmetry-closed weight blocks: `[1]` plus complete orbits of linear nonneg assumptions.
-    let mut weights: Vec<WeightBlock> = vec![WeightBlock {
-        poly: Poly::one(),
-        step_id: None,
-        basis: base_basis.clone(),
-    }];
     let gens = group_generators(&all_vars, group);
+    let mut weights: Vec<WeightBlock> = Vec::new();
     let mut strict_steps: BTreeSet<usize> = BTreeSet::new();
 
-    if deg >= 2 {
-        let mult_half = (deg - 1) / 2;
-        let lin_basis = gen_monomials(&all_vars, 0, mult_half);
-        if !lin_basis.is_empty() && lin_basis.len() <= MAX_BASIS_PER_BLOCK {
-            // Only include linear nonneg assumptions whose entire group orbit is present in `nonneg_steps`.
-            let mut visited: BTreeSet<Poly> = BTreeSet::new();
-            for (p, _) in builder.nonneg_steps.clone() {
-                if p.degree() != 1 || visited.contains(&p) {
-                    continue;
-                }
-                let mut orbit = vec![p.clone()];
-                let mut idx = 0;
-                let mut all_present = true;
-                while idx < orbit.len() {
-                    let cur = orbit[idx].clone();
-                    idx += 1;
-                    for g in &gens {
-                        let next = permute_poly(&cur, g);
-                        if !orbit.contains(&next) {
-                            if !builder.nonneg_steps.contains_key(&next) {
-                                all_present = false;
-                                break;
-                            }
-                            orbit.push(next);
+    if !is_homog || sos_deg.is_multiple_of(2) {
+        let half_deg = sos_deg / 2;
+        let min_deg = if is_homog { half_deg } else { 0 };
+        let base_basis = gen_monomials(&all_vars, min_deg, half_deg);
+        if base_basis.is_empty() || base_basis.len() > MAX_BASIS_PER_BLOCK {
+            return None;
+        }
+        weights.push(WeightBlock {
+            poly: Poly::one(),
+            step_id: None,
+            basis: base_basis,
+        });
+    }
+
+    // Collect symmetry-closed orbits of degree-1 nonneg assumptions (needed both as linear
+    // weight blocks when `sos_deg - 1` matches parity and as generators for pairwise products).
+    let mut lin_weights: Vec<(Poly, usize)> = Vec::new();
+    if sos_deg >= 1 {
+        let mut visited: BTreeSet<Poly> = BTreeSet::new();
+        for (p, _) in builder.nonneg_steps.clone() {
+            if p.degree() != 1 || visited.contains(&p) {
+                continue;
+            }
+            let mut orbit = vec![p.clone()];
+            let mut idx = 0;
+            let mut all_present = true;
+            while idx < orbit.len() {
+                let cur = orbit[idx].clone();
+                idx += 1;
+                for g in &gens {
+                    let next = permute_poly(&cur, g);
+                    if !orbit.contains(&next) {
+                        if !builder.nonneg_steps.contains_key(&next) {
+                            all_present = false;
+                            break;
                         }
-                    }
-                    if !all_present || orbit.len() > 16 {
-                        all_present = false;
-                        break;
+                        orbit.push(next);
                     }
                 }
-                for q in &orbit {
-                    visited.insert(q.clone());
+                if !all_present || orbit.len() > 16 {
+                    all_present = false;
+                    break;
                 }
-                if all_present {
-                    for q in orbit {
-                        let id = builder.nonneg_steps[&q];
-                        if builder.pos_steps.get(&q) == Some(&id) {
-                            strict_steps.insert(id);
-                        }
-                        weights.push(WeightBlock {
-                            poly: q,
-                            step_id: Some(id),
-                            basis: lin_basis.clone(),
-                        });
+            }
+            for q in &orbit {
+                visited.insert(q.clone());
+            }
+            if all_present {
+                for q in orbit {
+                    let id = builder.nonneg_steps[&q];
+                    if builder.pos_steps.get(&q) == Some(&id) {
+                        strict_steps.insert(id);
                     }
+                    lin_weights.push((q, id));
                 }
             }
         }
     }
 
+    if sos_deg >= 1 && (!is_homog || (sos_deg - 1).is_multiple_of(2)) && !lin_weights.is_empty() {
+        let mult_half = (sos_deg - 1) / 2;
+        let mult_min = if is_homog { mult_half } else { 0 };
+        let lin_basis = gen_monomials(&all_vars, mult_min, mult_half);
+        if !lin_basis.is_empty() && lin_basis.len() <= MAX_BASIS_PER_BLOCK {
+            for (q, id) in &lin_weights {
+                weights.push(WeightBlock {
+                    poly: q.clone(),
+                    step_id: Some(*id),
+                    basis: lin_basis.clone(),
+                });
+            }
+        }
+    }
+
     // Include complete orbits of pairwise products of linear nonneg assumptions (e.g. box
-    // constraints `(x_i - m)*(M - x_i) >= 0` or `(b_i - m*a_i)*(M*a_i - b_i) >= 0`) when `deg >= 2`.
-    if deg >= 2 && weights.len() <= 24 {
-        let prod_half = (deg - 2) / 2;
+    // constraints `(x_i - m)*(M - x_i) >= 0` or `(b_i - m*a_i)*(M*a_i - b_i) >= 0`) when `sos_deg >= 2`.
+    if sos_deg >= 2 && (!is_homog || (sos_deg - 2).is_multiple_of(2)) && weights.len() <= 24 {
+        let prod_half = (sos_deg - 2) / 2;
         let prod_min = if is_homog { prod_half } else { 0 };
         let prod_basis = gen_monomials(&all_vars, prod_min, prod_half);
-        let lin_weights: Vec<(Poly, usize)> = weights
-            .iter()
-            .filter_map(|wb| {
-                if wb.poly.degree() == 1 {
-                    wb.step_id.map(|id| (wb.poly.clone(), id))
-                } else {
-                    None
-                }
-            })
-            .collect();
         if !lin_weights.is_empty()
             && !prod_basis.is_empty()
             && prod_basis.len() <= MAX_BASIS_PER_BLOCK
@@ -803,6 +916,75 @@ pub fn prove_via_symmetry_sos(problem: &Problem, limits: PolyLimits) -> Option<P
                 }
             }
         }
+    }
+
+    // For 3-variable odd-degree homogeneous positive-orthant polynomials, also include the
+    // group-invariant triple product weight `v_0 * v_1 * v_2 >= 0` when `sos_deg >= 3`.
+    if all_vars.len() == 3 && sos_deg >= 3 && (!is_homog || (sos_deg - 3).is_multiple_of(2)) {
+        let var_steps: Vec<(Poly, usize)> = all_vars
+            .iter()
+            .filter_map(|v| {
+                let p = Poly::var(v);
+                builder.nonneg_steps.get(&p).map(|&id| (p, id))
+            })
+            .collect();
+        if var_steps.len() == 3
+            && let Ok(p01) = var_steps[0].0.mul(&var_steps[1].0, limits)
+            && let Ok(p012) = p01.mul(&var_steps[2].0, limits)
+        {
+            let trip_half = (sos_deg - 3) / 2;
+            let trip_min = if is_homog { trip_half } else { 0 };
+            let trip_basis = gen_monomials(&all_vars, trip_min, trip_half);
+            if !trip_basis.is_empty() && trip_basis.len() <= MAX_BASIS_PER_BLOCK {
+                let s01 = if strict_steps.contains(&var_steps[0].1)
+                    && strict_steps.contains(&var_steps[1].1)
+                {
+                    let s = builder.push_step(L0Rule::MulPos(var_steps[0].1, var_steps[1].1));
+                    strict_steps.insert(s);
+                    s
+                } else {
+                    builder.push_step(L0Rule::MulNonNeg(var_steps[0].1, var_steps[1].1))
+                };
+                let s012 = if strict_steps.contains(&s01) && strict_steps.contains(&var_steps[2].1)
+                {
+                    let s = builder.push_step(L0Rule::MulPos(s01, var_steps[2].1));
+                    strict_steps.insert(s);
+                    s
+                } else {
+                    builder.push_step(L0Rule::MulNonNeg(s01, var_steps[2].1))
+                };
+                weights.push(WeightBlock {
+                    poly: p012,
+                    step_id: Some(s012),
+                    basis: trip_basis,
+                });
+            }
+        }
+    }
+
+    if weights.is_empty() {
+        return None;
+    }
+
+    // Collect group-invariant equality constraints (e.g. `a+b+c = 1`, `ab+bc+ca = 1`, `abc = 1`)
+    // and assign orbit-tied polynomial multipliers `h_e(x)` in the symmetry-reduced SDP.
+    // Cap equality constraints to `sos_deg <= 6` so high-degree `a*b*c = 1` problems do not
+    // spend seconds in large equality-constrained SDPs before `prod_one_param`.
+    let eq_constraints: Vec<(Poly, usize)> = if sos_deg <= 6 {
+        builder
+            .eq_steps
+            .iter()
+            .filter(|(p, _)| p.degree() <= sos_deg && gens.iter().all(|g| is_poly_invariant(p, g)))
+            .map(|(p, &id)| (p.clone(), id))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut eq_bases: Vec<Vec<Monomial>> = Vec::with_capacity(eq_constraints.len());
+    for (eq_p, _) in &eq_constraints {
+        let eq_deg = eq_p.degree();
+        let max_m_deg = (sos_deg - eq_deg).min(if all_vars.len() <= 3 { 5 } else { 3 });
+        eq_bases.push(gen_monomials(&all_vars, 0, max_m_deg));
     }
 
     // Build Union-Find over all `(block_idx, row, col)` (`row <= col`) under group generators,
@@ -884,12 +1066,49 @@ pub fn prove_via_symmetry_sos(problem: &Problem, limits: PolyLimits) -> Option<P
         let oid = *root_to_orbit.entry(r).or_insert(next_id);
         *slot = oid;
     }
-    let num_orbits = root_to_orbit.len();
-    if num_orbits == 0 || num_orbits > 800 {
+    let num_gram_orbits = root_to_orbit.len();
+    // Build symmetry orbits for each invariant equality constraint multiplier basis.
+    let mut eq_entry_to_orbit: Vec<Vec<usize>> = Vec::with_capacity(eq_bases.len());
+    let mut eq_var_offsets: Vec<(usize, usize)> = Vec::with_capacity(eq_bases.len());
+    let mut total_eq_entries = 0usize;
+    let mut next_orbit_id = num_gram_orbits;
+    for basis in &eq_bases {
+        let m_len = basis.len();
+        eq_var_offsets.push((total_svec + total_eq_entries, m_len));
+        total_eq_entries += m_len;
+        let bmap: BTreeMap<Monomial, usize> = basis
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.clone(), i))
+            .collect();
+        let mut ep: Vec<usize> = (0..m_len).collect();
+        for g in &gens {
+            for (i, mon) in basis.iter().enumerate() {
+                let pm = permute_monomial(mon, g);
+                if let Some(&pi) = bmap.get(&pm) {
+                    unite(&mut ep, i, pi);
+                }
+            }
+        }
+        let mut eroot: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut emap = vec![0usize; m_len];
+        for (i, slot) in emap.iter_mut().enumerate().take(m_len) {
+            let r = find(&mut ep, i);
+            let oid = *eroot.entry(r).or_insert_with(|| {
+                let cur = next_orbit_id;
+                next_orbit_id += 1;
+                cur
+            });
+            *slot = oid;
+        }
+        eq_entry_to_orbit.push(emap);
+    }
+    let num_orbits = next_orbit_id;
+    if num_orbits == 0 || num_orbits > 900 {
         return None;
     }
 
-    // Collect all monomials appearing in `target` or any `wb.poly * b_i * b_j`.
+    // Collect all monomials appearing in `target`, any `wb.poly * b_i * b_j`, or `eq_p * bm`.
     let mut all_monoms: BTreeSet<Monomial> = target.terms().keys().cloned().collect();
     for wb in &weights {
         for (i, mi) in wb.basis.iter().enumerate() {
@@ -900,6 +1119,15 @@ pub fn prove_via_symmetry_sos(problem: &Problem, limits: PolyLimits) -> Option<P
                             all_monoms.insert(full_m);
                         }
                     }
+                }
+            }
+        }
+    }
+    for ((eq_p, _), basis) in eq_constraints.iter().zip(&eq_bases) {
+        for em in eq_p.terms().keys() {
+            for bm in basis {
+                if let Ok(full_m) = em.mul(bm, limits) {
+                    all_monoms.insert(full_m);
                 }
             }
         }
@@ -969,15 +1197,30 @@ pub fn prove_via_symmetry_sos(problem: &Problem, limits: PolyLimits) -> Option<P
         b.resize(cur_row, 0.0);
     }
 
+    for (ei, ((eq_p, _), basis)) in eq_constraints.iter().zip(&eq_bases).enumerate() {
+        for (bi, bm) in basis.iter().enumerate() {
+            let orbit_var = eq_entry_to_orbit[ei][bi];
+            for (em, ec) in eq_p.terms() {
+                if let Ok(full_m) = bm.mul(em, limits)
+                    && let Some(&eq_row) = monom_idx.get(&full_m)
+                {
+                    col_entries[orbit_var].push((eq_row, ec.to_f64()?));
+                }
+            }
+        }
+    }
+
     let orbit_sol = solve_sdp(col_entries, &b, &cones, &vec![0.0; num_orbits], 120, 1e-15)?;
-    // Expand each orbit into the entries of the original Gram matrix.
-    let full_sol: Vec<f64> = entry_to_orbit.iter().map(|&oid| orbit_sol[oid]).collect();
-    let eq_constraints: Vec<(Poly, usize)> = vec![];
-    let eq_bases: Vec<Vec<Monomial>> = vec![];
-    let eq_var_offsets: Vec<(usize, usize)> = vec![];
+    // Expand each orbit into the entries of the original Gram matrix + equality multipliers.
+    let mut full_sol: Vec<f64> = entry_to_orbit.iter().map(|&oid| orbit_sol[oid]).collect();
+    for emap in &eq_entry_to_orbit {
+        for &oid in emap {
+            full_sol.push(orbit_sol[oid]);
+        }
+    }
 
     for max_denom in [-8i64, -12, -16, 120, 2_520, 10_000] {
-        if let Some((mut sos_blocks, eq_mults)) = extract_exact_rational_sos(
+        if let Some((mut sos_blocks, mut eq_mults)) = extract_exact_rational_sos(
             &scaled_target,
             &weights,
             &eq_constraints,
@@ -989,11 +1232,14 @@ pub fn prove_via_symmetry_sos(problem: &Problem, limits: PolyLimits) -> Option<P
             is_homog,
             limits,
         ) {
-            // Rescale exact rational weights back by `max_abs`!
+            // Rescale exact rational weights and equality multipliers back by `max_abs`!
             for (_, terms) in &mut sos_blocks {
                 for (d, _) in terms {
                     *d = &*d * &max_abs;
                 }
+            }
+            for (h, _) in &mut eq_mults {
+                *h = h.scale(&max_abs);
             }
             let concl = emit_sos_steps(
                 &mut builder.steps,
@@ -1002,6 +1248,8 @@ pub fn prove_via_symmetry_sos(problem: &Problem, limits: PolyLimits) -> Option<P
                 eq_mults,
                 &strict_steps,
             );
+            let concl =
+                wrap_stripped_concl(&mut builder, concl, &raw_target, stripped_pos, is_strict);
             let cert = builder.finish(concl);
             if verify_proof(problem, &cert, limits).is_ok() {
                 return Some(cert);
@@ -1014,8 +1262,16 @@ pub fn prove_via_symmetry_sos(problem: &Problem, limits: PolyLimits) -> Option<P
     // <= 16 blocks) so high-var paired-symmetry problems never stall in unreduced SDP.
     if all_vars.len() <= 5
         && weights.len() <= 16
-        && let Some((sos_blocks, eq_mults)) =
-            solve_weighted_sos(&target, deg, &weights, &eq_constraints, &all_vars, limits)
+        && sos_deg <= 8
+        && eq_constraints.is_empty()
+        && let Some((sos_blocks, eq_mults)) = solve_weighted_sos(
+            &target,
+            sos_deg,
+            &weights,
+            &eq_constraints,
+            &all_vars,
+            limits,
+        )
     {
         let concl = emit_sos_steps(
             &mut builder.steps,
@@ -1024,6 +1280,7 @@ pub fn prove_via_symmetry_sos(problem: &Problem, limits: PolyLimits) -> Option<P
             eq_mults,
             &strict_steps,
         );
+        let concl = wrap_stripped_concl(&mut builder, concl, &raw_target, stripped_pos, is_strict);
         let cert = builder.finish(concl);
         if verify_proof(problem, &cert, limits).is_ok() {
             return Some(cert);

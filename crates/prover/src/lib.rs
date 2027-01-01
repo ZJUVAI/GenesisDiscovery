@@ -393,4 +393,121 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn stage10_wave1_core_upgrades_pure_l0() -> Result<(), Box<dyn std::error::Error>> {
+        let lim = PolyLimits::default();
+        let cfg = ProverConfig::default();
+
+        // 1. Factor-multiset LCM clearing on shared cyclic denominators `(a+b)*(a+c)`.
+        let p_lcm = Problem {
+            variables: vec!["a".into(), "b".into(), "c".into()],
+            assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("c > 0")?,
+            ],
+            goal: parse_relation(
+                "a*(b + c)/((a + b)*(a + c)) + b*(c + a)/((b + c)*(b + a)) + c*(a + b)/((c + a)*(c + b)) <= 3/2",
+            )?,
+        };
+        let cert_lcm = sos::prove_inequality_sos(&p_lcm, 1, 6, 4, lim)
+            .ok_or("expected LCM-cleared SOS proof")?;
+        verify_proof(&p_lcm, &cert_lcm, lim)?;
+
+        // 2. Constant-radical center (`sqrt(2)`) + nonnegative numerator in `rad_env.rs`.
+        let p_rad_k = Problem {
+            variables: vec!["a".into(), "b".into(), "c".into()],
+            assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("c > 0")?,
+                parse_relation("a + b + c = 3")?,
+            ],
+            goal: parse_relation("1/sqrt(1 + a) + 1/sqrt(1 + b) + 1/sqrt(1 + c) >= 3/sqrt(2)")?,
+        };
+        let cert_rad_k =
+            rad_env::prove_via_rational_sqrt_envelope(&p_rad_k, &BaselineStrategy, &cfg, lim)
+                .ok_or("expected constant-radical sqrt(2) rad_env proof")?;
+        verify_proof(&p_rad_k, &cert_rad_k, lim)?;
+
+        // 3. Expression-level homogenization under `a*b + b*c + c*a = 1` with factored denoms.
+        let p_eq_hom = Problem {
+            variables: vec!["a".into(), "b".into(), "c".into()],
+            assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("c > 0")?,
+                parse_relation("a*b + b*c + c*a = 1")?,
+            ],
+            goal: parse_relation("a/(a^2 + 1) + b/(b^2 + 1) + c/(c^2 + 1) <= 3*(a + b + c)/4")?,
+        };
+        let cert_eq_hom =
+            constraint_homog::prove_via_expr_eq_homog(&p_eq_hom, &BaselineStrategy, &cfg, lim)
+                .ok_or("expected expr_eq_homog proof for ab+bc+ca = 1")?;
+        verify_proof(&p_eq_hom, &cert_eq_hom, lim)?;
+
+        // 4. Box-affine face reduction + upgraded `solve_bound` discovering `4/27` on `[0, 1]^3`.
+        let p_box = Problem {
+            variables: vec!["x".into(), "y".into(), "z".into()],
+            assumptions: vec![
+                parse_relation("x >= 0")?,
+                parse_relation("x <= 1")?,
+                parse_relation("y >= 0")?,
+                parse_relation("y <= 1")?,
+                parse_relation("z >= 0")?,
+                parse_relation("z <= 1")?,
+            ],
+            goal: parse_relation("x*(x - y)*(z - x) <= C")?,
+        };
+        let b_box = solve_bound(&p_box, &BaselineStrategy, &cfg);
+        assert_eq!(b_box.evidence, verify::EvidenceLevel::Proved);
+        assert_eq!(
+            b_box.constant.as_ref().map(ToString::to_string).as_deref(),
+            Some("4/27")
+        );
+
+        // 5. Pólya–Szegő with fractional constant `25/16` (constant denominator clearing).
+        let p_ps = Problem {
+            variables: vec!["a1".into(), "a2".into(), "b1".into(), "b2".into()],
+            assumptions: vec![
+                parse_relation("a1 >= 1")?,
+                parse_relation("a1 <= 2")?,
+                parse_relation("a2 >= 1")?,
+                parse_relation("a2 <= 2")?,
+                parse_relation("b1 >= 1")?,
+                parse_relation("b1 <= 2")?,
+                parse_relation("b2 >= 1")?,
+                parse_relation("b2 <= 2")?,
+            ],
+            goal: parse_relation("(a1^2 + a2^2)*(b1^2 + b2^2) <= (25/16)*(a1*b1 + a2*b2)^2")?,
+        };
+        let cert_ps = bound_rel::prove_via_box_separable_l0(&p_ps, lim)
+            .ok_or("expected Polya-Szego fractional-constant proof")?;
+        verify_proof(&p_ps, &cert_ps, lim)?;
+
+        // 6. Unconstrained real even-degree Schur (`r = 4`, degree 6).
+        let p_schur4 = Problem {
+            variables: vec!["a".into(), "b".into(), "c".into()],
+            assumptions: vec![],
+            goal: parse_relation(
+                "a^4*(a - b)*(a - c) + b^4*(b - a)*(b - c) + c^4*(c - a)*(c - b) >= 0",
+            )?,
+        };
+        let cert_schur4 = bound_rel::prove_via_schur_even_l0(&p_schur4, lim)
+            .ok_or("expected pure-L0 Schur r=4 proof")?;
+        verify_proof(&p_schur4, &cert_schur4, lim)?;
+
+        // 7. High even-power Motzkin (`x^8*y^4 + x^4*y^8 - 3*x^4*y^4*z^4 + z^12 >= 0`).
+        let p_rez = Problem {
+            variables: vec!["x".into(), "y".into(), "z".into()],
+            assumptions: vec![],
+            goal: parse_relation("x^8*y^4 + x^4*y^8 - 3*x^4*y^4*z^4 + z^12 >= 0")?,
+        };
+        let cert_rez = subst::prove_via_even_power_subst(&p_rez, 2, 6, 4, lim)
+            .ok_or("expected multi-halving even-power proof for Reznick pow2")?;
+        verify_proof(&p_rez, &cert_rez, lim)?;
+
+        Ok(())
+    }
 }

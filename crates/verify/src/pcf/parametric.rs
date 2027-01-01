@@ -1457,7 +1457,7 @@ fn verify_parametric_pcf_inner(
             }
             verify_parametric_pcf_inner(source, source_cert, depth + 1)?;
 
-            if *start_n == 0 || *start_n > 12 || shift.abs() > 6 {
+            if *start_n == 0 || *start_n > 12 || shift.unsigned_abs() > 6 {
                 return Err(ParametricVerifyError::InvalidMatrixGauge(
                     "start_n must be in 1..=12 and |shift| <= 6".to_string(),
                 ));

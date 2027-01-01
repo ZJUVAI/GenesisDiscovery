@@ -7,7 +7,7 @@ use num_rational::BigRational as R;
 use num_traits::{One, Signed, Zero};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TailBound {
     /// Lower bound on sign * Q_n / Q_(n-1).
     pub lower: UniPoly,

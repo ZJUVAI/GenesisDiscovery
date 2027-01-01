@@ -339,19 +339,23 @@ Detailed logs are archived in [docs/HISTORY.md](docs/HISTORY.md).
   - `0` new `L2-Confirmed` families in Stage 9 (cumulative **`5`** inherited arXiv/OEIS-screened: `3` unqualified + `2` corpus-qualified; `8` `L1-Only` Track A/B families; terminating binomial CT & Beta-integral `9C` downgraded to `Known`).
   - Audited by GPT 6.3 Astra strict read-only review (H1–H3, M1–M5, L1–L2, and `U_ext(n)+1` pole regression test resolved).
 
-### Phase II (Stages 10–11) — New Pure-Symbolic Engines (CMF & Prover Core Upgrade) (Next)
-- **Stage 10 (Next)**:
-  - **Track B (70%)**: Build a pure-Rust **Conservative Matrix Field (CMF)** & coboundary PCF
-    discovery engine plus an **irrationality-measure verifier** in `crates/verify`; combine PSLQ,
-    CMF, and creative telescoping to reach **≥ 15 cumulative independent L2 results**.
-  - **Track A (30%)**: Mine generalized symbolic proof patterns (weighted Hölder, tangent-line
-    families, radical envelopes) into `LemmaBank`.
-- **Stage 11 (Planned)**:
-  - **Track A (70% focus for prover surge)**: Diagnose the remaining ~1,094 `unknown` items on
-    the frozen 5,000-item benchmark and implement general pure-symbolic prover upgrades (cyclic
-    radical elimination, homogenized parametric shifts, automated piecewise convexity/monotonicity,
-    stronger symmetry-reduced SOS) to reach **≥ 3,800 proved (≥ 76%)** with 0 false proofs.
-  - **Track B (30%)**: Expand CMF + PSLQ scans to multi-parameter special-function families.
+### Stage 10 — CMF/Coboundary/Irrationality Verifiers & Prover Core Wave 1 (Done)
+**Deliverables.**
+- **Pure-Rust CMF, Coboundary & Irrationality Verifiers ([cmf_pcf.rs](crates/verify/src/pcf/cmf_pcf.rs), [irrationality.rs](crates/verify/src/pcf/irrationality.rs), [pcf.rs](crates/verify/src/pcf.rs), zero C deps, `34/34` `verify::pcf` tests)**:
+  - Added `CmfTrajectoryPcfCert` (`verify_cmf_trajectory_pcf`, 2x2 & 3x3 block-triangular CMF lattice rays with exact coboundary equivalence and pole/Möbius guards), `CoboundaryParametricPcfCert` (`verify_coboundary_parametric_pcf`, non-Bauer-Muir 2x2 rational/polynomial gauge equivalence with unconditional prefix denominator checks), and `PcfIrrationalityCert` (`verify_pcf_irrationality`, separating all-`n` `PolyDivisibility` `Proved` with exact log-free `C_Q^q * C_err^p < 1` $\mu$ bounds from finite-depth `AperyLcmCleared` `Checked` without conflating `certified_mu_upper`).
+- **Track B Stage 10 Discovery ([track_b_stage10.rs](crates/discover/src/bin/track_b_stage10.rs), [TRACK_B_STAGE10_DISCOVERIES.md](docs/TRACK_B_STAGE10_DISCOVERIES.md), `39.90 s`)**:
+  - `80` verified families (`67` `proved`, `13` `checked`; `480/480` negative mutations rejected, `0` accepted): `31` CMF trajectory rays (`10A`), `9` non-Bauer-Muir coboundary accelerators (`10B`), and `40` irrationality-measure families (`10C`: `27` `proved` + `13` `checked`).
+- **Prover Core Upgrade Wave 1 ([PROVER_STAGE10_WAVE1.md](docs/PROVER_STAGE10_WAVE1.md), `4m 38s`)**:
+  - Upgraded `crates/prover/` (factor-multiset LCM denominator clearing + Gram-basis degree gating in `sos/`, 4th-order Hermite–Padé + constant-radical centers in `rad_env.rs`, `constraint_homog.rs`, `bound_rel.rs` + `bound_rel/high_arity.rs`).
+  - Full 5,000-item pure-symbolic benchmark (`--threads 32 --timeout 15`, **`4,062/4,062` (`100%`) offline replay**, **0 false proofs**): **`3,685` proved (`73.70%`, `+165` net over Stage 9)**, `377` disproved (`7.54%`), **`4,062` solved (`81.24%`)**, `938` unknown (`18.76%`).
+- **L2 Audit & Astra Review ([STAGE10_L2_AUDIT.md](docs/STAGE10_L2_AUDIT.md))**:
+  - Audited all `80` families against `9` full-text arXiv sources + live OEIS queries: `0` new `L2-Confirmed` (`67` `Known-Equivalent` + `13` `Known`, `5` cumulative inherited), identifying that reducible 2x2/3x3 trajectories, $k$-contractions, and classical Lambert/Gauss equivalence transforms are saturated in literature.
+  - Audited by GPT 6.3 Astra strict read-only review (`0 High, 3 Medium, 4 Low`: M1–M3 and L1–L4 resolved and verified; `531` workspace release tests passing, `0` failed).
+
+### Phase II (Stage 11) — Irreducible Track B Discovery & Prover Core Wave 2 (Next)
+- **Stage 11 (Next)**:
+  - **Track A (Prover Core Wave 2)**: Diagnose the remaining `938` `unknown` items on the frozen 5,000-item benchmark and implement general pure-symbolic prover upgrades (cyclic radical elimination, homogenized parametric shifts, automated piecewise convexity/monotonicity, stronger symmetry-reduced SOS) to reach **≥ 3,820 proved (≥ 76.4%)** with 0 false proofs.
+  - **Track B (Irreducible Families)**: Target genuinely non-classical, non-reducible families (irreducible 3x3 CMFs / 3-term recurrences, non-contraction coboundaries, non-terminating WZ/PSLQs) and sharp $K \ge 4$ Track A theorems to advance toward **≥ 15 cumulative independent L2 results**.
 
 ### Phase III (Stages 12–13) — Autonomous Pure-Symbolic Loop & Final Acceptance (Planned)
 - **Stage 12 (Planned)**:

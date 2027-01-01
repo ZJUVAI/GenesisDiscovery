@@ -20,7 +20,7 @@ use crate::sos::prove_inequality_sos;
 use expr::{Expr, Poly, PolyLimits, RelOp, Relation};
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use num_traits::{One, Signed, Zero};
+use num_traits::{One, Signed, ToPrimitive, Zero};
 use proof::CertBuilder;
 use std::collections::BTreeMap;
 use verify::{CaseSplitCert, L0Rule, Problem, ProofCert, verify_proof};
@@ -57,8 +57,21 @@ pub fn prove_via_even_power_subst(
         .enumerate()
         .map(|(i, v)| (v.clone(), format!("__ev{i}")))
         .collect();
-    let new_lhs = replace_even_powers(&problem.goal.lhs, &var_map)?;
-    let new_rhs = replace_even_powers(&problem.goal.rhs, &var_map)?;
+    // Compute the exact per-variable exponent GCD across the goal so `x^8*y^4 + ...` reduces by
+    // `x^4 -> __ev0 >= 0` (`SquareNonNeg(x^2)`) in one step instead of halving only by 2.
+    let mut exp_gcds: BTreeMap<String, u32> = BTreeMap::new();
+    collect_even_power_gcds(&problem.goal.lhs, &var_map, &mut exp_gcds)?;
+    collect_even_power_gcds(&problem.goal.rhs, &var_map, &mut exp_gcds)?;
+    let mut var_divs: BTreeMap<String, u32> = BTreeMap::new();
+    for v in &problem.variables {
+        let g = exp_gcds.get(v).copied().unwrap_or(2);
+        if g == 0 || !g.is_multiple_of(2) || g > 24 {
+            return None;
+        }
+        var_divs.insert(v.clone(), g);
+    }
+    let new_lhs = replace_even_powers(&problem.goal.lhs, &var_map, &var_divs)?;
+    let new_rhs = replace_even_powers(&problem.goal.rhs, &var_map, &var_divs)?;
 
     let new_vars: Vec<String> = (0..n).map(|i| format!("__ev{i}")).collect();
     let new_assumps: Vec<Relation> = new_vars
@@ -94,22 +107,266 @@ pub fn prove_via_even_power_subst(
         return None;
     }
 
-    // Back-substitute `__ev{i} -> v_i^2` into every step of `sub_cert` (including `CaseSplitCert` trees!).
+    // Back-substitute `__ev{i} -> v_i^(2*k_i)` into every step of `sub_cert` (including `CaseSplitCert` trees!).
     let mut sub_map: BTreeMap<String, Expr> = BTreeMap::new();
+    let mut half_pows: Vec<u32> = Vec::with_capacity(n);
     for (i, v) in problem.variables.iter().enumerate() {
+        let d = var_divs.get(v).copied().unwrap_or(2);
         sub_map.insert(
             format!("__ev{i}"),
-            Expr::mk_pow(Expr::Var(v.clone()), Expr::int(2)),
+            Expr::mk_pow(Expr::Var(v.clone()), Expr::int(d as i64)),
         );
+        half_pows.push(d / 2);
     }
 
-    replay_even_power_cert(problem, &sub_cert, &sub_map, &[], limits)
+    if let Some(cert) =
+        replay_even_power_cert(problem, &sub_cert, &sub_map, &half_pows, &[], limits)
+    {
+        return Some(cert);
+    }
+
+    // When all variables share a common even divisor `2*k` (`k >= 2`) and `sub_cert` relied on
+    // `Homogenization` (`sum __ev_i = 1`, which maps to degree `2*k > 2` and is not the unit
+    // sphere `sum v_i^2 = 1`), prove `(sum __ev_i) * reduced_goal >= 0` without homogenization,
+    // replay with `Homogenization { scale_sum: sum v_i^2, check_origin: true }`, prove
+    // `sum v_i^(2*k) > 0` inductively via Cauchy-Schwarz from `sum v_i^2 = 1`, and cancel via
+    // `DivPosFactor` in 100% pure L0!
+    if let Some(&first_k) = half_pows.first()
+        && first_k >= 2
+        && half_pows.iter().all(|&k| k == first_k)
+        && matches!(problem.goal.op, RelOp::Ge | RelOp::Le)
+        && problem.goal.lhs.denominators().is_empty()
+        && problem.goal.rhs.denominators().is_empty()
+        && let Some(cert) = prove_high_even_power_via_unit_sphere(
+            problem,
+            &reduced_prob,
+            &sub_map,
+            &half_pows,
+            first_k,
+            max_mult_deg,
+            max_sos_deg,
+            max_sos_vars,
+            limits,
+        )
+    {
+        return Some(cert);
+    }
+
+    // Fallback: if higher GCD `> 2` did not replay, retry standard halving by 2 so we never
+    // lose any problem that `v_i^2 -> __ev_i` solves.
+    if half_pows.iter().any(|&k| k > 1) {
+        let two_divs: BTreeMap<String, u32> = problem
+            .variables
+            .iter()
+            .map(|v| (v.clone(), 2u32))
+            .collect();
+        let lhs2 = replace_even_powers(&problem.goal.lhs, &var_map, &two_divs)?;
+        let rhs2 = replace_even_powers(&problem.goal.rhs, &var_map, &two_divs)?;
+        let prob2 = Problem {
+            variables: new_vars,
+            assumptions: reduced_prob.assumptions,
+            goal: Relation {
+                lhs: lhs2,
+                op: problem.goal.op,
+                rhs: rhs2,
+            },
+        };
+        let sub2 = prove_via_buffalo_way(&prob2, false, limits)
+            .or_else(|| {
+                prove_inequality_sos(&prob2, max_mult_deg, max_sos_deg, max_sos_vars, limits)
+            })
+            .or_else(|| prove_via_buffalo_way(&prob2, true, limits))?;
+        if sub2.radical_lifts.is_empty() {
+            let mut sub_map2: BTreeMap<String, Expr> = BTreeMap::new();
+            for (i, v) in problem.variables.iter().enumerate() {
+                sub_map2.insert(
+                    format!("__ev{i}"),
+                    Expr::mk_pow(Expr::Var(v.clone()), Expr::int(2)),
+                );
+            }
+            let ones = vec![1u32; n];
+            return replay_even_power_cert(problem, &sub2, &sub_map2, &ones, &[], limits);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prove_high_even_power_via_unit_sphere(
+    problem: &Problem,
+    reduced_prob: &Problem,
+    sub_map: &BTreeMap<String, Expr>,
+    half_pows: &[u32],
+    k: u32,
+    max_mult_deg: u32,
+    max_sos_deg: u32,
+    max_sos_vars: usize,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    let n = problem.variables.len();
+    let sum_ev = reduced_prob
+        .variables
+        .iter()
+        .map(|v| Expr::Var(v.clone()))
+        .reduce(Expr::mk_add)?;
+    let mul_prob = Problem {
+        variables: reduced_prob.variables.clone(),
+        assumptions: reduced_prob.assumptions.clone(),
+        goal: Relation {
+            lhs: Expr::mk_mul(sum_ev.clone(), reduced_prob.goal.lhs.clone()),
+            op: reduced_prob.goal.op,
+            rhs: Expr::mk_mul(sum_ev, reduced_prob.goal.rhs.clone()),
+        },
+    };
+    let mul_cert = crate::sos::prove_inequality_sos_no_homog(
+        &mul_prob,
+        max_mult_deg,
+        max_sos_deg,
+        max_sos_vars,
+        limits,
+    )?;
+    if !mul_cert.radical_lifts.is_empty()
+        || mul_cert.homogenization.is_some()
+        || mul_cert.case_split.is_some()
+    {
+        return None;
+    }
+
+    let mut builder = CertBuilder::new(limits);
+    let mut sq_steps: Vec<usize> = Vec::with_capacity(n);
+    for (i, v) in problem.variables.iter().enumerate() {
+        let half = half_pows.get(i).copied().unwrap_or(1);
+        let root_expr = if half == 1 {
+            Expr::Var(v.clone())
+        } else {
+            Expr::mk_pow(Expr::Var(v.clone()), Expr::int(half as i64))
+        };
+        sq_steps.push(builder.push_step(L0Rule::SquareNonNeg(root_expr)));
+    }
+
+    let mut step_remap: Vec<usize> = Vec::with_capacity(mul_cert.steps.len());
+    for rule in &mul_cert.steps {
+        let mapped = match rule {
+            L0Rule::Assume(idx) => *sq_steps.get(*idx)?,
+            other => {
+                let r = map_rule_exprs(other, sub_map, &step_remap)?;
+                builder.push_step(r)
+            }
+        };
+        step_remap.push(mapped);
+    }
+    let prod_concl = step_remap[mul_cert.conclusion];
+
+    // Prove `S_k = sum_i v_i^(2*k) > 0` from `HomogUnit` (`sum_i v_i^2 - 1 = 0`).
+    let sum_sq_expr = problem
+        .variables
+        .iter()
+        .map(|v| Expr::mk_pow(Expr::Var(v.clone()), Expr::int(2)))
+        .reduce(Expr::mk_add)?;
+    let homog_unit = builder.push_step(L0Rule::HomogUnit);
+    let one_pos = builder.push_step(L0Rule::ConstPos(BigRational::one()));
+    let mut power_pos_steps: Vec<usize> = Vec::with_capacity(k as usize + 1);
+    power_pos_steps.push(one_pos);
+    let s1_pos = builder.push_step(L0Rule::PolyIdentity {
+        target: sum_sq_expr.clone(),
+        base: Some(one_pos),
+        ideal_terms: vec![(Expr::int(1), homog_unit)],
+    });
+    power_pos_steps.push(s1_pos);
+
+    // `S_2 = sum v_i^4`: `n * S_2 = S_1^2 + sum_{i<j} (v_i^2 - v_j^2)^2 > 0`.
+    let s1_sq = builder.push_step(L0Rule::MulPos(s1_pos, s1_pos));
+    let mut acc_s2 = s1_sq;
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let sq = builder.push_step(L0Rule::SquareNonNeg(Expr::mk_sub(
+                Expr::mk_pow(Expr::Var(problem.variables[i].clone()), Expr::int(2)),
+                Expr::mk_pow(Expr::Var(problem.variables[j].clone()), Expr::int(2)),
+            )));
+            acc_s2 = builder.push_step(L0Rule::AddNonNeg(acc_s2, sq));
+        }
+    }
+    let inv_n = builder.push_step(L0Rule::ConstPos(BigRational::new(
+        BigInt::one(),
+        BigInt::from(n),
+    )));
+    let s2_pos = builder.push_step(L0Rule::MulPos(inv_n, acc_s2));
+    power_pos_steps.push(s2_pos);
+
+    // Inductive Cauchy-Schwarz for `m = 3..=k`:
+    // `S_{m-2} * S_m = S_{m-1}^2 + sum_{i<j} (v_i^(m-2)*v_j^m - v_j^(m-2)*v_i^m)^2 > 0`.
+    for m in 3..=k {
+        let prev = power_pos_steps[(m - 1) as usize];
+        let prev2 = power_pos_steps[(m - 2) as usize];
+        let mut acc = builder.push_step(L0Rule::MulPos(prev, prev));
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let vi_a = Expr::mk_pow(
+                    Expr::Var(problem.variables[i].clone()),
+                    Expr::int((m - 2) as i64),
+                );
+                let vj_b =
+                    Expr::mk_pow(Expr::Var(problem.variables[j].clone()), Expr::int(m as i64));
+                let vj_a = Expr::mk_pow(
+                    Expr::Var(problem.variables[j].clone()),
+                    Expr::int((m - 2) as i64),
+                );
+                let vi_b =
+                    Expr::mk_pow(Expr::Var(problem.variables[i].clone()), Expr::int(m as i64));
+                let sq = builder.push_step(L0Rule::SquareNonNeg(Expr::mk_sub(
+                    Expr::mk_mul(vi_a, vj_b),
+                    Expr::mk_mul(vj_a, vi_b),
+                )));
+                acc = builder.push_step(L0Rule::AddNonNeg(acc, sq));
+            }
+        }
+        let sm_expr = problem
+            .variables
+            .iter()
+            .map(|v| Expr::mk_pow(Expr::Var(v.clone()), Expr::int((2 * m) as i64)))
+            .reduce(Expr::mk_add)?;
+        let sm_pos = builder.push_step(L0Rule::DivPosFactor {
+            product_step: acc,
+            pos_factor_step: prev2,
+            quotient: sm_expr,
+        });
+        power_pos_steps.push(sm_pos);
+    }
+
+    let sk_pos = power_pos_steps[k as usize];
+    let goal_diff_expr = match problem.goal.op {
+        RelOp::Ge => Expr::mk_sub(problem.goal.lhs.clone(), problem.goal.rhs.clone()),
+        RelOp::Le => Expr::mk_sub(problem.goal.rhs.clone(), problem.goal.lhs.clone()),
+        _ => return None,
+    };
+    let concl = builder.push_step(L0Rule::DivPosFactor {
+        product_step: prod_concl,
+        pos_factor_step: sk_pos,
+        quotient: goal_diff_expr,
+    });
+    let cert = ProofCert {
+        radical_lifts: vec![],
+        homogenization: Some(verify::Homogenization {
+            scale_sum: sum_sq_expr,
+            pos_sum_step: None,
+            check_origin: true,
+        }),
+        case_split: None,
+        steps: builder.steps,
+        denom_guards: vec![],
+        conclusion: concl,
+    };
+    if verify_proof(problem, &cert, limits).is_ok() {
+        return Some(cert);
+    }
+    None
 }
 
 fn replay_even_power_cert(
     problem: &Problem,
     sub_cert: &ProofCert,
     sub_map: &BTreeMap<String, Expr>,
+    half_pows: &[u32],
     extra_assump_orig_indices: &[usize],
     limits: PolyLimits,
 ) -> Option<ProofCert> {
@@ -130,6 +387,7 @@ fn replay_even_power_cert(
             &nonneg_prob,
             &cs.nonneg_branch,
             sub_map,
+            half_pows,
             &next_extra,
             limits,
         )?;
@@ -144,6 +402,7 @@ fn replay_even_power_cert(
             &nonpos_prob,
             &cs.nonpos_branch,
             sub_map,
+            half_pows,
             &next_extra,
             limits,
         )?;
@@ -168,8 +427,14 @@ fn replay_even_power_cert(
 
     let mut builder = CertBuilder::new(limits);
     let mut sq_steps: Vec<usize> = Vec::with_capacity(n);
-    for v in &problem.variables {
-        sq_steps.push(builder.push_step(L0Rule::SquareNonNeg(Expr::Var(v.clone()))));
+    for (i, v) in problem.variables.iter().enumerate() {
+        let half = half_pows.get(i).copied().unwrap_or(1);
+        let root_expr = if half == 1 {
+            Expr::Var(v.clone())
+        } else {
+            Expr::mk_pow(Expr::Var(v.clone()), Expr::int(half as i64))
+        };
+        sq_steps.push(builder.push_step(L0Rule::SquareNonNeg(root_expr)));
     }
 
     let mut step_remap: Vec<usize> = Vec::with_capacity(sub_cert.steps.len());
@@ -217,52 +482,102 @@ fn replay_even_power_cert(
     None
 }
 
-/// Replace every variable `v` in `e` if all its occurrences have even power (`v^(2k) -> ev^k`).
-fn replace_even_powers(e: &Expr, var_map: &BTreeMap<String, String>) -> Option<Expr> {
+fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn collect_even_power_gcds(
+    e: &Expr,
+    var_map: &BTreeMap<String, String>,
+    gcds: &mut BTreeMap<String, u32>,
+) -> Option<()> {
+    match e {
+        Expr::Num(_) => Some(()),
+        Expr::Var(_) => None,
+        Expr::Neg(a) => collect_even_power_gcds(a, var_map, gcds),
+        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) => {
+            collect_even_power_gcds(a, var_map, gcds)?;
+            collect_even_power_gcds(b, var_map, gcds)
+        }
+        Expr::Pow(base, exp) => {
+            if let Expr::Var(v) = base.as_ref()
+                && var_map.contains_key(v)
+                && let Expr::Num(r) = exp.as_ref()
+                && r.is_integer()
+                && r.is_positive()
+            {
+                let k = r.numer().to_u32()?;
+                if !k.is_multiple_of(2) {
+                    return None;
+                }
+                let entry = gcds.entry(v.clone()).or_insert(k);
+                *entry = gcd_u32(*entry, k);
+                return Some(());
+            }
+            collect_even_power_gcds(base, var_map, gcds)?;
+            collect_even_power_gcds(exp, var_map, gcds)
+        }
+        Expr::Call(_, _) => None,
+    }
+}
+
+/// Replace every variable `v` in `e` if all its occurrences have power divisible by `var_divs[v]`
+/// (`v^(d*q) -> ev^q`).
+fn replace_even_powers(
+    e: &Expr,
+    var_map: &BTreeMap<String, String>,
+    var_divs: &BTreeMap<String, u32>,
+) -> Option<Expr> {
     match e {
         Expr::Num(r) => Some(Expr::Num(r.clone())),
         Expr::Var(_) => None, // bare odd-power variable!
-        Expr::Neg(a) => Some(Expr::mk_neg(replace_even_powers(a, var_map)?)),
+        Expr::Neg(a) => Some(Expr::mk_neg(replace_even_powers(a, var_map, var_divs)?)),
         Expr::Add(a, b) => Some(Expr::mk_add(
-            replace_even_powers(a, var_map)?,
-            replace_even_powers(b, var_map)?,
+            replace_even_powers(a, var_map, var_divs)?,
+            replace_even_powers(b, var_map, var_divs)?,
         )),
         Expr::Sub(a, b) => Some(Expr::mk_sub(
-            replace_even_powers(a, var_map)?,
-            replace_even_powers(b, var_map)?,
+            replace_even_powers(a, var_map, var_divs)?,
+            replace_even_powers(b, var_map, var_divs)?,
         )),
         Expr::Mul(a, b) => Some(Expr::mk_mul(
-            replace_even_powers(a, var_map)?,
-            replace_even_powers(b, var_map)?,
+            replace_even_powers(a, var_map, var_divs)?,
+            replace_even_powers(b, var_map, var_divs)?,
         )),
         Expr::Div(a, b) => Some(Expr::mk_div(
-            replace_even_powers(a, var_map)?,
-            replace_even_powers(b, var_map)?,
+            replace_even_powers(a, var_map, var_divs)?,
+            replace_even_powers(b, var_map, var_divs)?,
         )),
         Expr::Pow(base, exp) => {
             if let Expr::Var(v) = base.as_ref()
                 && let Some(ev) = var_map.get(v)
+                && let Some(&div) = var_divs.get(v)
                 && let Expr::Num(r) = exp.as_ref()
                 && r.is_integer()
                 && r.is_positive()
             {
                 let k = r.numer();
-                let two = BigInt::from(2);
-                if (k % &two).is_zero() {
-                    let half = k / &two;
-                    if half.is_one() {
+                let div_bi = BigInt::from(div);
+                if (k % &div_bi).is_zero() {
+                    let q = k / &div_bi;
+                    if q.is_one() {
                         return Some(Expr::Var(ev.clone()));
                     }
                     return Some(Expr::mk_pow(
                         Expr::Var(ev.clone()),
-                        Expr::Num(BigRational::from_integer(half)),
+                        Expr::Num(BigRational::from_integer(q)),
                     ));
                 }
                 return None;
             }
             Some(Expr::mk_pow(
-                replace_even_powers(base, var_map)?,
-                replace_even_powers(exp, var_map)?,
+                replace_even_powers(base, var_map, var_divs)?,
+                replace_even_powers(exp, var_map, var_divs)?,
             ))
         }
         Expr::Call(_, _) => None,
@@ -1360,8 +1675,13 @@ pub(crate) fn step_build_even_power(
         .enumerate()
         .map(|(i, v)| (v.clone(), format!("__ev{i}")))
         .collect();
-    let new_lhs = replace_even_powers(&problem.goal.lhs, &var_map)?;
-    let new_rhs = replace_even_powers(&problem.goal.rhs, &var_map)?;
+    let var_divs: BTreeMap<String, u32> = problem
+        .variables
+        .iter()
+        .map(|v| (v.clone(), 2u32))
+        .collect();
+    let new_lhs = replace_even_powers(&problem.goal.lhs, &var_map, &var_divs)?;
+    let new_rhs = replace_even_powers(&problem.goal.rhs, &var_map, &var_divs)?;
 
     // Check if any original assumption gives strict positivity `v_i > 0`.
     let mut strict_var_orig: Vec<Option<usize>> = vec![None; n];
@@ -1383,8 +1703,8 @@ pub(crate) fn step_build_even_power(
             // Redundant with `v^2 >= 0`.
             continue;
         }
-        let al = replace_even_powers(&a.lhs, &var_map)?;
-        let ar = replace_even_powers(&a.rhs, &var_map)?;
+        let al = replace_even_powers(&a.lhs, &var_map, &var_divs)?;
+        let ar = replace_even_powers(&a.rhs, &var_map, &var_divs)?;
         extra_orig.push(orig_i);
         extra_rels.push(Relation {
             lhs: al,

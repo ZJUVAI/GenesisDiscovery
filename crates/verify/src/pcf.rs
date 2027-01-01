@@ -3,9 +3,22 @@
 //! univariate polynomial identities in `Q[n]`, and every disproof is checked by exact
 //! `BigRational` convergent enclosures for positive-term PCFs.
 
+pub mod cmf_pcf;
 pub mod equality;
+pub mod irrationality;
 pub mod parametric;
 pub mod tail;
+
+pub use cmf_pcf::{
+    AnchorLimitProof, BlockReduction3, CmfCocycleSpec, CmfPcfVerifyError, CmfTrajectoryCoboundary,
+    CmfTrajectoryPcfCert, CmfTrajectoryReport, CoboundaryParametricPcfCert,
+    CoboundaryParametricReport, ParametricRateCert, RaySpec, TrajectoryLimitProof,
+    verify_cmf_trajectory_pcf, verify_coboundary_parametric_pcf,
+};
+pub use irrationality::{
+    ErrorDecayCert, IntegralityCert, IrrationalityMeasureSpec, IrrationalityReport,
+    IrrationalityVerifyError, PcfIrrationalityCert, verify_pcf_irrationality,
+};
 
 use expr::{Expr, Interval, Poly, PolyLimits};
 use num_bigint::BigInt;
@@ -78,19 +91,28 @@ impl UniPoly {
         )
     }
 
+    fn trimmed_coeffs(&self) -> &[BigRational] {
+        let mut end = self.coeffs.len();
+        while end > 0 && self.coeffs[end - 1].is_zero() {
+            end -= 1;
+        }
+        &self.coeffs[..end]
+    }
+
     pub fn is_zero(&self) -> bool {
-        self.coeffs.is_empty()
+        self.trimmed_coeffs().is_empty()
     }
 
     pub fn degree(&self) -> usize {
-        self.coeffs.len().saturating_sub(1)
+        self.trimmed_coeffs().len().saturating_sub(1)
     }
 
     pub fn as_constant(&self) -> Option<BigRational> {
-        if self.coeffs.is_empty() {
+        let coeffs = self.trimmed_coeffs();
+        if coeffs.is_empty() {
             Some(BigRational::zero())
-        } else if self.coeffs.len() == 1 {
-            Some(self.coeffs[0].clone())
+        } else if coeffs.len() == 1 {
+            Some(coeffs[0].clone())
         } else {
             None
         }
@@ -98,7 +120,7 @@ impl UniPoly {
 
     pub fn eval(&self, x: &BigRational) -> BigRational {
         let mut acc = BigRational::zero();
-        for c in self.coeffs.iter().rev() {
+        for c in self.trimmed_coeffs().iter().rev() {
             acc = acc * x + c;
         }
         acc
@@ -136,16 +158,18 @@ impl UniPoly {
     }
 
     pub fn mul(&self, other: &Self) -> Result<Self, PcfVerifyError> {
-        if self.is_zero() || other.is_zero() {
+        let a_coeffs = self.trimmed_coeffs();
+        let b_coeffs = other.trimmed_coeffs();
+        if a_coeffs.is_empty() || b_coeffs.is_empty() {
             return Ok(Self::zero());
         }
-        let deg = self.degree() + other.degree();
+        let deg = (a_coeffs.len() - 1) + (b_coeffs.len() - 1);
         if deg > MAX_PCF_DEGREE {
             return Err(PcfVerifyError::DegreeExceeded);
         }
         let mut out = vec![BigRational::zero(); deg + 1];
-        for (i, a) in self.coeffs.iter().enumerate() {
-            for (j, b) in other.coeffs.iter().enumerate() {
+        for (i, a) in a_coeffs.iter().enumerate() {
+            for (j, b) in b_coeffs.iter().enumerate() {
                 out[i + j] += a * b;
             }
         }
@@ -154,12 +178,16 @@ impl UniPoly {
 
     /// Exact polynomial composition `p(n + shift)`.
     pub fn shift(&self, shift: i64) -> Result<Self, PcfVerifyError> {
-        if self.is_zero() || shift == 0 {
-            return Ok(self.clone());
+        let coeffs = self.trimmed_coeffs();
+        if coeffs.is_empty() {
+            return Ok(Self::zero());
+        }
+        if shift == 0 {
+            return Ok(Self::from_coeffs(coeffs.to_vec()));
         }
         let linear = Self::from_i64(&[shift, 1]);
         let mut acc = Self::zero();
-        for c in self.coeffs.iter().rev() {
+        for c in coeffs.iter().rev() {
             acc = acc.mul(&linear)?.add(&Self::constant(c.clone()));
         }
         Ok(acc)
@@ -181,6 +209,53 @@ impl UniPoly {
     /// Exact sufficient check that `p(n) != 0` for all integers `n >= start_n`.
     pub fn is_nonzero_from(&self, start_n: i64) -> bool {
         self.is_positive_from(start_n) || self.neg().is_positive_from(start_n)
+    }
+
+    /// Exact sufficient check that `p(n) >= 0` for all integers `n >= start_n`.
+    pub fn is_nonneg_from(&self, start_n: i64) -> bool {
+        let Ok(shifted) = self.shift(start_n) else {
+            return false;
+        };
+        shifted.coeffs.iter().all(|c| !c.is_negative())
+    }
+
+    /// Returns `true` if every coefficient of `self` is an integer (`self in Z[n]`).
+    pub fn is_integer_poly(&self) -> bool {
+        self.trimmed_coeffs().iter().all(BigRational::is_integer)
+    }
+
+    /// Exact Euclidean polynomial division in `Q[n]`, returning `Some((quotient, remainder))`
+    /// such that `self == divisor * quotient + remainder` and `deg(remainder) < deg(divisor)`
+    /// (or `remainder == 0`). Returns `None` if `divisor == 0`.
+    pub fn div_rem(&self, divisor: &Self) -> Option<(Self, Self)> {
+        let d_coeffs = divisor.trimmed_coeffs();
+        let d_lead = d_coeffs.last()?;
+        if d_lead.is_zero() {
+            return None;
+        }
+        let mut rem = self.trimmed_coeffs().to_vec();
+        let d_deg = d_coeffs.len() - 1;
+        if rem.len() <= d_deg {
+            return Some((Self::zero(), Self::from_coeffs(rem)));
+        }
+        let q_len = rem.len() - d_deg;
+        let mut quot = vec![BigRational::zero(); q_len];
+        for shift in (0..q_len).rev() {
+            let lead_idx = shift + d_deg;
+            if lead_idx >= rem.len() {
+                continue;
+            }
+            let c = rem[lead_idx].clone();
+            if c.is_zero() {
+                continue;
+            }
+            let factor = &c / d_lead;
+            quot[shift] = factor.clone();
+            for (j, dc) in d_coeffs.iter().enumerate() {
+                rem[shift + j] -= &factor * dc;
+            }
+        }
+        Some((Self::from_coeffs(quot), Self::from_coeffs(rem)))
     }
 }
 
@@ -391,10 +466,10 @@ pub struct PcfDisproofCert {
     pub precision_bits: u32,
 }
 
-type PolyMat2 = [[UniPoly; 2]; 2];
-type RatMat2 = [[BigRational; 2]; 2];
+pub(crate) type PolyMat2 = [[UniPoly; 2]; 2];
+pub(crate) type RatMat2 = [[BigRational; 2]; 2];
 
-fn poly_mat_mul(a: &PolyMat2, b: &PolyMat2) -> Result<PolyMat2, PcfVerifyError> {
+pub(crate) fn poly_mat_mul(a: &PolyMat2, b: &PolyMat2) -> Result<PolyMat2, PcfVerifyError> {
     Ok([
         [
             a[0][0].mul(&b[0][0])?.add(&a[0][1].mul(&b[1][0])?),
@@ -407,28 +482,28 @@ fn poly_mat_mul(a: &PolyMat2, b: &PolyMat2) -> Result<PolyMat2, PcfVerifyError> 
     ])
 }
 
-fn poly_mat_scale(s: &UniPoly, m: &PolyMat2) -> Result<PolyMat2, PcfVerifyError> {
+pub(crate) fn poly_mat_scale(s: &UniPoly, m: &PolyMat2) -> Result<PolyMat2, PcfVerifyError> {
     Ok([
         [s.mul(&m[0][0])?, s.mul(&m[0][1])?],
         [s.mul(&m[1][0])?, s.mul(&m[1][1])?],
     ])
 }
 
-fn poly_mat_shift(m: &PolyMat2, shift: i64) -> Result<PolyMat2, PcfVerifyError> {
+pub(crate) fn poly_mat_shift(m: &PolyMat2, shift: i64) -> Result<PolyMat2, PcfVerifyError> {
     Ok([
         [m[0][0].shift(shift)?, m[0][1].shift(shift)?],
         [m[1][0].shift(shift)?, m[1][1].shift(shift)?],
     ])
 }
 
-fn poly_mat_eval(m: &PolyMat2, n: i64) -> RatMat2 {
+pub(crate) fn poly_mat_eval(m: &PolyMat2, n: i64) -> RatMat2 {
     [
         [m[0][0].eval_i64(n), m[0][1].eval_i64(n)],
         [m[1][0].eval_i64(n), m[1][1].eval_i64(n)],
     ]
 }
 
-fn rat_mat_mul(a: &RatMat2, b: &RatMat2) -> RatMat2 {
+pub(crate) fn rat_mat_mul(a: &RatMat2, b: &RatMat2) -> RatMat2 {
     [
         [
             &a[0][0] * &b[0][0] + &a[0][1] * &b[1][0],
@@ -441,11 +516,11 @@ fn rat_mat_mul(a: &RatMat2, b: &RatMat2) -> RatMat2 {
     ]
 }
 
-fn rat_mat_scale(s: &BigRational, m: &RatMat2) -> RatMat2 {
+pub(crate) fn rat_mat_scale(s: &BigRational, m: &RatMat2) -> RatMat2 {
     [[s * &m[0][0], s * &m[0][1]], [s * &m[1][0], s * &m[1][1]]]
 }
 
-fn pcf_prefix_matrix(pcf: &Pcf, upto_n: usize) -> RatMat2 {
+pub(crate) fn pcf_prefix_matrix(pcf: &Pcf, upto_n: usize) -> RatMat2 {
     let mut acc: RatMat2 = [
         [BigRational::one(), pcf.b0.clone()],
         [BigRational::zero(), BigRational::one()],
@@ -509,7 +584,7 @@ fn verify_matrix_gauge(
     if mob_det.is_zero() {
         return Err(PcfVerifyError::DegenerateMobius);
     }
-    if start_n == 0 || start_n > 12 || shift.abs() > 6 {
+    if start_n == 0 || start_n > 12 || shift.unsigned_abs() > 6 {
         return Err(PcfVerifyError::InvalidMatrixGauge(
             "start_n must be in 1..=12 and |shift| <= 6".to_string(),
         ));

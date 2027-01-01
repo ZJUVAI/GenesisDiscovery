@@ -110,6 +110,48 @@ pub struct PiecewiseSharpTheorem {
     pub split_threshold: Option<Expr>,
 }
 
+/// Formal certificate describing how regimes partition a global parameter domain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PartitionCert {
+    /// A single regime covers the entire global parameter domain without extra parameter constraints.
+    SingleRegime,
+    /// Two regimes form an exhaustive partition at `split_expr` versus `split_threshold`.
+    ExhaustiveBinarySplit {
+        /// Split expression in `params` only (total polynomial).
+        split_expr: Expr,
+        /// Threshold expression in `params` only (total polynomial).
+        split_threshold: Expr,
+    },
+    /// Three or more (`K >= 3`) regimes form an exhaustive ordered threshold chain
+    /// `(-inf, tau_1]`, `[tau_1, tau_2]`, ..., `[tau_{K-1}, +inf)` (allowing strict or non-strict
+    /// exhaustive boundary pairs) for `phase_expr` across ordered `thresholds`.
+    ExhaustiveChainSplit {
+        /// Common phase expression `g(p)` in `params` only (total polynomial).
+        phase_expr: Expr,
+        /// Ordered threshold expressions `[tau_1(p), ..., tau_{K-1}(p)]` in `params` only
+        /// (length `K - 1 >= 2`, each a total polynomial).
+        thresholds: Vec<Expr>,
+        /// Pure-L0 proofs that `thresholds[i] <= thresholds[i + 1]` (or `<`) under
+        /// `global_param_assumptions` alone (length `K - 2 >= 1`).
+        ordering_certs: Vec<ProofCert>,
+    },
+}
+
+/// A piecewise sharp parametric theorem paired with an explicit `PartitionCert`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartitionedPiecewiseSharpTheorem {
+    /// Global symbolic parameter names shared by all regimes.
+    pub params: Vec<String>,
+    /// Global domain constraints on `params`.
+    pub global_param_assumptions: Vec<Relation>,
+    /// Regime-specific sharp parametric theorems.
+    pub regimes: Vec<SharpParametricTheorem>,
+    /// Human-readable description of the regime partition.
+    pub coverage_note: String,
+    /// Formal partition certificate (`SingleRegime`, `ExhaustiveBinarySplit`, or `ExhaustiveChainSplit`).
+    pub partition: PartitionCert,
+}
+
 /// Classification of a verified sharpness certificate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -141,9 +183,11 @@ pub enum PiecewiseCoverage {
     SingleRegime,
     /// Two regimes form an exhaustive partition at `split_expr` versus `split_threshold`.
     ExhaustiveBinarySplit,
+    /// Three or more regimes form an exhaustive ordered threshold chain partition.
+    ExhaustiveChainSplit,
 }
 
-/// Verified verdict returned by `verify_piecewise_sharp`.
+/// Verified verdict returned by `verify_piecewise_sharp` and `verify_partitioned_piecewise_sharp`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PiecewiseVerdict {
     /// Formal evidence level (always `EvidenceLevel::Proved` on success).
@@ -152,7 +196,7 @@ pub struct PiecewiseVerdict {
     pub coverage: PiecewiseCoverage,
     /// Verified verdicts for each regime in order.
     pub regime_verdicts: Vec<SharpParametricVerdict>,
-    /// Total L0 certificate steps replayed across all regimes.
+    /// Total L0 certificate steps replayed across all regimes and partition ordering proofs.
     pub total_steps: usize,
 }
 
@@ -231,6 +275,16 @@ pub enum SharpParamError {
     InvalidSplitExpr(String),
     #[error("piecewise regime coverage gap: {0}")]
     RegimeCoverageGap(String),
+    #[error(
+        "threshold ordering certificate count {actual} does not match expected count {expected}"
+    )]
+    OrderingCertCountMismatch { expected: usize, actual: usize },
+    #[error("threshold ordering proof failed at boundary {index}: {source}")]
+    ThresholdOrderingProofFailed {
+        index: usize,
+        #[source]
+        source: VerifyError,
+    },
     #[error("polynomial check failed in piecewise verification: {0}")]
     Poly(#[from] PolyError),
     #[error("regime {index} verification failed: {source}")]
@@ -818,27 +872,38 @@ fn is_exhaustive_pair(a: HalfLine, b: HalfLine) -> bool {
     )
 }
 
-/// Replay and verify a piecewise sharp parametric theorem and its regime coverage.
-///
-/// For a single regime with no split specification, verifies that the regime adds no
-/// extra parameter constraints beyond `global_param_assumptions`.
-///
-/// For two regimes with `split_expr` and `split_threshold`, verifies that both expressions
-/// are total polynomials in `params` and that the two regimes add an exact exhaustive
-/// half-line partition (`<` vs `>=`, `<=` vs `>`, or `<=` vs `>=`).
-pub fn verify_piecewise_sharp(
-    thm: &PiecewiseSharpTheorem,
+fn match_interior_chain_pair(
+    first: &Relation,
+    second: &Relation,
+    lower_diff: &Poly,
+    upper_diff: &Poly,
+    limits: PolyLimits,
+) -> Option<(HalfLine, HalfLine)> {
+    let lo = classify_split_relation(first, lower_diff, limits)?;
+    let hi = classify_split_relation(second, upper_diff, limits)?;
+    if matches!(lo, HalfLine::Gt | HalfLine::Ge) && matches!(hi, HalfLine::Lt | HalfLine::Le) {
+        Some((lo, hi))
+    } else {
+        None
+    }
+}
+
+fn verify_piecewise_core(
+    params: &[String],
+    global_param_assumptions: &[Relation],
+    regimes: &[SharpParametricTheorem],
+    partition: &PartitionCert,
     limits: PolyLimits,
 ) -> Result<PiecewiseVerdict, SharpParamError> {
-    let global_param_set = collect_unique_names(&thm.params, SharpParamError::InvalidParam)?;
-    for rel in &thm.global_param_assumptions {
+    let global_param_set = collect_unique_names(params, SharpParamError::InvalidParam)?;
+    for rel in global_param_assumptions {
         check_relation_scope(rel, &global_param_set, "global_param_assumptions")?;
     }
-    if thm.regimes.is_empty() {
+    if regimes.is_empty() {
         return Err(SharpParamError::EmptyRegimes);
     }
 
-    for (idx, regime) in thm.regimes.iter().enumerate() {
+    for (idx, regime) in regimes.iter().enumerate() {
         let regime_param_set = collect_unique_names(&regime.params, SharpParamError::InvalidParam)?;
         if regime_param_set != global_param_set {
             return Err(SharpParamError::RegimeParamMismatch(idx));
@@ -847,9 +912,9 @@ pub fn verify_piecewise_sharp(
 
     // Verify all regimes partition the same underlying optimization problem
     // (same state variables, state assumptions, goal operator, and objective side).
-    let ref_regime = &thm.regimes[0];
+    let ref_regime = &regimes[0];
     let ref_var_set = collect_unique_names(&ref_regime.vars, SharpParamError::InvalidStateVar)?;
-    for (idx, regime) in thm.regimes.iter().enumerate().skip(1) {
+    for (idx, regime) in regimes.iter().enumerate().skip(1) {
         let var_set = collect_unique_names(&regime.vars, SharpParamError::InvalidStateVar)?;
         if var_set != ref_var_set {
             return Err(SharpParamError::RegimeProblemMismatch {
@@ -888,6 +953,8 @@ pub fn verify_piecewise_sharp(
         }
         match ref_regime.goal.op {
             RelOp::Ge | RelOp::Gt => {
+                check_expr_scope(&ref_regime.goal.rhs, &global_param_set, "goal.rhs")?;
+                check_expr_scope(&regime.goal.rhs, &global_param_set, "goal.rhs")?;
                 if regime.goal.lhs != ref_regime.goal.lhs {
                     return Err(SharpParamError::RegimeProblemMismatch {
                         index: idx,
@@ -896,10 +963,48 @@ pub fn verify_piecewise_sharp(
                 }
             }
             RelOp::Le | RelOp::Lt => {
-                if regime.goal.rhs != ref_regime.goal.rhs {
+                let ref_rhs_param_only = ref_regime
+                    .goal
+                    .rhs
+                    .free_vars()
+                    .iter()
+                    .all(|v| global_param_set.contains(v));
+                let cur_rhs_param_only = regime
+                    .goal
+                    .rhs
+                    .free_vars()
+                    .iter()
+                    .all(|v| global_param_set.contains(v));
+                let ref_lhs_param_only = ref_regime
+                    .goal
+                    .lhs
+                    .free_vars()
+                    .iter()
+                    .all(|v| global_param_set.contains(v));
+                let cur_lhs_param_only = regime
+                    .goal
+                    .lhs
+                    .free_vars()
+                    .iter()
+                    .all(|v| global_param_set.contains(v));
+                if ref_rhs_param_only && cur_rhs_param_only {
+                    if regime.goal.lhs != ref_regime.goal.lhs {
+                        return Err(SharpParamError::RegimeProblemMismatch {
+                            index: idx,
+                            reason: "goal left-hand side differs from regime 0".to_string(),
+                        });
+                    }
+                } else if ref_lhs_param_only && cur_lhs_param_only {
+                    if regime.goal.rhs != ref_regime.goal.rhs {
+                        return Err(SharpParamError::RegimeProblemMismatch {
+                            index: idx,
+                            reason: "goal right-hand side differs from regime 0".to_string(),
+                        });
+                    }
+                } else {
                     return Err(SharpParamError::RegimeProblemMismatch {
                         index: idx,
-                        reason: "goal right-hand side differs from regime 0".to_string(),
+                        reason: "upper-bound goal must share the same parameter-only bound side across regimes".to_string(),
                     });
                 }
             }
@@ -909,19 +1014,16 @@ pub fn verify_piecewise_sharp(
         }
     }
 
-    let coverage = match (&thm.split_expr, &thm.split_threshold) {
-        (Some(_), None) | (None, Some(_)) => {
-            return Err(SharpParamError::IncompleteSplitSpecification);
-        }
-        (None, None) => {
-            if thm.regimes.len() != 1 {
+    let (coverage, partition_steps) = match partition {
+        PartitionCert::SingleRegime => {
+            if regimes.len() != 1 {
                 return Err(SharpParamError::MissingSplitSpecification);
             }
-            let extra_count = thm.regimes[0]
+            let extra_count = regimes[0]
                 .param_assumptions
                 .iter()
                 .filter(|rel| {
-                    !thm.global_param_assumptions
+                    !global_param_assumptions
                         .iter()
                         .any(|g| relations_equivalent(rel, g, limits))
                 })
@@ -932,13 +1034,16 @@ pub fn verify_piecewise_sharp(
                         .to_string(),
                 ));
             }
-            PiecewiseCoverage::SingleRegime
+            (PiecewiseCoverage::SingleRegime, 0usize)
         }
-        (Some(split_expr), Some(split_threshold)) => {
-            if thm.regimes.len() != 2 {
+        PartitionCert::ExhaustiveBinarySplit {
+            split_expr,
+            split_threshold,
+        } => {
+            if regimes.len() != 2 {
                 return Err(SharpParamError::RegimeCoverageGap(format!(
                     "binary split requires exactly 2 regimes, found {}",
-                    thm.regimes.len()
+                    regimes.len()
                 )));
             }
             let lhs_poly = check_total_poly(split_expr, &global_param_set, limits, "split_expr")?;
@@ -956,12 +1061,12 @@ pub fn verify_piecewise_sharp(
             }
 
             let mut sides = Vec::with_capacity(2);
-            for (idx, regime) in thm.regimes.iter().enumerate() {
+            for (idx, regime) in regimes.iter().enumerate() {
                 let extra: Vec<&Relation> = regime
                     .param_assumptions
                     .iter()
                     .filter(|rel| {
-                        !thm.global_param_assumptions
+                        !global_param_assumptions
                             .iter()
                             .any(|g| relations_equivalent(rel, g, limits))
                     })
@@ -988,13 +1093,175 @@ pub fn verify_piecewise_sharp(
                     sides[0], sides[1]
                 )));
             }
-            PiecewiseCoverage::ExhaustiveBinarySplit
+            (PiecewiseCoverage::ExhaustiveBinarySplit, 0usize)
+        }
+        PartitionCert::ExhaustiveChainSplit {
+            phase_expr,
+            thresholds,
+            ordering_certs,
+        } => {
+            let k = regimes.len();
+            if k < 3 {
+                return Err(SharpParamError::RegimeCoverageGap(format!(
+                    "chain split requires at least 3 regimes, found {k}"
+                )));
+            }
+            if thresholds.len() != k - 1 {
+                return Err(SharpParamError::RegimeCoverageGap(format!(
+                    "chain split with {k} regimes requires {} thresholds, found {}",
+                    k - 1,
+                    thresholds.len()
+                )));
+            }
+            if ordering_certs.len() != k - 2 {
+                return Err(SharpParamError::OrderingCertCountMismatch {
+                    expected: k - 2,
+                    actual: ordering_certs.len(),
+                });
+            }
+
+            let phase_poly = check_total_poly(phase_expr, &global_param_set, limits, "phase_expr")?;
+            let mut threshold_polys = Vec::with_capacity(thresholds.len());
+            let mut diff_polys = Vec::with_capacity(thresholds.len());
+            for (t_idx, tau) in thresholds.iter().enumerate() {
+                let tau_poly = check_total_poly(tau, &global_param_set, limits, "thresholds")?;
+                let diff_poly = phase_poly.sub(&tau_poly, limits)?;
+                if diff_poly.is_zero() {
+                    return Err(SharpParamError::InvalidSplitExpr(format!(
+                        "phase_expr and thresholds[{t_idx}] are identically equal"
+                    )));
+                }
+                threshold_polys.push(tau_poly);
+                diff_polys.push(diff_poly);
+            }
+            for i in 0..(k - 2) {
+                if threshold_polys[i] == threshold_polys[i + 1] {
+                    return Err(SharpParamError::InvalidSplitExpr(format!(
+                        "adjacent thresholds {i} and {} are identically equal",
+                        i + 1
+                    )));
+                }
+            }
+
+            // Independently replay every L0 ordering proof `thresholds[i] <= thresholds[i + 1]`
+            // under `global_param_assumptions` alone.
+            let mut ordering_steps = 0usize;
+            for (idx, cert) in ordering_certs.iter().enumerate() {
+                let order_problem = Problem {
+                    variables: params.to_vec(),
+                    assumptions: global_param_assumptions.to_vec(),
+                    goal: Relation {
+                        lhs: thresholds[idx].clone(),
+                        op: RelOp::Le,
+                        rhs: thresholds[idx + 1].clone(),
+                    },
+                };
+                verify_proof(&order_problem, cert, limits).map_err(|source| {
+                    SharpParamError::ThresholdOrderingProofFailed { index: idx, source }
+                })?;
+                ordering_steps = ordering_steps.saturating_add(cert.step_count());
+            }
+
+            // Verify exact regime boundary assumptions and exhaustive boundary pairs.
+            let mut upper_bounds = Vec::with_capacity(k - 1);
+            let mut lower_bounds = Vec::with_capacity(k - 1);
+            for (idx, regime) in regimes.iter().enumerate() {
+                let extra: Vec<&Relation> = regime
+                    .param_assumptions
+                    .iter()
+                    .filter(|rel| {
+                        !global_param_assumptions
+                            .iter()
+                            .any(|g| relations_equivalent(rel, g, limits))
+                    })
+                    .collect();
+                if idx == 0 {
+                    if extra.len() != 1 {
+                        return Err(SharpParamError::RegimeCoverageGap(format!(
+                            "chain regime 0 must add exactly 1 upper-bound assumption beyond global assumptions, found {}",
+                            extra.len()
+                        )));
+                    }
+                    let side = classify_split_relation(extra[0], &diff_polys[0], limits)
+                        .filter(|s| matches!(s, HalfLine::Lt | HalfLine::Le))
+                        .ok_or_else(|| {
+                            SharpParamError::RegimeCoverageGap(format!(
+                                "chain regime 0 assumption '{}' must bound {} <= {}",
+                                extra[0], phase_expr, thresholds[0]
+                            ))
+                        })?;
+                    upper_bounds.push(side);
+                } else if idx == k - 1 {
+                    if extra.len() != 1 {
+                        return Err(SharpParamError::RegimeCoverageGap(format!(
+                            "chain regime {idx} must add exactly 1 lower-bound assumption beyond global assumptions, found {}",
+                            extra.len()
+                        )));
+                    }
+                    let side = classify_split_relation(extra[0], &diff_polys[k - 2], limits)
+                        .filter(|s| matches!(s, HalfLine::Gt | HalfLine::Ge))
+                        .ok_or_else(|| {
+                            SharpParamError::RegimeCoverageGap(format!(
+                                "chain regime {idx} assumption '{}' must bound {} >= {}",
+                                extra[0],
+                                phase_expr,
+                                thresholds[k - 2]
+                            ))
+                        })?;
+                    lower_bounds.push(side);
+                } else {
+                    if extra.len() != 2 {
+                        return Err(SharpParamError::RegimeCoverageGap(format!(
+                            "interior chain regime {idx} must add exactly 2 boundary assumptions beyond global assumptions, found {}",
+                            extra.len()
+                        )));
+                    }
+                    let (lo, hi) = match_interior_chain_pair(
+                        extra[0],
+                        extra[1],
+                        &diff_polys[idx - 1],
+                        &diff_polys[idx],
+                        limits,
+                    )
+                    .or_else(|| {
+                        match_interior_chain_pair(
+                            extra[1],
+                            extra[0],
+                            &diff_polys[idx - 1],
+                            &diff_polys[idx],
+                            limits,
+                        )
+                    })
+                    .ok_or_else(|| {
+                        SharpParamError::RegimeCoverageGap(format!(
+                            "interior chain regime {idx} assumptions ('{}', '{}') do not match {} in [{}, {}]",
+                            extra[0],
+                            extra[1],
+                            phase_expr,
+                            thresholds[idx - 1],
+                            thresholds[idx]
+                        ))
+                    })?;
+                    lower_bounds.push(lo);
+                    upper_bounds.push(hi);
+                }
+            }
+
+            for j in 0..(k - 1) {
+                if !is_exhaustive_pair(upper_bounds[j], lower_bounds[j]) {
+                    return Err(SharpParamError::RegimeCoverageGap(format!(
+                        "chain boundary {j} pair ({:?}, {:?}) at threshold {} does not exhaust the parameter domain",
+                        upper_bounds[j], lower_bounds[j], thresholds[j]
+                    )));
+                }
+            }
+            (PiecewiseCoverage::ExhaustiveChainSplit, ordering_steps)
         }
     };
 
-    let mut regime_verdicts = Vec::with_capacity(thm.regimes.len());
-    let mut total_steps = 0usize;
-    for (index, regime) in thm.regimes.iter().enumerate() {
+    let mut regime_verdicts = Vec::with_capacity(regimes.len());
+    let mut total_steps = partition_steps;
+    for (index, regime) in regimes.iter().enumerate() {
         let verdict = verify_sharp_parametric(regime, limits).map_err(|source| {
             SharpParamError::RegimeFailed {
                 index,
@@ -1011,6 +1278,100 @@ pub fn verify_piecewise_sharp(
         regime_verdicts,
         total_steps,
     })
+}
+
+/// Replay and verify a piecewise sharp parametric theorem and its regime coverage.
+///
+/// For a single regime with no split specification, verifies that the regime adds no
+/// extra parameter constraints beyond `global_param_assumptions`.
+///
+/// For two regimes with `split_expr` and `split_threshold`, verifies that both expressions
+/// are total polynomials in `params` and that the two regimes add an exact exhaustive
+/// half-line partition (`<` vs `>=`, `<=` vs `>`, or `<=` vs `>=`).
+pub fn verify_piecewise_sharp(
+    thm: &PiecewiseSharpTheorem,
+    limits: PolyLimits,
+) -> Result<PiecewiseVerdict, SharpParamError> {
+    let partition = match (&thm.split_expr, &thm.split_threshold) {
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(SharpParamError::IncompleteSplitSpecification);
+        }
+        (None, None) => PartitionCert::SingleRegime,
+        (Some(split_expr), Some(split_threshold)) => PartitionCert::ExhaustiveBinarySplit {
+            split_expr: split_expr.clone(),
+            split_threshold: split_threshold.clone(),
+        },
+    };
+    verify_piecewise_core(
+        &thm.params,
+        &thm.global_param_assumptions,
+        &thm.regimes,
+        &partition,
+        limits,
+    )
+}
+
+/// Replay and verify a `PiecewiseSharpTheorem` using an explicit `PartitionCert`.
+///
+/// Supports `SingleRegime`, `ExhaustiveBinarySplit`, and multi-phase (`K >= 3`)
+/// `ExhaustiveChainSplit` partitions. Rejects conflicting `split_expr` or
+/// `split_threshold` fields on `thm`.
+pub fn verify_piecewise_sharp_with_partition(
+    thm: &PiecewiseSharpTheorem,
+    partition: &PartitionCert,
+    limits: PolyLimits,
+) -> Result<PiecewiseVerdict, SharpParamError> {
+    match partition {
+        PartitionCert::SingleRegime | PartitionCert::ExhaustiveChainSplit { .. } => {
+            if thm.split_expr.is_some() || thm.split_threshold.is_some() {
+                return Err(SharpParamError::InvalidSplitExpr(
+                    "split_expr and split_threshold must be None for SingleRegime or ExhaustiveChainSplit"
+                        .to_string(),
+                ));
+            }
+        }
+        PartitionCert::ExhaustiveBinarySplit {
+            split_expr,
+            split_threshold,
+        } => {
+            if let Some(se) = &thm.split_expr
+                && se != split_expr
+            {
+                return Err(SharpParamError::InvalidSplitExpr(
+                    "split_expr conflicts with PartitionCert::ExhaustiveBinarySplit".to_string(),
+                ));
+            }
+            if let Some(st) = &thm.split_threshold
+                && st != split_threshold
+            {
+                return Err(SharpParamError::InvalidSplitExpr(
+                    "split_threshold conflicts with PartitionCert::ExhaustiveBinarySplit"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+    verify_piecewise_core(
+        &thm.params,
+        &thm.global_param_assumptions,
+        &thm.regimes,
+        partition,
+        limits,
+    )
+}
+
+/// Replay and verify a self-contained `PartitionedPiecewiseSharpTheorem`.
+pub fn verify_partitioned_piecewise_sharp(
+    thm: &PartitionedPiecewiseSharpTheorem,
+    limits: PolyLimits,
+) -> Result<PiecewiseVerdict, SharpParamError> {
+    verify_piecewise_core(
+        &thm.params,
+        &thm.global_param_assumptions,
+        &thm.regimes,
+        &thm.partition,
+        limits,
+    )
 }
 
 #[cfg(test)]
@@ -2573,6 +2934,678 @@ mod tests {
                 Err(SharpParamError::NonTotalUnusedWitness(v)) if v == "v"
             ));
         }
+        Ok(())
+    }
+
+    fn const_zero_cert() -> ProofCert {
+        ProofCert {
+            radical_lifts: vec![],
+            homogenization: None,
+            case_split: None,
+            steps: vec![L0Rule::ConstZero],
+            denom_guards: vec![],
+            conclusion: 0,
+        }
+    }
+
+    fn assume_cert(idx: usize) -> ProofCert {
+        ProofCert {
+            radical_lifts: vec![],
+            homogenization: None,
+            case_split: None,
+            steps: vec![L0Rule::Assume(idx)],
+            denom_guards: vec![],
+            conclusion: 0,
+        }
+    }
+
+    /// Build a `b + 1 > 0` proof given `b > 0` at assumption index `b_idx`.
+    fn b_plus_one_pos_cert(b_idx: usize) -> ProofCert {
+        ProofCert {
+            radical_lifts: vec![],
+            homogenization: None,
+            case_split: None,
+            steps: vec![
+                L0Rule::Assume(b_idx),
+                L0Rule::ConstPos(rat(1, 1)),
+                L0Rule::AddNonNeg(0, 1),
+            ],
+            denom_guards: vec![],
+            conclusion: 2,
+        }
+    }
+
+    /// Build a 3-regime (`K = 3`) `ExhaustiveChainSplit` piecewise sharp theorem:
+    /// Minimize `(u - a)^2` over `b <= u <= 2*b + 1` on `a > 0, b > 0` with ordered
+    /// parametric thresholds `b <= 2*b + 1`.
+    fn build_chain_3_theorem()
+    -> Result<PartitionedPiecewiseSharpTheorem, Box<dyn std::error::Error>> {
+        let params = vec!["a".into(), "b".into()];
+        let global_param_assumptions = vec![parse_relation("a > 0")?, parse_relation("b > 0")?];
+        let vars = vec!["u".into()];
+        let state_assumptions = vec![parse_relation("u >= b")?, parse_relation("u <= 2*b + 1")?];
+
+        // Regime 0: a <= b |- (u - a)^2 >= (b - a)^2, attained at u = b.
+        let r0_bound = ProofCert {
+            radical_lifts: vec![],
+            homogenization: None,
+            case_split: None,
+            steps: vec![
+                L0Rule::Assume(2),                     // 0: b - a >= 0
+                L0Rule::Assume(3),                     // 1: u - b >= 0
+                L0Rule::SquareNonNeg(parse("u - b")?), // 2: (u - b)^2 >= 0
+                L0Rule::ConstPos(rat(2, 1)),           // 3: 2 > 0
+                L0Rule::MulNonNeg(1, 0),               // 4: (u - b)*(b - a) >= 0
+                L0Rule::MulNonNeg(3, 4),               // 5: 2*(u - b)*(b - a) >= 0
+                L0Rule::AddNonNeg(2, 5),               // 6: sum >= 0
+                L0Rule::PolyIdentity {
+                    target: parse("(u - a)^2 - (b - a)^2")?,
+                    base: Some(6),
+                    ideal_terms: vec![],
+                }, // 7
+            ],
+            denom_guards: vec![],
+            conclusion: 7,
+        };
+        let mut r0_wm = BTreeMap::new();
+        r0_wm.insert("u".into(), parse("b")?);
+        let r0 = SharpParametricTheorem {
+            params: params.clone(),
+            param_assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("a <= b")?,
+            ],
+            vars: vars.clone(),
+            state_assumptions: state_assumptions.clone(),
+            goal: parse_relation("(u - a)^2 >= (b - a)^2")?,
+            bound_cert: r0_bound,
+            sharpness: SharpnessCert::Attained {
+                witness_map: r0_wm,
+                aux_vars: vec![],
+                aux_assumptions: vec![],
+                aux_witness_map: BTreeMap::new(),
+                aux_feasibility_certs: vec![],
+                feasibility_certs: vec![const_zero_cert(), b_plus_one_pos_cert(1)],
+                equality_cert: const_zero_cert(),
+            },
+        };
+
+        // Regime 1: a <= 2*b + 1, b <= a |- (u - a)^2 >= 0, attained at u = a.
+        // Intentionally lists upper bound first and uses canonical `b <= a` form.
+        let r1_bound = ProofCert {
+            radical_lifts: vec![],
+            homogenization: None,
+            case_split: None,
+            steps: vec![L0Rule::SquareNonNeg(parse("u - a")?)],
+            denom_guards: vec![],
+            conclusion: 0,
+        };
+        let mut r1_wm = BTreeMap::new();
+        r1_wm.insert("u".into(), parse("a")?);
+        let r1 = SharpParametricTheorem {
+            params: params.clone(),
+            param_assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("a <= 2*b + 1")?,
+                parse_relation("b <= a")?,
+            ],
+            vars: vars.clone(),
+            state_assumptions: state_assumptions.clone(),
+            goal: parse_relation("(u - a)^2 >= 0")?,
+            bound_cert: r1_bound,
+            sharpness: SharpnessCert::Attained {
+                witness_map: r1_wm,
+                aux_vars: vec![],
+                aux_assumptions: vec![],
+                aux_witness_map: BTreeMap::new(),
+                aux_feasibility_certs: vec![],
+                feasibility_certs: vec![assume_cert(3), assume_cert(2)],
+                equality_cert: const_zero_cert(),
+            },
+        };
+
+        // Regime 2: a >= 2*b + 1 |- (u - a)^2 >= (a - 2*b - 1)^2, attained at u = 2*b + 1.
+        let r2_bound = ProofCert {
+            radical_lifts: vec![],
+            homogenization: None,
+            case_split: None,
+            steps: vec![
+                L0Rule::Assume(2),                           // 0: a - 2*b - 1 >= 0
+                L0Rule::Assume(4),                           // 1: 2*b + 1 - u >= 0
+                L0Rule::SquareNonNeg(parse("2*b + 1 - u")?), // 2: (2*b + 1 - u)^2 >= 0
+                L0Rule::ConstPos(rat(2, 1)),                 // 3: 2 > 0
+                L0Rule::MulNonNeg(1, 0),                     // 4: (2*b + 1 - u)*(a - 2*b - 1) >= 0
+                L0Rule::MulNonNeg(3, 4),                     // 5: 2*(...) >= 0
+                L0Rule::AddNonNeg(2, 5),                     // 6: sum >= 0
+                L0Rule::PolyIdentity {
+                    target: parse("(u - a)^2 - (a - 2*b - 1)^2")?,
+                    base: Some(6),
+                    ideal_terms: vec![],
+                }, // 7
+            ],
+            denom_guards: vec![],
+            conclusion: 7,
+        };
+        let mut r2_wm = BTreeMap::new();
+        r2_wm.insert("u".into(), parse("2*b + 1")?);
+        let r2 = SharpParametricTheorem {
+            params: params.clone(),
+            param_assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("a >= 2*b + 1")?,
+            ],
+            vars,
+            state_assumptions,
+            goal: parse_relation("(u - a)^2 >= (a - 2*b - 1)^2")?,
+            bound_cert: r2_bound,
+            sharpness: SharpnessCert::Attained {
+                witness_map: r2_wm,
+                aux_vars: vec![],
+                aux_assumptions: vec![],
+                aux_witness_map: BTreeMap::new(),
+                aux_feasibility_certs: vec![],
+                feasibility_certs: vec![b_plus_one_pos_cert(1), const_zero_cert()],
+                equality_cert: const_zero_cert(),
+            },
+        };
+
+        Ok(PartitionedPiecewiseSharpTheorem {
+            params,
+            global_param_assumptions,
+            regimes: vec![r0, r1, r2],
+            coverage_note: "3-phase chain partition of a across b <= 2*b + 1".into(),
+            partition: PartitionCert::ExhaustiveChainSplit {
+                phase_expr: parse("a")?,
+                thresholds: vec![parse("b")?, parse("2*b + 1")?],
+                ordering_certs: vec![b_plus_one_pos_cert(1)],
+            },
+        })
+    }
+
+    /// Build a 4-regime (`K = 4`) `ExhaustiveChainSplit` piecewise sharp theorem:
+    /// Minimize `(u - a)^2 + (v - a)^2` over `b <= u <= 2*b`, `2*b <= v <= 3*b + 1`
+    /// on `a > 0, b > 0` with ordered parametric thresholds `b <= 2*b <= 3*b + 1`,
+    /// exercising all three exhaustive boundary pairs: `(<, >=)`, `(<=, >)`, `(<=, >=)`.
+    fn build_chain_4_theorem()
+    -> Result<PartitionedPiecewiseSharpTheorem, Box<dyn std::error::Error>> {
+        let params = vec!["a".into(), "b".into()];
+        let global_param_assumptions = vec![parse_relation("a > 0")?, parse_relation("b > 0")?];
+        let vars = vec!["u".into(), "v".into()];
+        let state_assumptions = vec![
+            parse_relation("u >= b")?,
+            parse_relation("u <= 2*b")?,
+            parse_relation("v >= 2*b")?,
+            parse_relation("v <= 3*b + 1")?,
+        ];
+
+        // Regime 0: a < b |- (u - a)^2 + (v - a)^2 >= (b - a)^2 + (2*b - a)^2, attained at (b, 2*b).
+        let r0_bound = ProofCert {
+            radical_lifts: vec![],
+            homogenization: None,
+            case_split: None,
+            steps: vec![
+                L0Rule::Assume(1),                       // 0: b > 0
+                L0Rule::Assume(2),                       // 1: b - a > 0
+                L0Rule::Assume(3),                       // 2: u - b >= 0
+                L0Rule::Assume(5),                       // 3: v - 2*b >= 0
+                L0Rule::ConstPos(rat(2, 1)),             // 4: 2 > 0
+                L0Rule::AddNonNeg(1, 0),                 // 5: 2*b - a > 0
+                L0Rule::SquareNonNeg(parse("u - b")?),   // 6
+                L0Rule::MulNonNeg(2, 1),                 // 7: (u - b)*(b - a) >= 0
+                L0Rule::MulNonNeg(4, 7),                 // 8: 2*(u - b)*(b - a) >= 0
+                L0Rule::AddNonNeg(6, 8),                 // 9: u-part >= 0
+                L0Rule::SquareNonNeg(parse("v - 2*b")?), // 10
+                L0Rule::MulNonNeg(3, 5),                 // 11: (v - 2*b)*(2*b - a) >= 0
+                L0Rule::MulNonNeg(4, 11),                // 12: 2*(v - 2*b)*(2*b - a) >= 0
+                L0Rule::AddNonNeg(10, 12),               // 13: v-part >= 0
+                L0Rule::AddNonNeg(9, 13),                // 14: total >= 0
+                L0Rule::PolyIdentity {
+                    target: parse("(u - a)^2 + (v - a)^2 - ((b - a)^2 + (2*b - a)^2)")?,
+                    base: Some(14),
+                    ideal_terms: vec![],
+                }, // 15
+            ],
+            denom_guards: vec![],
+            conclusion: 15,
+        };
+        let mut r0_wm = BTreeMap::new();
+        r0_wm.insert("u".into(), parse("b")?);
+        r0_wm.insert("v".into(), parse("2*b")?);
+        let r0 = SharpParametricTheorem {
+            params: params.clone(),
+            param_assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("a < b")?,
+            ],
+            vars: vars.clone(),
+            state_assumptions: state_assumptions.clone(),
+            goal: parse_relation("(u - a)^2 + (v - a)^2 >= (b - a)^2 + (2*b - a)^2")?,
+            bound_cert: r0_bound,
+            sharpness: SharpnessCert::Attained {
+                witness_map: r0_wm,
+                aux_vars: vec![],
+                aux_assumptions: vec![],
+                aux_witness_map: BTreeMap::new(),
+                aux_feasibility_certs: vec![],
+                feasibility_certs: vec![
+                    const_zero_cert(),
+                    assume_cert(1),
+                    const_zero_cert(),
+                    b_plus_one_pos_cert(1),
+                ],
+                equality_cert: const_zero_cert(),
+            },
+        };
+
+        // Regime 1: a >= b, a <= 2*b |- (u - a)^2 + (v - a)^2 >= (2*b - a)^2, attained at (a, 2*b).
+        let r1_bound = ProofCert {
+            radical_lifts: vec![],
+            homogenization: None,
+            case_split: None,
+            steps: vec![
+                L0Rule::Assume(3),                       // 0: 2*b - a >= 0
+                L0Rule::Assume(6),                       // 1: v - 2*b >= 0
+                L0Rule::ConstPos(rat(2, 1)),             // 2: 2 > 0
+                L0Rule::SquareNonNeg(parse("u - a")?),   // 3
+                L0Rule::SquareNonNeg(parse("v - 2*b")?), // 4
+                L0Rule::MulNonNeg(1, 0),                 // 5: (v - 2*b)*(2*b - a) >= 0
+                L0Rule::MulNonNeg(2, 5),                 // 6: 2*(v - 2*b)*(2*b - a) >= 0
+                L0Rule::AddNonNeg(4, 6),                 // 7: v-part >= 0
+                L0Rule::AddNonNeg(3, 7),                 // 8: total >= 0
+                L0Rule::PolyIdentity {
+                    target: parse("(u - a)^2 + (v - a)^2 - (2*b - a)^2")?,
+                    base: Some(8),
+                    ideal_terms: vec![],
+                }, // 9
+            ],
+            denom_guards: vec![],
+            conclusion: 9,
+        };
+        let mut r1_wm = BTreeMap::new();
+        r1_wm.insert("u".into(), parse("a")?);
+        r1_wm.insert("v".into(), parse("2*b")?);
+        let r1 = SharpParametricTheorem {
+            params: params.clone(),
+            param_assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("a >= b")?,
+                parse_relation("a <= 2*b")?,
+            ],
+            vars: vars.clone(),
+            state_assumptions: state_assumptions.clone(),
+            goal: parse_relation("(u - a)^2 + (v - a)^2 >= (2*b - a)^2")?,
+            bound_cert: r1_bound,
+            sharpness: SharpnessCert::Attained {
+                witness_map: r1_wm,
+                aux_vars: vec![],
+                aux_assumptions: vec![],
+                aux_witness_map: BTreeMap::new(),
+                aux_feasibility_certs: vec![],
+                feasibility_certs: vec![
+                    assume_cert(2),
+                    assume_cert(3),
+                    const_zero_cert(),
+                    b_plus_one_pos_cert(1),
+                ],
+                equality_cert: const_zero_cert(),
+            },
+        };
+
+        // Regime 2: a > 2*b, a <= 3*b + 1 |- (u - a)^2 + (v - a)^2 >= (a - 2*b)^2, attained at (2*b, a).
+        let r2_bound = ProofCert {
+            radical_lifts: vec![],
+            homogenization: None,
+            case_split: None,
+            steps: vec![
+                L0Rule::Assume(2),                       // 0: a - 2*b > 0
+                L0Rule::Assume(5),                       // 1: 2*b - u >= 0
+                L0Rule::ConstPos(rat(2, 1)),             // 2: 2 > 0
+                L0Rule::SquareNonNeg(parse("2*b - u")?), // 3
+                L0Rule::MulNonNeg(1, 0),                 // 4: (2*b - u)*(a - 2*b) >= 0
+                L0Rule::MulNonNeg(2, 4),                 // 5: 2*(2*b - u)*(a - 2*b) >= 0
+                L0Rule::AddNonNeg(3, 5),                 // 6: u-part >= 0
+                L0Rule::SquareNonNeg(parse("v - a")?),   // 7
+                L0Rule::AddNonNeg(6, 7),                 // 8: total >= 0
+                L0Rule::PolyIdentity {
+                    target: parse("(u - a)^2 + (v - a)^2 - (a - 2*b)^2")?,
+                    base: Some(8),
+                    ideal_terms: vec![],
+                }, // 9
+            ],
+            denom_guards: vec![],
+            conclusion: 9,
+        };
+        let mut r2_wm = BTreeMap::new();
+        r2_wm.insert("u".into(), parse("2*b")?);
+        r2_wm.insert("v".into(), parse("a")?);
+        let r2 = SharpParametricTheorem {
+            params: params.clone(),
+            param_assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("a > 2*b")?,
+                parse_relation("a <= 3*b + 1")?,
+            ],
+            vars: vars.clone(),
+            state_assumptions: state_assumptions.clone(),
+            goal: parse_relation("(u - a)^2 + (v - a)^2 >= (a - 2*b)^2")?,
+            bound_cert: r2_bound,
+            sharpness: SharpnessCert::Attained {
+                witness_map: r2_wm,
+                aux_vars: vec![],
+                aux_assumptions: vec![],
+                aux_witness_map: BTreeMap::new(),
+                aux_feasibility_certs: vec![],
+                feasibility_certs: vec![
+                    assume_cert(1),
+                    const_zero_cert(),
+                    assume_cert(2),
+                    assume_cert(3),
+                ],
+                equality_cert: const_zero_cert(),
+            },
+        };
+
+        // Regime 3: a >= 3*b + 1 |- (u - a)^2 + (v - a)^2 >= (a - 2*b)^2 + (a - 3*b - 1)^2,
+        // attained at (2*b, 3*b + 1).
+        let r3_bound = ProofCert {
+            radical_lifts: vec![],
+            homogenization: None,
+            case_split: None,
+            steps: vec![
+                L0Rule::Assume(1),                           // 0: b > 0
+                L0Rule::Assume(2),                           // 1: a - 3*b - 1 >= 0
+                L0Rule::Assume(4),                           // 2: 2*b - u >= 0
+                L0Rule::Assume(6),                           // 3: 3*b + 1 - v >= 0
+                L0Rule::ConstPos(rat(1, 1)),                 // 4: 1 > 0
+                L0Rule::ConstPos(rat(2, 1)),                 // 5: 2 > 0
+                L0Rule::AddNonNeg(0, 4),                     // 6: b + 1 > 0
+                L0Rule::AddNonNeg(1, 6),                     // 7: a - 2*b > 0
+                L0Rule::SquareNonNeg(parse("2*b - u")?),     // 8
+                L0Rule::MulNonNeg(2, 7),                     // 9: (2*b - u)*(a - 2*b) >= 0
+                L0Rule::MulNonNeg(5, 9),                     // 10
+                L0Rule::AddNonNeg(8, 10),                    // 11: u-part >= 0
+                L0Rule::SquareNonNeg(parse("3*b + 1 - v")?), // 12
+                L0Rule::MulNonNeg(3, 1),                     // 13: (3*b + 1 - v)*(a - 3*b - 1) >= 0
+                L0Rule::MulNonNeg(5, 13),                    // 14
+                L0Rule::AddNonNeg(12, 14),                   // 15: v-part >= 0
+                L0Rule::AddNonNeg(11, 15),                   // 16: total >= 0
+                L0Rule::PolyIdentity {
+                    target: parse("(u - a)^2 + (v - a)^2 - ((a - 2*b)^2 + (a - 3*b - 1)^2)")?,
+                    base: Some(16),
+                    ideal_terms: vec![],
+                }, // 17
+            ],
+            denom_guards: vec![],
+            conclusion: 17,
+        };
+        let mut r3_wm = BTreeMap::new();
+        r3_wm.insert("u".into(), parse("2*b")?);
+        r3_wm.insert("v".into(), parse("3*b + 1")?);
+        let r3 = SharpParametricTheorem {
+            params: params.clone(),
+            param_assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("a >= 3*b + 1")?,
+            ],
+            vars,
+            state_assumptions,
+            goal: parse_relation("(u - a)^2 + (v - a)^2 >= (a - 2*b)^2 + (a - 3*b - 1)^2")?,
+            bound_cert: r3_bound,
+            sharpness: SharpnessCert::Attained {
+                witness_map: r3_wm,
+                aux_vars: vec![],
+                aux_assumptions: vec![],
+                aux_witness_map: BTreeMap::new(),
+                aux_feasibility_certs: vec![],
+                feasibility_certs: vec![
+                    assume_cert(1),
+                    const_zero_cert(),
+                    b_plus_one_pos_cert(1),
+                    const_zero_cert(),
+                ],
+                equality_cert: const_zero_cert(),
+            },
+        };
+
+        Ok(PartitionedPiecewiseSharpTheorem {
+            params,
+            global_param_assumptions,
+            regimes: vec![r0, r1, r2, r3],
+            coverage_note: "4-phase chain partition of a across b <= 2*b <= 3*b + 1".into(),
+            partition: PartitionCert::ExhaustiveChainSplit {
+                phase_expr: parse("a")?,
+                thresholds: vec![parse("b")?, parse("2*b")?, parse("3*b + 1")?],
+                ordering_certs: vec![assume_cert(1), b_plus_one_pos_cert(1)],
+            },
+        })
+    }
+
+    #[test]
+    fn positive_chain_split_k3_and_k4_verified() -> Result<(), Box<dyn std::error::Error>> {
+        // K = 3 via both `verify_partitioned_piecewise_sharp` and `verify_piecewise_sharp_with_partition`.
+        let thm3 = build_chain_3_theorem()?;
+        let v3 = verify_partitioned_piecewise_sharp(&thm3, PolyLimits::default())?;
+        assert_eq!(v3.evidence, EvidenceLevel::Proved);
+        assert_eq!(v3.coverage, PiecewiseCoverage::ExhaustiveChainSplit);
+        assert_eq!(v3.regime_verdicts.len(), 3);
+        let expected_steps_3 = 3usize
+            + v3.regime_verdicts
+                .iter()
+                .map(|rv| rv.total_steps)
+                .sum::<usize>();
+        assert_eq!(v3.total_steps, expected_steps_3);
+
+        let pw3 = PiecewiseSharpTheorem {
+            params: thm3.params.clone(),
+            global_param_assumptions: thm3.global_param_assumptions.clone(),
+            regimes: thm3.regimes.clone(),
+            coverage_note: thm3.coverage_note.clone(),
+            split_expr: None,
+            split_threshold: None,
+        };
+        let v3_alt =
+            verify_piecewise_sharp_with_partition(&pw3, &thm3.partition, PolyLimits::default())?;
+        assert_eq!(v3_alt, v3);
+
+        // K = 4 with mixed strict/non-strict boundaries (< vs >=, <= vs >, <= vs >=).
+        let thm4 = build_chain_4_theorem()?;
+        let v4 = verify_partitioned_piecewise_sharp(&thm4, PolyLimits::default())?;
+        assert_eq!(v4.evidence, EvidenceLevel::Proved);
+        assert_eq!(v4.coverage, PiecewiseCoverage::ExhaustiveChainSplit);
+        assert_eq!(v4.regime_verdicts.len(), 4);
+        let expected_steps_4 = (1usize + 3usize)
+            + v4.regime_verdicts
+                .iter()
+                .map(|rv| rv.total_steps)
+                .sum::<usize>();
+        assert_eq!(v4.total_steps, expected_steps_4);
+        Ok(())
+    }
+
+    #[test]
+    fn negative_chain_split_inverted_thresholds_and_bad_ordering_fail()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 1. Inverted thresholds (tau_0 = 2*b + 1 > tau_1 = b) must fail ordering replay.
+        let mut inverted = build_chain_3_theorem()?;
+        if let PartitionCert::ExhaustiveChainSplit {
+            ref mut thresholds, ..
+        } = inverted.partition
+        {
+            thresholds.swap(0, 1);
+        }
+        assert!(matches!(
+            verify_partitioned_piecewise_sharp(&inverted, PolyLimits::default()),
+            Err(SharpParamError::ThresholdOrderingProofFailed { index: 0, .. })
+        ));
+
+        // 2. Wrong ordering_certs count (0 instead of 1, and 2 instead of 1).
+        let mut too_few_certs = build_chain_3_theorem()?;
+        if let PartitionCert::ExhaustiveChainSplit {
+            ref mut ordering_certs,
+            ..
+        } = too_few_certs.partition
+        {
+            ordering_certs.clear();
+        }
+        assert!(matches!(
+            verify_partitioned_piecewise_sharp(&too_few_certs, PolyLimits::default()),
+            Err(SharpParamError::OrderingCertCountMismatch {
+                expected: 1,
+                actual: 0
+            })
+        ));
+
+        let mut too_many_certs = build_chain_3_theorem()?;
+        if let PartitionCert::ExhaustiveChainSplit {
+            ref mut ordering_certs,
+            ..
+        } = too_many_certs.partition
+        {
+            ordering_certs.push(b_plus_one_pos_cert(1));
+        }
+        assert!(matches!(
+            verify_partitioned_piecewise_sharp(&too_many_certs, PolyLimits::default()),
+            Err(SharpParamError::OrderingCertCountMismatch {
+                expected: 1,
+                actual: 2
+            })
+        ));
+
+        // 3. Identical adjacent thresholds (b, b) must be rejected.
+        let mut dup_thresholds = build_chain_3_theorem()?;
+        if let PartitionCert::ExhaustiveChainSplit {
+            ref mut thresholds,
+            ref mut ordering_certs,
+            ..
+        } = dup_thresholds.partition
+        {
+            thresholds[1] = parse("b")?;
+            ordering_certs[0] = const_zero_cert();
+        }
+        assert!(matches!(
+            verify_partitioned_piecewise_sharp(&dup_thresholds, PolyLimits::default()),
+            Err(SharpParamError::InvalidSplitExpr(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn negative_chain_split_missing_bounds_and_boundary_gaps_fail()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 1. Interior regime missing its upper bound (a <= 2*b + 1).
+        let mut missing_upper = build_chain_3_theorem()?;
+        missing_upper.regimes[1].param_assumptions.remove(2);
+        assert!(matches!(
+            verify_partitioned_piecewise_sharp(&missing_upper, PolyLimits::default()),
+            Err(SharpParamError::RegimeCoverageGap(_))
+        ));
+
+        // 2. Interior regime missing its lower bound (b <= a).
+        let mut missing_lower = build_chain_3_theorem()?;
+        missing_lower.regimes[1].param_assumptions.remove(3);
+        assert!(matches!(
+            verify_partitioned_piecewise_sharp(&missing_lower, PolyLimits::default()),
+            Err(SharpParamError::RegimeCoverageGap(_))
+        ));
+
+        // 3. Interior regime duplicating lower bound instead of providing upper bound.
+        let mut dup_lower = build_chain_3_theorem()?;
+        dup_lower.regimes[1].param_assumptions[2] = parse_relation("a >= b")?;
+        assert!(matches!(
+            verify_partitioned_piecewise_sharp(&dup_lower, PolyLimits::default()),
+            Err(SharpParamError::RegimeCoverageGap(_))
+        ));
+
+        // 4. Strict-strict boundary gap (`a < b` paired with `a > b`) at boundary 0.
+        let mut strict_gap = build_chain_4_theorem()?;
+        strict_gap.regimes[1].param_assumptions[2] = parse_relation("a > b")?;
+        assert!(matches!(
+            verify_partitioned_piecewise_sharp(&strict_gap, PolyLimits::default()),
+            Err(SharpParamError::RegimeCoverageGap(_))
+        ));
+
+        // 5. Extra narrowing assumption on last regime (`a <= 100`).
+        let mut extra_narrow = build_chain_3_theorem()?;
+        extra_narrow.regimes[2]
+            .param_assumptions
+            .push(parse_relation("a <= 100")?);
+        assert!(matches!(
+            verify_partitioned_piecewise_sharp(&extra_narrow, PolyLimits::default()),
+            Err(SharpParamError::RegimeCoverageGap(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn negative_chain_split_scope_objective_and_arity_fail()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 1. Threshold referencing a state variable (`u`) must fail scope check.
+        let mut state_in_threshold = build_chain_3_theorem()?;
+        if let PartitionCert::ExhaustiveChainSplit {
+            ref mut thresholds, ..
+        } = state_in_threshold.partition
+        {
+            thresholds[0] = parse("u")?;
+        }
+        assert!(matches!(
+            verify_partitioned_piecewise_sharp(&state_in_threshold, PolyLimits::default()),
+            Err(SharpParamError::OutOfScopeVariable(v, "thresholds")) if v == "u"
+        ));
+
+        // 2. Phase expression referencing a state variable (`u`) must fail scope check.
+        let mut state_in_phase = build_chain_3_theorem()?;
+        if let PartitionCert::ExhaustiveChainSplit {
+            ref mut phase_expr, ..
+        } = state_in_phase.partition
+        {
+            *phase_expr = parse("u")?;
+        }
+        assert!(matches!(
+            verify_partitioned_piecewise_sharp(&state_in_phase, PolyLimits::default()),
+            Err(SharpParamError::OutOfScopeVariable(v, "phase_expr")) if v == "u"
+        ));
+
+        // 3. Mismatched regime objective in regime 2.
+        let mut mismatched_obj = build_chain_3_theorem()?;
+        mismatched_obj.regimes[2].goal.lhs = parse("(u - a)^2 + 1")?;
+        assert!(matches!(
+            verify_partitioned_piecewise_sharp(&mismatched_obj, PolyLimits::default()),
+            Err(SharpParamError::RegimeProblemMismatch { index: 2, .. })
+        ));
+
+        // 4. Fewer than 3 regimes (K = 2) with ExhaustiveChainSplit must fail.
+        let mut too_few_regimes = build_chain_3_theorem()?;
+        too_few_regimes.regimes.pop();
+        assert!(matches!(
+            verify_partitioned_piecewise_sharp(&too_few_regimes, PolyLimits::default()),
+            Err(SharpParamError::RegimeCoverageGap(_))
+        ));
+
+        // 5. Conflicting split_expr on PiecewiseSharpTheorem with ExhaustiveChainSplit.
+        let thm3 = build_chain_3_theorem()?;
+        let conflicting_pw = PiecewiseSharpTheorem {
+            params: thm3.params.clone(),
+            global_param_assumptions: thm3.global_param_assumptions.clone(),
+            regimes: thm3.regimes.clone(),
+            coverage_note: thm3.coverage_note.clone(),
+            split_expr: Some(parse("a")?),
+            split_threshold: Some(parse("b")?),
+        };
+        assert!(matches!(
+            verify_piecewise_sharp_with_partition(
+                &conflicting_pw,
+                &thm3.partition,
+                PolyLimits::default()
+            ),
+            Err(SharpParamError::InvalidSplitExpr(_))
+        ));
         Ok(())
     }
 }

@@ -269,9 +269,31 @@ Detailed logs are archived in [docs/HISTORY.md](docs/HISTORY.md).
     `140/140` mutations rejected; `106/106` label-agnostic structural tail scans returned `0`
     matches across all `32` `TrackBRegistry` classes; `known method, exact-form priority unresolved`).
 
-### Stage 7 — Track A Multi-Phase ($K \ge 3$) Sharp Parametric Verifier & 3-/4-Var Discoveries (Next)
-- Extend `verify::sharp_param` to `ExhaustiveChainSplit` ($K \ge 3$ ordered threshold regimes
-  with certified L0 adjacent ordering proofs).
-- Discover and pure-L0 verify multi-phase ($K = 3, 4$) sharp parametric inequalities in 3 and 4
-  variables with exact counterexamples beyond each threshold and 100% mutation rejection.
-- Run `Gemini Helium (High)` literature audit and GPT 6.3 Astra soundness review before commit.
+### Stage 7 — Track A Multi-Phase ($K \ge 3$) Sharp Parametric Verifier & 3-/4-Var Discoveries (Done)
+**Deliverables.**
+- **Pure-Rust verifier upgrade ([sharp_param.rs](crates/verify/src/sharp_param.rs), zero C deps, `16/16` tests)**:
+  added `PartitionCert::ExhaustiveChainSplit`, `PartitionedPiecewiseSharpTheorem`, and
+  `verify_partitioned_piecewise_sharp` ($K \ge 3$ ordered threshold regimes with pure-L0 adjacent
+  `ordering_certs` replayed under `global_param_assumptions`), hardened after GPT 6.3 Astra **V1**
+  review to enforce parameter-only constant sides and consistent objective sides across regimes.
+- **6 distinct multi-phase pure-L0 theorems ([sharp_stage7.rs](crates/discover/src/bin/sharp_stage7.rs),
+  [TRACK_A_STAGE7_DISCOVERIES.md](docs/TRACK_A_STAGE7_DISCOVERIES.md), `2.66 s`)**:
+  - `4` with $K = 3$ and `2` with $K = 4$; `3` in 3 vars and `3` in 4 vars; `20` certified regimes;
+    `5/6` with symbolic parameter-dependent thresholds (`7A1`, `7A2`, `7B1`, `7B2`, `7C1`
+    asymmetric radical edge stationary point + $C^1$-smooth bifurcations, `7C2` four-stratum 4-var
+    simplex envelope).
+  - **`8,092 + 18 = 8,110`** pure-L0 steps replayed, **`46/46`** exact `BigRational`
+    counterexamples verified (`disproved`, 128-bit interval precision), **`55/55`** negative and
+    structural mutations rejected (`0` accepted).
+  - Audited by 47-query `Gemini Helium (High)` review (`known method, exact-form priority
+    unresolved` for all six theorems; reductions and classical special cases documented) and
+    GPT 6.3 Astra strict read-only review (V1 fixed, R1–R4 corrected).
+
+### Stage 8 — Next Search–Verify–Audit Cycle (Planned)
+- **Track B**: Full-PDF verification of highest-priority unresolved families against Cohen
+  `arXiv:2607.06581` / `arXiv:2409.06086`, Au `arXiv:2602.08721`, and Pilehrood `arXiv:1104.3659`;
+  explore higher-order ($p \ge 5$) harmonic-weight Fuss–Catalan series and new Row 138
+  hypergeometric transformation routes.
+- **Track A**: Extend `LemmaBank::LocalIndex` to weighted/parametric-constant and
+  radical-coefficient local bounds (addressing Stage 5 ablation diagnosis) and re-run paired
+  Suites 4–6 ablations; explore non-reducible $K \ge 3$ asymmetric radical envelopes.

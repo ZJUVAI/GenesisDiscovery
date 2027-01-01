@@ -1,6 +1,6 @@
 //! Suite 3 (Constants & PCF) benchmark runner, independent L0 replayer, and leak-free discovery.
 
-use prover::{PcfDiscoveryBudget, PcfSolveOutcome, discover_pcfs, solve_pcf};
+use prover::{PcfSolveOutcome, solve_pcf};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -243,29 +243,6 @@ pub fn render_pcf_scoreboard(outcomes: &[PcfItemOutcome]) -> String {
         out.push_str(&format!("| {cat} | {t} | {p} | {d} | {u} |\n"));
     }
     out
-}
-
-pub fn run_pcf_discover(out_path: &Path) -> Result<(usize, usize), String> {
-    let budget = PcfDiscoveryBudget::default();
-    let discovered = discover_pcfs(&budget);
-    if let Some(parent) = out_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create_dir_all: {e}"))?;
-    }
-    let mut buf = String::new();
-    let mut proved = 0usize;
-    let mut numeric = 0usize;
-    for d in &discovered {
-        match d.evidence {
-            EvidenceLevel::Proved => proved += 1,
-            EvidenceLevel::Numeric => numeric += 1,
-            _ => {}
-        }
-        let line = serde_json::to_string(d).map_err(|e| e.to_string())?;
-        buf.push_str(&line);
-        buf.push('\n');
-    }
-    fs::write(out_path, buf).map_err(|e| format!("write {}: {e}", out_path.display()))?;
-    Ok((proved, numeric))
 }
 
 #[cfg(test)]

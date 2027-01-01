@@ -10,6 +10,8 @@
 /checkpoints/
 benchmarks/*_solution.jsonl.gz
 **/__pycache__/
+**/.ruff_cache/
+/library/
 
 # Editor & OS files
 .DS_Store

@@ -218,7 +218,12 @@ impl Generator<'_> {
             return Some(c);
         }
         if self.opt.enabled("exact")
-            && let Some(c) = exact::prove(p, self.opt.enabled("boxes"), self.opt.enabled("ideal"))
+            && let Some(c) = exact::prove(
+                p,
+                self.opt.enabled("boxes"),
+                self.opt.enabled("ideal"),
+                self.opt.enabled("sections"),
+            )
         {
             self.stats.path.push("exact".into());
             return Some(c);

@@ -154,11 +154,11 @@ name = "bench"
 version = "0.1.0"
 dependencies = [
  "clap",
- "discover",
  "expr",
  "flate2",
  "num-bigint",
  "num-rational",
+ "num-traits",
  "proof",
  "prover",
  "rayon",
@@ -598,10 +598,16 @@ dependencies = [
 name = "discover"
 version = "0.1.0"
 dependencies = [
+ "algebra",
+ "clap",
+ "clarabel",
  "expr",
+ "flate2",
  "num-bigint",
+ "num-integer",
  "num-rational",
  "num-traits",
+ "proof",
  "prover",
  "rayon",
  "serde",
@@ -2235,6 +2241,7 @@ name = "verify"
 version = "0.1.0"
 dependencies = [
  "expr",
+ "flate2",
  "num-bigint",
  "num-rational",
  "num-traits",

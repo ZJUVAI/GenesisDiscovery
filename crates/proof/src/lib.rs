@@ -13,3 +13,4 @@ pub mod ideal;
 pub use facts::{DomainObligation, Sign};
 
 pub mod branches;
+pub mod series;

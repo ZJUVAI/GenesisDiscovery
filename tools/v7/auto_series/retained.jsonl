@@ -1,0 +1,155 @@
+{"row": [[-1, 0, 0, 0], -1, 3, 0, 2, 2, 1, 0, false, "ln3", -1, 2], "level": "numeric", "error_units_1e_525": 1183, "terms": 1152, "source": "base", "group": "retained", "id": 1}
+{"row": [[-1, 0, 0, 0], -1, 4, 0, 4, 4, 1, 0, false, "zeta3", -2, 5], "level": "numeric", "error_units_1e_525": 2255, "terms": 896, "source": "base", "group": "retained", "id": 2}
+{"row": [[-1, 0, 0, 0], -1, 8, 0, 2, 2, 1, 0, false, "ln2", -1, 3], "level": "numeric", "error_units_1e_525": 985, "terms": 640, "source": "base", "group": "retained", "id": 3}
+{"row": [[-1, 0, 0, 0], -1, 8, 0, 3, 3, 1, 0, false, "ln2sq", -1, 2], "level": "numeric", "error_units_1e_525": 653, "terms": 640, "source": "base", "group": "retained", "id": 4}
+{"row": [[-1, 0, 0, 0], -9, 16, 0, 2, 2, 1, 0, false, "ln2", -6, 5], "level": "numeric", "error_units_1e_525": 5533, "terms": 2176, "source": "base", "group": "retained", "id": 5}
+{"row": [[-1, 0, 0, 0], -9, 16, 0, 3, 3, 1, 0, false, "ln2sq", -2, 1], "level": "numeric", "error_units_1e_525": 1095, "terms": 2176, "source": "base", "group": "retained", "id": 6}
+{"row": [[-1, 0, 0, 0], 1, 2, 0, 2, 2, 1, 0, false, "pi", 1, 2], "level": "numeric", "error_units_1e_525": 1851, "terms": 1792, "source": "base", "group": "retained", "id": 7}
+{"row": [[-1, 0, 0, 0], 1, 2, 0, 3, 3, 1, 0, false, "pi2", 1, 8], "level": "numeric", "error_units_1e_525": 7447, "terms": 1792, "source": "base", "group": "retained", "id": 8}
+{"row": [[-1, 0, 0, 0], 1, 4, 0, 2, 2, 1, 0, false, "pi/r3", 1, 3], "level": "numeric", "error_units_1e_525": 1455, "terms": 896, "source": "base", "group": "retained", "id": 9}
+{"row": [[-1, 0, 0, 0], 1, 4, 0, 3, 3, 1, 0, false, "pi2", 1, 18], "level": "numeric", "error_units_1e_525": 8187, "terms": 896, "source": "base", "group": "retained", "id": 10}
+{"row": [[-1, 0, 0, 0], 3, 4, 0, 2, 2, 1, 0, false, "pi/r3", 2, 1], "level": "numeric", "error_units_1e_525": 2212, "terms": 4288, "source": "base", "group": "retained", "id": 11}
+{"row": [[-1, 0, 0, 0], 3, 4, 0, 3, 3, 1, 0, false, "pi2", 2, 9], "level": "numeric", "error_units_1e_525": 19794, "terms": 4288, "source": "base", "group": "retained", "id": 12}
+{"row": [[0, 0, 0, 0], 1, 2, 0, 2, 2, 1, 0, false, "ln2", 1, 1], "level": "numeric", "error_units_1e_525": 915, "terms": 1792, "source": "base", "group": "retained", "id": 13}
+{"row": [[0, 0, 0, 0], 1, 2, 0, 7, 7, 1, 0, false, "ln2", 2, 1], "level": "numeric", "error_units_1e_525": 5923, "terms": 1792, "source": "base", "group": "retained", "id": 14}
+{"row": [[0, 0, 0, 0], 1, 2, 1, 11, 11, 1, 0, false, "zeta3", 5, 8], "level": "numeric", "error_units_1e_525": 7390, "terms": 1792, "source": "base", "group": "retained", "id": 15}
+{"row": [[0, 0, 0, 0], 1, 2, 1, 7, 7, 1, 0, false, "pi2", 1, 12], "level": "numeric", "error_units_1e_525": 11127, "terms": 1792, "source": "base", "group": "retained", "id": 16}
+{"row": [[0, 0, 0, 0], 2, 3, 0, 2, 2, 1, 0, false, "ln3", 1, 1], "level": "numeric", "error_units_1e_525": 1623, "terms": 3072, "source": "base", "group": "retained", "id": 17}
+{"row": [[0, 0, 0, 0], 2, 3, 0, 7, 7, 1, 0, false, "ln3", 3, 1], "level": "numeric", "error_units_1e_525": 25254, "terms": 3072, "source": "base", "group": "retained", "id": 18}
+{"row": [[0, 0, 0, 0], 3, 4, 0, 2, 2, 1, 0, false, "ln2", 2, 1], "level": "numeric", "error_units_1e_525": 2196, "terms": 4288, "source": "base", "group": "retained", "id": 19}
+{"row": [[0, 0, 0, 0], 3, 4, 0, 7, 7, 1, 0, false, "ln2", 8, 1], "level": "numeric", "error_units_1e_525": 52486, "terms": 4288, "source": "base", "group": "retained", "id": 20}
+{"row": [[1, 0, 0, 0], 3, 4, 0, 8, 8, 1, 0, false, "ln3", 2, 1], "level": "numeric", "error_units_1e_525": 75305, "terms": 4288, "source": "base", "group": "retained", "id": 21}
+{"row": [[-1, 0, 0, 0], 1, 2, 1, 3, 11, 1, -1, false, "pi3", -1, 48], "level": "numeric", "error_units_1e_525": 45080, "terms": 1792, "source": "base", "group": "retained", "id": 22}
+{"row": [[-1, 0, 0, 0], 1, 2, 2, 3, 11, 1, -1, false, "pi4", -1, 384], "level": "numeric", "error_units_1e_525": 362114, "terms": 1792, "source": "base", "group": "retained", "id": 23}
+{"row": [[-1, 0, 0, 0], 1, 4, 1, 3, 11, 1, -1, false, "pi3/r3", -1, 162], "level": "numeric", "error_units_1e_525": 77337, "terms": 896, "source": "base", "group": "retained", "id": 24}
+{"row": [[-1, 0, 0, 0], 3, 4, 1, 3, 11, 1, -1, false, "pi3/r3", -4, 27], "level": "numeric", "error_units_1e_525": 60408, "terms": 4288, "source": "base", "group": "retained", "id": 25}
+{"row": [[0, 0, 0, 0], 1, 2, 1, 2, 7, 1, -1, false, "ln2sq", -1, 2], "level": "numeric", "error_units_1e_525": 1874, "terms": 1792, "source": "base", "group": "retained", "id": 26}
+{"row": [[0, 0, 0, 0], 3, 4, 1, 2, 7, 1, -1, false, "ln2sq", -2, 1], "level": "numeric", "error_units_1e_525": 2264, "terms": 4288, "source": "base", "group": "retained", "id": 27}
+{"row": [[1, 0, 0, 0], 3, 4, 0, 2, 7, 1, 1, false, "ln3", 2, 1], "level": "numeric", "error_units_1e_525": 69515, "terms": 4288, "source": "base", "group": "retained", "id": 28}
+{"row": [[1, 0, 0, 0], 3, 4, 0, 2, 8, 1, 1, false, "ln2", 4, 1], "level": "numeric", "error_units_1e_525": 75292, "terms": 4288, "source": "base", "group": "retained", "id": 29}
+{"row": [[-1, 0, 0, 0], 1, 2, 0, 3, 11, 2, -1, false, "pi3", -1, 48], "level": "numeric", "error_units_1e_525": 188936, "terms": 1792, "source": "base", "group": "retained", "id": 30}
+{"row": [[-1, 0, 0, 0], 1, 2, 1, 7, 8, 1, -2, false, "G", -4, 1], "level": "numeric", "error_units_1e_525": 979, "terms": 1792, "source": "base", "group": "retained", "id": 31}
+{"row": [[-1, 0, 0, 0], 1, 4, 2, 7, 8, 2, 1, false, "zeta3", 5, 3], "level": "numeric", "error_units_1e_525": 1402, "terms": 896, "source": "base", "group": "retained", "id": 32}
+{"row": [[0, 0, 0, 0], -1, 3, 0, 7, 8, 1, -2, false, "pi/r3", 1, 4], "level": "numeric", "error_units_1e_525": 21115, "terms": 1152, "source": "base", "group": "retained", "id": 33}
+{"row": [[0, 0, 0, 0], -1, 3, 1, 7, 8, 1, -2, false, "pi2", 1, 18], "level": "numeric", "error_units_1e_525": 11013, "terms": 1152, "source": "base", "group": "retained", "id": 34}
+{"row": [[0, 0, 0, 0], 1, 4, 0, 7, 8, 1, -2, false, "ln3", -2, 3], "level": "numeric", "error_units_1e_525": 9465, "terms": 896, "source": "base", "group": "retained", "id": 35}
+{"row": [[0, 0, 0, 0], 1, 9, 0, 2, 8, 1, -2, false, "ln3", -1, 4], "level": "numeric", "error_units_1e_525": 17751, "terms": 576, "source": "base", "group": "retained", "id": 36}
+{"row": [[0, 0, 0, 0], 1, 9, 0, 7, 8, 1, -2, false, "ln2", -3, 8], "level": "numeric", "error_units_1e_525": 20659, "terms": 576, "source": "base", "group": "retained", "id": 37}
+{"row": [[0, 0, 0, 0], 1, 9, 1, 7, 8, 1, -2, false, "ln2sq", -1, 2], "level": "numeric", "error_units_1e_525": 630, "terms": 576, "source": "base", "group": "retained", "id": 38}
+{"row": [[0, 0, 0, 0], 16, 25, 0, 7, 8, 1, -2, false, "ln3", -40, 9], "level": "numeric", "error_units_1e_525": 287442, "terms": 2752, "source": "base", "group": "retained", "id": 39}
+{"row": [[0, 0, 0, 0], 9, 25, 0, 7, 8, 1, -2, false, "ln2", -15, 8], "level": "numeric", "error_units_1e_525": 55295, "terms": 1216, "source": "base", "group": "retained", "id": 40}
+{"row": [[0, 0, 0, 0], 9, 25, 1, 7, 8, 1, -2, false, "ln2sq", -2, 1], "level": "numeric", "error_units_1e_525": 641, "terms": 1216, "source": "base", "group": "retained", "id": 41}
+{"row": [[-1, 0, 0, 0], 1, 4, 2, 2, 7, 1, -3, false, "zeta3", -1, 1], "level": "numeric", "error_units_1e_525": 472, "terms": 896, "source": "base", "group": "retained", "id": 42}
+{"row": [[0, 0, 0, 0], 1, 4, 0, 2, 8, 1, -3, false, "ln2", -2, 1], "level": "numeric", "error_units_1e_525": 7918, "terms": 896, "source": "base", "group": "retained", "id": 43}
+{"row": [[-1, 0, 0, 0], -1, 4, 3, 7, 8, 4, 1, false, "pi4", -2, 75], "level": "numeric", "error_units_1e_525": 35326, "terms": 896, "source": "base", "group": "retained", "id": 44}
+{"row": [[-1, 0, 0, 0], 1, 4, 2, 3, 11, 2, 3, false, "pi4", 1, 36], "level": "numeric", "error_units_1e_525": 16934, "terms": 896, "source": "base", "group": "retained", "id": 45}
+{"row": [[-1, 0, 0, 0], 3, 4, 0, 3, 11, 4, -1, false, "pi3/r3", -8, 27], "level": "numeric", "error_units_1e_525": 446328, "terms": 4288, "source": "base", "group": "retained", "id": 46}
+{"row": [[0, 0, 0, 0], 1, 4, 0, 2, 8, 2, -3, false, "ln3", -1, 1], "level": "numeric", "error_units_1e_525": 7908, "terms": 896, "source": "base", "group": "retained", "id": 47}
+{"row": [[1, 0, 0, 0], -9, 16, 0, 11, 12, 1, -4, false, "ln2sq", 8, 5], "level": "numeric", "error_units_1e_525": 64219, "terms": 2176, "source": "base", "group": "retained", "id": 48}
+{"row": [[1, 0, 0, 0], 3, 4, 0, 11, 12, 1, -4, false, "pi2", -4, 9], "level": "numeric", "error_units_1e_525": 389643, "terms": 4288, "source": "base", "group": "retained", "id": 49}
+{"row": [[-1, 0, 0, 0], -1, 8, 1, 3, 11, 4, -3, false, "zeta3", -1, 4], "level": "numeric", "error_units_1e_525": 1386, "terms": 640, "source": "base", "group": "retained", "id": 50}
+{"row": [[-1, 0, 0, 0], 1, 4, 0, 3, 11, 4, -3, false, "pi3/r3", -1, 81], "level": "numeric", "error_units_1e_525": 283401, "terms": 896, "source": "base", "group": "retained", "id": 51}
+{"row": [[-1, 0, 0, 0], 1, 4, 2, 3, 11, 1, -6, false, "pi4", -19, 648], "level": "numeric", "error_units_1e_525": 307238, "terms": 896, "source": "base", "group": "retained", "id": 52}
+{"row": [[0, 0, 0, 0], 4, 9, 0, 7, 8, 1, -6, false, "ln3", -36, 5], "level": "numeric", "error_units_1e_525": 244717, "terms": 1536, "source": "base", "group": "retained", "id": 53}
+{"row": [[0, 0, 0, 0], 9, 16, 0, 2, 8, 2, -7, false, "ln2", -24, 1], "level": "numeric", "error_units_1e_525": 130956, "terms": 2176, "source": "base", "group": "retained", "id": 54}
+{"row": [[0, 0, 0, 0], 9, 16, 0, 7, 8, 1, -8, false, "ln2", -192, 7], "level": "numeric", "error_units_1e_525": 927552, "terms": 2176, "source": "base", "group": "retained", "id": 55}
+{"row": [[-1, 0, 0, 0], -1, 4, 3, 2, 8, 6, 5, false, "pi4", -1, 15], "level": "numeric", "error_units_1e_525": 7178, "terms": 896, "source": "base", "group": "retained", "id": 56}
+{"row": [[0, 0, 0, 0], -1, 3, 0, 2, 8, 3, -8, false, "pi/r3", 1, 1], "level": "numeric", "error_units_1e_525": 35075, "terms": 1152, "source": "base", "group": "retained", "id": 57}
+{"row": [[0, 0, 0, 0], 1, 9, 0, 7, 8, 4, -9, false, "ln3", -9, 8], "level": "numeric", "error_units_1e_525": 92047, "terms": 576, "source": "base", "group": "retained", "id": 58}
+{"row": [[0, 0, 0, 0], 4, 9, 0, 2, 8, 3, -10, false, "ln3", -12, 1], "level": "numeric", "error_units_1e_525": 95396, "terms": 1536, "source": "base", "group": "retained", "id": 59}
+{"row": [[-1, 0, 0, 0], -1, 4, 3, 3, 11, 9, -5, false, "zeta5", -2, 1], "level": "numeric", "error_units_1e_525": 475, "terms": 896, "source": "base", "group": "retained", "id": 60}
+{"row": [[-1, 0, 0, 0], 1, 4, 0, 0, 1, 2, -1, true, "pi/r3", 2, 9], "level": "numeric", "error_units_1e_525": 5043819, "terms": 896, "source": "base", "group": "retained", "id": 61}
+{"row": [[-1, 0, 0, 0], 1, 2, 0, 0, 1, 2, -3, true, "pi", 1, 2], "level": "numeric", "error_units_1e_525": 6802505, "terms": 1792, "source": "base", "group": "retained", "id": 62}
+{"row": [[1, 1, 0, 0], -9, 16, 0, 0, 1, 5, 1, true, "r3/pi", 4, 3], "level": "numeric", "error_units_1e_525": 40154144, "terms": 2176, "source": "base", "group": "retained", "id": 63}
+{"row": [[-1, 0, 0, 0], -1, 8, 0, 0, 1, 6, 1, true, "ln2", -4, 9], "level": "numeric", "error_units_1e_525": 6221508, "terms": 640, "source": "base", "group": "retained", "id": 64}
+{"row": [[1, 1, 0, 0], 1, 2, 0, 0, 1, 6, 1, true, "r3/pi", 3, 1], "level": "numeric", "error_units_1e_525": 9690796, "terms": 1792, "source": "base", "group": "retained", "id": 65}
+{"row": [[3, 0, 0, 0], -1, 8, 0, 0, 1, 6, 1, true, "r2/pi", 2, 1], "level": "numeric", "error_units_1e_525": 697107, "terms": 640, "source": "base", "group": "retained", "id": 66}
+{"row": [[3, 0, 0, 0], 1, 4, 0, 0, 1, 6, 1, true, "invpi", 4, 1], "level": "numeric", "error_units_1e_525": 1587448, "terms": 896, "source": "base", "group": "retained", "id": 67}
+{"row": [[1, 0, 1, 0], 1, 9, 0, 0, 1, 8, 1, true, "r3/pi", 2, 1], "level": "numeric", "error_units_1e_525": 815228, "terms": 576, "source": "base", "group": "retained", "id": 68}
+{"row": [[-1, 0, 0, 0], -1, 3, 0, 0, 1, 8, 3, true, "ln3", -3, 4], "level": "numeric", "error_units_1e_525": 15536238, "terms": 1152, "source": "base", "group": "retained", "id": 69}
+{"row": [[-1, 0, 0, 0], 3, 4, 0, 0, 1, 2, -9, true, "pi/r3", 4, 1], "level": "numeric", "error_units_1e_525": 38076122, "terms": 4288, "source": "base", "group": "retained", "id": 70}
+{"row": [[1, 0, -1, 0], 1, 16, 0, 0, 1, 10, -1, true, "pi/r3", 4, 9], "level": "numeric", "error_units_1e_525": 5222175, "terms": 448, "source": "base", "group": "retained", "id": 71}
+{"row": [[1, 0, 1, 0], 1, 81, 0, 0, 1, 10, 1, true, "r2/pi", 9, 4], "level": "numeric", "error_units_1e_525": 1314513, "terms": 320, "source": "base", "group": "retained", "id": 72}
+{"row": [[0, 0, 0, 0], -1, 3, 0, 20, 20, 1, 0, false, "pi/r3", -1, 6], "level": "numeric", "error_units_1e_525": 3511, "terms": 1152, "source": "shift", "group": "retained", "id": 73}
+{"row": [[0, 0, 0, 0], 1, 4, 0, 20, 20, 1, 0, false, "ln3", 1, 4], "level": "numeric", "error_units_1e_525": 1843, "terms": 896, "source": "shift", "group": "retained", "id": 74}
+{"row": [[0, 0, 0, 0], 1, 9, 0, 20, 20, 1, 0, false, "ln2", 1, 6], "level": "numeric", "error_units_1e_525": 1803, "terms": 576, "source": "shift", "group": "retained", "id": 75}
+{"row": [[0, 0, 0, 0], 16, 25, 0, 20, 20, 1, 0, false, "ln3", 4, 5], "level": "numeric", "error_units_1e_525": 6958, "terms": 2752, "source": "shift", "group": "retained", "id": 76}
+{"row": [[0, 0, 0, 0], 9, 25, 0, 20, 20, 1, 0, false, "ln2", 3, 5], "level": "numeric", "error_units_1e_525": 3119, "terms": 1216, "source": "shift", "group": "retained", "id": 77}
+{"row": [[-1, 0, 0, 0], 1, 2, 0, 1, 21, 1, 1, false, "pi", 1, 1], "level": "numeric", "error_units_1e_525": 2785, "terms": 1792, "source": "shift", "group": "retained", "id": 78}
+{"row": [[-1, 1, 0, -1], 1, 4, 1, 1, 22, 1, 1, false, "pi/r3", 1, 1], "level": "numeric", "error_units_1e_525": 518, "terms": 960, "source": "shift", "group": "retained", "id": 79}
+{"row": [[0, 0, 0, 0], 1, 2, 0, 1, 19, 1, 1, false, "ln2", 2, 1], "level": "numeric", "error_units_1e_525": 1586, "terms": 1792, "source": "shift", "group": "retained", "id": 80}
+{"row": [[1, 0, -1, 0], 1, 4, 0, 2, 20, 1, 1, false, "pi", 1, 2], "level": "numeric", "error_units_1e_525": 951, "terms": 896, "source": "shift", "group": "retained", "id": 81}
+{"row": [[1, 0, 0, 0], -9, 16, 0, 20, 32, 1, 1, false, "ln2", -3, 4], "level": "numeric", "error_units_1e_525": 4424, "terms": 2176, "source": "shift", "group": "retained", "id": 82}
+{"row": [[1, 0, 0, 0], 1, 2, 0, 20, 32, 1, 1, false, "pi/r2", 1, 4], "level": "numeric", "error_units_1e_525": 3710, "terms": 1792, "source": "shift", "group": "retained", "id": 83}
+{"row": [[1, 0, 0, 0], 1, 4, 0, 20, 32, 1, 1, false, "pi", 1, 12], "level": "numeric", "error_units_1e_525": 5583, "terms": 896, "source": "shift", "group": "retained", "id": 84}
+{"row": [[1, 0, 0, 0], 3, 4, 0, 1, 21, 1, 1, false, "pi/r3", 2, 3], "level": "numeric", "error_units_1e_525": 31626, "terms": 4288, "source": "shift", "group": "retained", "id": 85}
+{"row": [[1, 0, 0, 0], 3, 4, 0, 20, 32, 1, 1, false, "pi/r3", 1, 2], "level": "numeric", "error_units_1e_525": 4380, "terms": 4288, "source": "shift", "group": "retained", "id": 86}
+{"row": [[-3, 0, 1, 0], 1, 9, 1, 1, 27, 2, -1, false, "pi/r3", 1, 6], "level": "numeric", "error_units_1e_525": 1884, "terms": 576, "source": "shift", "group": "retained", "id": 87}
+{"row": [[0, 0, 0, 0], -1, 8, 0, 22, 23, 2, -1, false, "ln3", -1, 6], "level": "numeric", "error_units_1e_525": 2008, "terms": 640, "source": "shift", "group": "retained", "id": 88}
+{"row": [[0, 0, 0, 0], -1, 8, 0, 22, 23, 2, 1, false, "pi/r3", -1, 6], "level": "numeric", "error_units_1e_525": 1945, "terms": 640, "source": "shift", "group": "retained", "id": 89}
+{"row": [[0, 0, 0, 0], 1, 2, 0, 8, 20, 1, -2, false, "ln2", 1, 1], "level": "numeric", "error_units_1e_525": 6312, "terms": 1792, "source": "shift", "group": "retained", "id": 90}
+{"row": [[0, 0, 0, 0], 2, 3, 0, 1, 19, 1, 2, false, "ln3", 3, 1], "level": "numeric", "error_units_1e_525": 4719, "terms": 3072, "source": "shift", "group": "retained", "id": 91}
+{"row": [[1, -1, 0, 0], 2, 27, 0, 2, 20, 2, 1, false, "pi", 1, 6], "level": "numeric", "error_units_1e_525": 1749, "terms": 512, "source": "shift", "group": "retained", "id": 92}
+{"row": [[1, 0, 0, 0], 3, 4, 0, 1, 32, 1, 2, false, "pi/r3", 1, 1], "level": "numeric", "error_units_1e_525": 10588, "terms": 4288, "source": "shift", "group": "retained", "id": 93}
+{"row": [[-1, 0, 0, 0], 1, 4, 0, 1, 21, 3, 1, false, "pi/r3", 4, 3], "level": "numeric", "error_units_1e_525": 6999, "terms": 896, "source": "shift", "group": "retained", "id": 94}
+{"row": [[-1, 0, 0, 0], 3, 4, 0, 1, 21, 1, 3, false, "pi/r3", 8, 1], "level": "numeric", "error_units_1e_525": 10944, "terms": 4288, "source": "shift", "group": "retained", "id": 95}
+{"row": [[-1, 1, 0, 0], 16, 27, 0, 1, 20, 1, -3, false, "ln2", -2, 3], "level": "numeric", "error_units_1e_525": 12236, "terms": 2368, "source": "shift", "group": "retained", "id": 96}
+{"row": [[0, 0, 0, 0], 1, 4, 0, 1, 21, 3, 1, false, "ln3", 1, 1], "level": "numeric", "error_units_1e_525": 1451, "terms": 896, "source": "shift", "group": "retained", "id": 97}
+{"row": [[0, 0, 0, 0], 1, 9, 0, 26, 27, 3, -1, false, "pi/r3", 1, 6], "level": "numeric", "error_units_1e_525": 1896, "terms": 576, "source": "shift", "group": "retained", "id": 98}
+{"row": [[0, 0, 0, 0], 2, 3, 0, 8, 20, 1, -3, false, "ln3", 3, 2], "level": "numeric", "error_units_1e_525": 54645, "terms": 3072, "source": "shift", "group": "retained", "id": 99}
+{"row": [[0, 0, 0, 0], 3, 4, 0, 1, 19, 1, 3, false, "ln2", 8, 1], "level": "numeric", "error_units_1e_525": 8419, "terms": 4288, "source": "shift", "group": "retained", "id": 100}
+{"row": [[0, 0, 0, 0], 4, 9, 0, 2, 20, 1, 3, false, "ln3", 2, 1], "level": "numeric", "error_units_1e_525": 812, "terms": 1536, "source": "shift", "group": "retained", "id": 101}
+{"row": [[1, -1, 0, 0], 2, 27, 0, 2, 20, 1, 3, false, "ln2", 1, 1], "level": "numeric", "error_units_1e_525": 291, "terms": 512, "source": "shift", "group": "retained", "id": 102}
+{"row": [[1, 0, -1, 0], 1, 4, 0, 1, 28, 3, 1, false, "pi", 1, 1], "level": "numeric", "error_units_1e_525": 2286, "terms": 896, "source": "shift", "group": "retained", "id": 103}
+{"row": [[1, 0, 0, -1], 2, 27, 0, 2, 20, 1, 3, false, "pi/r2", 1, 2], "level": "numeric", "error_units_1e_525": 592, "terms": 512, "source": "shift", "group": "retained", "id": 104}
+{"row": [[-1, 0, 0, 0], -1, 3, 0, 1, 21, 4, -1, false, "ln3", -3, 2], "level": "numeric", "error_units_1e_525": 7923, "terms": 1152, "source": "shift", "group": "retained", "id": 105}
+{"row": [[0, 0, 0, 0], -1, 3, 0, 1, 21, 4, -1, false, "pi/r3", -1, 2], "level": "numeric", "error_units_1e_525": 5803, "terms": 1152, "source": "shift", "group": "retained", "id": 106}
+{"row": [[0, 0, 0, 0], 1, 16, 0, 26, 27, 4, 1, false, "ln3", 1, 4], "level": "numeric", "error_units_1e_525": 943, "terms": 448, "source": "shift", "group": "retained", "id": 107}
+{"row": [[0, 0, 0, 0], 3, 4, 0, 8, 20, 1, -4, false, "ln2", 4, 1], "level": "numeric", "error_units_1e_525": 56753, "terms": 4288, "source": "shift", "group": "retained", "id": 108}
+{"row": [[1, 0, -1, 0], -1, 48, 0, 2, 20, 2, 3, false, "ln3", -1, 4], "level": "numeric", "error_units_1e_525": 707, "terms": 320, "source": "shift", "group": "retained", "id": 109}
+{"row": [[1, 0, -1, 0], -1, 8, 0, 2, 20, 1, 4, false, "pi", -1, 2], "level": "numeric", "error_units_1e_525": 682, "terms": 640, "source": "shift", "group": "retained", "id": 110}
+{"row": [[1, 0, 0, 0], -9, 16, 0, 20, 21, 4, -1, false, "ln2", -4, 3], "level": "numeric", "error_units_1e_525": 3321, "terms": 2176, "source": "shift", "group": "retained", "id": 111}
+{"row": [[1, 0, 0, -1], -1, 27, 0, 2, 20, 1, 5, false, "pi", -1, 4], "level": "numeric", "error_units_1e_525": 859, "terms": 384, "source": "shift", "group": "retained", "id": 112}
+{"row": [[1, 0, 0, 0], -9, 16, 0, 1, 21, 5, -1, false, "ln2", -4, 3], "level": "numeric", "error_units_1e_525": 39009, "terms": 2176, "source": "shift", "group": "retained", "id": 113}
+{"row": [[-1, 1, 0, 0], 16, 27, 0, 20, 21, 3, -4, false, "ln2", 2, 3], "level": "numeric", "error_units_1e_525": 3746, "terms": 2368, "source": "shift", "group": "retained", "id": 114}
+{"row": [[-3, 0, 1, 0], -1, 4, 1, 1, 27, 5, -2, false, "ln2", -2, 1], "level": "numeric", "error_units_1e_525": 521, "terms": 960, "source": "shift", "group": "retained", "id": 115}
+{"row": [[1, 0, -1, 0], 1, 16, 0, 2, 20, 3, 4, false, "pi/r3", 2, 3], "level": "numeric", "error_units_1e_525": 792, "terms": 448, "source": "shift", "group": "retained", "id": 116}
+{"row": [[1, 0, -1, 0], 1, 9, 0, 2, 20, 1, 6, false, "ln3", 2, 1], "level": "numeric", "error_units_1e_525": 326, "terms": 576, "source": "shift", "group": "retained", "id": 117}
+{"row": [[0, 0, 0, 0], 1, 9, 0, 1, 21, 8, 1, false, "ln2", 3, 2], "level": "numeric", "error_units_1e_525": 5597, "terms": 576, "source": "shift", "group": "retained", "id": 118}
+{"row": [[1, 0, -1, 0], -9, 16, 0, 2, 20, 1, 8, false, "pi/r3", -6, 1], "level": "numeric", "error_units_1e_525": 1166, "terms": 2176, "source": "shift", "group": "retained", "id": 119}
+{"row": [[1, 0, -1, 0], 9, 16, 0, 2, 20, 5, 4, false, "pi/r3", 12, 1], "level": "numeric", "error_units_1e_525": 1223, "terms": 2176, "source": "shift", "group": "retained", "id": 120}
+{"row": [[1, 0, 0, -1], -1, 4, 0, 2, 20, 1, 8, false, "pi/r3", -4, 1], "level": "numeric", "error_units_1e_525": 483, "terms": 896, "source": "shift", "group": "retained", "id": 121}
+{"row": [[-1, 0, 0, 0], -1, 8, 0, 1, 21, 9, -1, false, "ln2", -8, 3], "level": "numeric", "error_units_1e_525": 10554, "terms": 640, "source": "shift", "group": "retained", "id": 122}
+{"row": [[0, 0, 0, 0], 1, 81, 0, 26, 27, 9, 1, false, "ln2", 1, 6], "level": "numeric", "error_units_1e_525": 1215, "terms": 320, "source": "shift", "group": "retained", "id": 123}
+{"row": [[0, 0, 0, 0], 9, 16, 0, 2, 20, 3, 8, false, "ln2", 12, 1], "level": "numeric", "error_units_1e_525": 1182, "terms": 2176, "source": "shift", "group": "retained", "id": 124}
+{"row": [[1, 0, -1, 0], -1, 48, 0, 2, 20, 3, 8, false, "pi/r3", -1, 3], "level": "numeric", "error_units_1e_525": 609, "terms": 320, "source": "shift", "group": "retained", "id": 125}
+{"row": [[1, 0, -1, 0], 1, 64, 0, 2, 20, 3, 8, false, "ln2", 2, 3], "level": "numeric", "error_units_1e_525": 651, "terms": 320, "source": "shift", "group": "retained", "id": 126}
+{"row": [[1, -1, 0, 0], -1, 27, 0, 2, 20, 11, 6, false, "ln2", -2, 1], "level": "numeric", "error_units_1e_525": 270, "terms": 384, "source": "shift", "group": "retained", "id": 127}
+{"row": [[1, -1, 0, 0], -1, 4, 0, 2, 20, 13, 4, false, "ln2", -12, 1], "level": "numeric", "error_units_1e_525": 536, "terms": 896, "source": "shift", "group": "retained", "id": 128}
+{"row": [[0, 0, -1, 0], -1, 4, 1, 2, 20, 1, 3, false, "pi2", -1, 2], "level": "numeric", "error_units_1e_525": 928, "terms": 896, "source": "shift", "group": "retained", "id": 129}
+{"row": [[2, 0, -1, 0], 1, 4, 1, 20, 32, 3, 1, false, "ln2", 2, 1], "level": "numeric", "error_units_1e_525": 468, "terms": 896, "source": "shift", "group": "retained", "id": 130}
+{"row": [[0, -1, 0, 0], -1, 27, 1, 2, 20, 2, 3, false, "pi2", -1, 12], "level": "numeric", "error_units_1e_525": 2511, "terms": 384, "source": "shift", "group": "retained", "id": 131}
+{"row": [[0, 0, -1, 0], 1, 4, 1, 2, 20, 1, 4, false, "G", 8, 1], "level": "numeric", "error_units_1e_525": 477, "terms": 896, "source": "shift", "group": "retained", "id": 132}
+{"row": [[-1, 0, 0, 0], -1, 4, 1, 2, 20, 3, 4, false, "pi2", -1, 3], "level": "numeric", "error_units_1e_525": 1375, "terms": 896, "source": "shift", "group": "retained", "id": 133}
+{"row": [[0, 0, 0, 0], -1, 4, 1, 26, 27, 6, -1, false, "ln2", -2, 1], "level": "numeric", "error_units_1e_525": 464, "terms": 896, "source": "shift", "group": "retained", "id": 134}
+{"row": [[-1, 0, 1, -1], -1, 4, 1, 26, 27, 7, -2, false, "ln2", -6, 1], "level": "numeric", "error_units_1e_525": 496, "terms": 960, "source": "shift", "group": "retained", "id": 135}
+{"row": [[-1, -1, 1, 0], 16, 27, 1, 2, 27, 7, -6, false, "pi2", 2, 3], "level": "numeric", "error_units_1e_525": 3945, "terms": 2432, "source": "shift", "group": "retained", "id": 136}
+{"row": [[0, 0, 0, -1], 16, 27, 2, 1, 20, 11, 10, false, "G", 128, 1], "level": "numeric", "error_units_1e_525": 1387, "terms": 2432, "source": "shift", "group": "retained", "id": 137}
+{"row": [[-2, 0, 0, 0], 1, 4, 2, 2, 20, 1, 1, false, "zeta3", 7, 4], "level": "numeric", "error_units_1e_525": 1846, "terms": 896, "source": "shift", "group": "retained", "id": 138}
+{"row": [[0, 0, 0, 0], 1, 2, 2, 19, 31, 3, -1, false, "ln2", 1, 1], "level": "numeric", "error_units_1e_525": 960, "terms": 1792, "source": "shift", "group": "retained", "id": 139}
+{"row": [[-2, 0, 0, 0], 1, 16, 2, 2, 20, 11, 8, false, "zeta3", 4, 1], "level": "numeric", "error_units_1e_525": 253, "terms": 448, "source": "shift", "group": "retained", "id": 140}
+{"row": [[-1, 0, 0, 0], 1, 2, 0, 2, 19, 1, -1, false, "pi2", 1, 8, 21, 1], "level": "numeric", "error_units_1e_525": 7487, "terms": 1792, "source": "adaptive", "group": "retained", "id": 141}
+{"row": [[-1, 0, 0, 0], 1, 2, 0, 2, 7, 2, 1, false, "G", -4, 1, 8, -2], "level": "numeric", "error_units_1e_525": 16644, "terms": 1792, "source": "adaptive", "group": "retained", "id": 142}
+{"row": [[-1, 0, 0, 0], 1, 4, 0, 2, 19, 2, -1, false, "pi2", 1, 9, 21, 1], "level": "numeric", "error_units_1e_525": 4200, "terms": 896, "source": "adaptive", "group": "retained", "id": 143}
+{"row": [[-1, 0, 0, 0], 1, 4, 4, 2, 7, 2, -1, false, "zeta5", 11, 9, 8, 1], "level": "numeric", "error_units_1e_525": 4213, "terms": 896, "source": "adaptive", "group": "retained", "id": 144}
+{"row": [[-1, 0, 0, 0], -1, 8, 0, 2, 19, 4, 1, false, "ln2sq", -2, 1, 21, -1], "level": "numeric", "error_units_1e_525": 351, "terms": 640, "source": "adaptive", "group": "retained", "id": 145}
+{"row": [[-1, 0, 0, 0], -1, 8, 1, 2, 7, 2, -3, false, "pi2", -1, 12, 8, 3], "level": "numeric", "error_units_1e_525": 4083, "terms": 640, "source": "adaptive", "group": "retained", "id": 146}
+{"row": [[-1, 0, 0, 0], 1, 2, 0, 2, 7, 2, -3, false, "pi_ln2", 1, 1, 8, 2], "level": "numeric", "error_units_1e_525": 11514, "terms": 1792, "source": "adaptive", "group": "retained", "id": 147}
+{"row": [[-1, 0, 0, 0], 1, 2, 1, 2, 7, 2, -3, false, "pi_ln2", 1, 1, 8, 2], "level": "numeric", "error_units_1e_525": 975, "terms": 1792, "source": "adaptive", "group": "retained", "id": 148}
+{"row": [[-1, 0, 0, 0], 1, 2, 2, 2, 7, 2, -3, false, "zeta3", 7, 4, 8, 2], "level": "numeric", "error_units_1e_525": 3761, "terms": 1792, "source": "adaptive", "group": "retained", "id": 149}
+{"row": [[-1, 0, 0, 0], 3, 4, 0, 2, 19, 2, -3, false, "pi2", 4, 9, 21, 3], "level": "numeric", "error_units_1e_525": 20544, "terms": 4288, "source": "adaptive", "group": "retained", "id": 150}
+{"row": [[-1, 0, 0, 0], -1, 3, 1, 2, 7, 3, -6, false, "pi2", -1, 2, 8, 8], "level": "numeric", "error_units_1e_525": 1375, "terms": 1152, "source": "adaptive", "group": "retained", "id": 151}
+{"row": [[-1, 0, 0, 0], 3, 4, 2, 2, 7, 5, -8, false, "zeta3", 26, 3, 8, 6], "level": "numeric", "error_units_1e_525": 6826, "terms": 4288, "source": "adaptive", "group": "retained", "id": 152}
+{"row": [[1, -1, 0, 0], 2, 27, 0, 2, 24, 12, 1, false, "ln2", 3, 1, 25, -2], "level": "numeric", "error_units_1e_525": 339, "terms": 512, "source": "adaptive", "group": "retained", "id": 153}
+{"row": [[-1, 0, 0, 0], -9, 16, 0, 2, 19, 8, 9, false, "ln2sq", -16, 1, 21, -9], "level": "numeric", "error_units_1e_525": 1238, "terms": 2176, "source": "adaptive", "group": "retained", "id": 154}
+{"row": [[-1, 0, 0, 0], -1, 3, 1, 2, 19, 3, 2, false, "ln3", -2, 1, 21, -1], "level": "numeric", "error_units_1e_525": 589, "terms": 1152, "source": "adaptive", "group": "retained", "id": 155}

@@ -1,75 +1,206 @@
-# GenesisDiscovery
+# GenesisDiscovery Plan
 
-## Architecture
+## 1. Mission and Core Rules
 
-The engine separates statement semantics, proof search and verification.
+**Long-term vision.** Build an autonomous, offline mathematical research engine in Rust
+that can propose conjectures, construct machine-checked proofs or counterexamples, learn
+reusable structure from its own verified work, and discover genuinely new, publishable
+mathematics.
 
-| Component | Responsibility |
-| --- | --- |
-| `expr` | Parse terms, define statements and provide the optional `Lower` interface for structured inputs. |
-| `algebra` | Compute with exact fields, isolated real roots, polynomials and matrices. |
-| `prover` | Search for proofs and counterexamples. |
-| `proof` | Build a directed acyclic graph of proof steps. Reuse a step only when its goal and context match. |
-| `verify` | Reconstruct each rule's premises and check the evidence against the expected statement. |
-| `bench` | Run the suites, record evidence and replay saved certificates. |
+**Core rules.**
+- **100% pure-Rust verification (`crates/verify`, zero C deps)**: Only the independent
+  Rust verifier can accept a proof or disproof. False proof rate must remain 0%. When an
+  important proof method is not yet supported, extend `verify` with sound, minimal,
+  reusable Rust rules rather than relying on unverified prose steps.
+- **Exact evidence levels**: Every claim carries exactly one level (`proved`, `disproved`,
+  `numeric`, `known`, `checked`, `unknown`). Never merge levels.
+- **Proof and novelty are separate**: A verified proof establishes truth, not priority.
+  Equivalent forms, scalings, and linear combinations receive no separate discovery credit.
+  Never claim novelty without a documented literature check (queries, date, closest known
+  work, and exact differences).
+- **Leak-free discovery**: `crates/discover` must never access `benchmarks/`. Neither
+  `prover` nor `bench` may depend on `discover`.
+- **Git discipline**: Do not commit or push unless the user explicitly asks.
 
-### Extension interfaces
+---
 
-- [`expr::logic::Lower`](crates/expr/src/logic.rs) translates a source object into a
-  `Statement` with typed variables, assumptions and a goal. The caller controls
-  this translation. It must preserve the source meaning and domain conditions.
-  Use `derive` and `check_source` for structured inputs such as `Limit` or `Gram`.
-  For a `Statement`, call `prove` or `evaluate` directly.
-- [`Theory`](crates/prover/src/engine/policy.rs) proposes actions for a
-  `Goal`. The registry collects proposals in order, then adds the fallback
-  policy's actions. The [built-in theories](crates/prover/src/search/theories.rs)
-  group 76 arithmetic actions into 16 modules.
-- [`Run`](crates/prover/src/engine.rs) manages recursion, budgets and proof
-  construction. A counterexample to a subgoal stays local to that subgoal.
-  [StepEnv](crates/prover/src/step_env.rs) exposes individual actions over JSON.
+## 2. Current Framework Capabilities
 
-In the [extension test](crates/prover/tests/modules.rs), `Lower` translates
-`IntervalOrder(a, b)` to `a <= b` over real x. The `ThroughZero` theory
-proposes `a <= 0` and `0 <= b`. Both subgoals require independent evidence.
+### Workspace Architecture
 
-### Verification
+| Crate | Role | Capabilities |
+|---|---|---|
+| `expr` | Symbolic core | Safe AST (`sqrt`, `root(x,k)`, `sum/prod/mean/square`, no `eval`), canonical printing, exact `BigRational`, rational intervals, sparse multivariate polynomials, CAD sign cells, scoped `Statement` and `Lower`. |
+| `algebra` | Exact algebra | Exact number fields, Sturm real root isolation, rational nullspace, matrix factorizations, exact polynomial division and reduction. |
+| `proof` | Proof builder | Scoped proof DAG builder (`ir::Builder`), L0 `CertBuilder`, root lifting, index relocation, series proof builders. |
+| `egraph` | Saturation | Native `egglog` (3.0.0) equality and partial-order (`le`, `lt`, `pos`) rules exporting L0 certificates. |
+| `verify` | Trusted kernel | 100% pure Rust, zero C deps. Profiles: `minimal_l0` (ordered field, $x^2 \ge 0$, `PolyIdentity`, `RadicalLift`, `Homogenize`, `CaseSplit`, exact rational/interval counterexamples), `scoped_logic`, `real_closed_field`, `pcf`, plus exact series, WZ, recurrence, harmonic, modular-series, and finite-sum checkers. |
+| `prover` | Proof search | Untrusted portfolio (`BaselineStrategy`), `Theory`/`Registry`, rational counterexample search, guarded rational substitution, pure-L0 SOS (`clarabel` SDP + Facial Reduction + exact rational $LDL^\top$ + chordal/$S_n$/$C_n$/paired-$S_k$ symmetry SOS), Hölder/Cauchy–Schwarz/Titu/AM–GM, radical envelopes, subterm local bounding, Buffalo Way, $O(1)$ `LemmaBank`, cooperative `--timeout`, `StepEnv` JSON-RPC. |
+| `discover` | Discovery engine | Leak-free claim/evidence engine (`discovery` CLI), exact equivalence/orbit classes, conic NNLS+L0 screening (`screen`), 3-var simplex search (`sparse`), certificate-first compositional discovery (`compose`), series/PCF/recurrence/finite-sum generalization. |
+| `bench` | Evaluation | Parallel benchmark runner (`rayon`, $\le 48$ threads), scoreboard, and offline replay CLI. |
 
-The pure Rust verifier has no dependency on search or numerical solvers.
-Floating-point calculations can propose candidates. Acceptance uses exact
-arithmetic. Replay reports the strongest
-verification procedure used by the proof.
+### Frozen Benchmark
+- `benchmarks/suite0_soundness.jsonl` through `benchmarks/suite6_lips.jsonl` (**5,000 items**
+  across soundness, algebraic identities, IneqMath, constants/PCF, Olympiad, research, and
+  LIPS/567NEQ; local `*_solution.jsonl.gz` archives are git-ignored).
 
-| Profile | Checks |
-| --- | --- |
-| `minimal_l0` | Ordered-field rules, exact arithmetic and domain guards |
-| `scoped_logic` | Logical rules, variable scopes and restricted sorts |
-| `real_closed_field` | Sturm sign partitions or real quantifier elimination |
+### Standard Verification Commands
 
-Polynomial continued fractions (PCF) use a separate verifier. An undefined
-conclusion at an admissible point remains unknown in the suite report.
+```sh
+export PATH="$HOME/.cargo/bin:$PATH" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --release
+```
 
-## Validation
+---
 
-One release run used 40 workers, one BLAS thread and a cooperative 60-second
-deadline per item on a shared host. A running action can finish after the deadline.
+## 3. Milestones
 
-| Suite | Inputs | Proved | Disproved | Unknown |
-| --- | ---: | ---: | ---: | ---: |
-| 0 · Soundness | 300 | 0 | 295 | 5 |
-| 1 · Algebraic identities | 300 | 300 | 0 | 0 |
-| 2 · IneqMath | 1,850 | 1,375 | 0 | 475 |
-| 3 · Constants and PCF | 400 | 320 | 80 | 0 |
-| 4 · Olympiad | 800 | 634 | 2 | 164 |
-| 5 · Research | 800 | 606 | 0 | 194 |
-| 6 · LIPS and 567NEQ | 550 | 294 | 0 | 256 |
-| **Total** | **5,000** | **3,529** | **377** | **1,094** |
+Detailed logs are archived in [docs/HISTORY.md](docs/HISTORY.md).
 
-- **Performance** — Wall time was 440.641 seconds. Peak resident memory was
-  2.65 GiB. Nine items exceeded 60 seconds. The slowest took 63.208 seconds.
-- **Replay** — All 3,906 records matched their source statements and passed
-  independent replay. The archive contained 3,193 L0 proofs, 16 sign partitions,
-  297 exact counterexamples and 400 PCF records. The run reported zero false proofs.
-- **Domains** — All 4,600 interval probes passed. The audit verified 42 domain
-  failures among the unknown results.
-- **Tests** — 161 passed and none failed. One fixture generator was ignored.
-  Formatting, Clippy and all nine [example replays](examples/v6/README.md) passed.
+| Milestone | Scope | Key Measured Result |
+|---|---|---|
+| **V6 · Proving & Refutation** | 5,000-item benchmark (Suites 0–6, 60 s timeout, 40 workers). | **3,529 proved**, **377 disproved**, 1,094 unknown in 440.6 s wall time. All 3,906 decisions passed offline replay (**0 false proofs**). |
+| **P0–P5 · Symbolic Discovery** | Landlock-isolated claim/evidence engine, orbit/class transport, 3-var simplex sparse search. | Blindly rediscovered AM–GM, Cauchy–Schwarz, 4 unattained sphere suprema, and 3 quadratic families (`5/5` held-out each). `p5-final`: **255 proved** (18 rational, 77 off-center), **0 false proofs**. |
+| **P6–P7 · Strong-Engine Boundary** | Conic screening, $O(1)$ `LemmaBank`, certificate-first compositional discovery (`compose`). | `p5-final` (114 unique) and higher-degree `sparse` (196) were 100% solved by 2 s baseline (`beyond_baseline = 0`). $O(1)$ `LemmaBank` improved Suite 6 to **293 proved** (P50 389 ms, 15 timeouts). `compose-v1` produced 100 L0 local lemmas and 256 L0 theorems, with **95 (37.1%) strictly beyond 2 s baseline** (**0 false proofs**). |
+| **V7 · Ramanujan PCF & Series** | Rust PCF discovery + bounded series search (127.7B combinations, 18 targets). | $\ge 90\%$ PCF recovery at $\ge 100\times$ speedup on fixed suites. Series search found 1,359 numerical matches reducing to 155 rows across 17 constants. |
+| **V8 · Formula Families** | General formula inference and offline replay on the 155-row catalog. | Inferred two classical logarithm laws; **42/155** catalog rows passed offline replay. |
+| **V9 · Series Proofs & Studies** | Offline proof expansion, dependency registry, and parametric series studies. | Raised catalog verification to **154/155** (only **Row 138** remains `numeric`) and independently replayed all 1,204 duplicate/linear dependencies (**1,357/1,359** proved, all 1,204 mutations rejected). Studies 542–543 produced squared/linear denominator series families (novelty open). |
+
+---
+
+## 4. Active Plan
+
+### Current Scope (Dual-Track)
+- **Track B (First Priority) — Constants, Infinite Series, and Continued Fractions**:
+  constants relations, hypergeometric/binomial/harmonic infinite series, and polynomial
+  continued fractions (PCF). Finite sums are kept as an internal tool for partial sums and
+  recurrences.
+- **Track A (Second Priority) — Inequalities and Algebra**:
+  algebraic identities, sharp parametric inequalities (with exact best constants and
+  equality/limiting proofs), and reusable local lemmas that improve the strong prover.
+- **Removed domains**: Graph theory, differential equations, and number theory have been
+  permanently removed from the codebase and plan.
+
+### Stage Overview
+
+| Stage | Status | Track | Primary Deliverable |
+|---|---|---|---|
+| **Stage 0** | **Done** | Both | Remove graph theory, ODE, and number theory; verify workspace; rewrite `PLAN.md`. |
+| **Stage 1** | **Done** | Track B | Pure-Rust series/PCF registry + 100% pure-Rust verification & literature audit of top V9 candidates. |
+| **Stage 2** | **Done** | Track B | 4 new pure-Rust verifiers, Row 138 dual exclusions, & 4 Track B families (Helium + Astra audited). |
+| **Stage 3** | **Done** | Track A | `sharp_param` L0 verifier, 7 sharp parametric theorems (Helium + Astra audited), & `LemmaBank::LocalIndex` ablation. |
+| **Stage 4** | **Next** | Track B | Higher-order deformed 2D WZ series, symbolic-$j$ Fuss–Catalan, & new iterated Bauer–Muir PCFs. |
+| **Stage 5** | Planned | Track A | 2-variable homogeneous/cyclic sharp parametric inequalities & 2-variable `LocalIndex` ablation on Suites 4–6. |
+
+### Stage 0 — Scope Cleanup & Plan Reset (Done)
+- Removed graph theory (`star`, `planar`, `isolated`, `sign_mix`, `seven`, `six`, `polygon`,
+  `dual_six`, `walk_*`, `tree_boundary`, `chord`, `circulation`, `path_sdp`, etc.) and
+  differential equations (`conserve`) from `crates/verify`, `crates/discover`, and `tools/v9`.
+- Verified `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+  and `cargo test --workspace --release` all pass with 0 failures and 0 warnings.
+- Rewrote `PLAN.md` with current framework capabilities, concise milestones, and the active
+  dual-track plan.
+
+### Stage 1 — Track B Foundation & Baseline Audit (Done)
+**Deliverables.**
+- **Pure-Rust `verify` modules (zero C deps)**: Promoted [series_links.rs](crates/verify/src/series_links.rs)
+  and [series_lift.rs](crates/verify/src/series_lift.rs) (including exact closed-form $C$ product
+  checks, bounded rational interval consistency checks, and zero-rate / empty-summand guards);
+  delegated `examples/series_links.rs`, `examples/series_lift.rs`, and `examples/odd_square.rs`
+  to those library APIs without changing CLI contracts.
+- **Pure-Rust offline baseline replay**: Added [track_b_replay.rs](crates/verify/examples/track_b_replay.rs)
+  with self-contained FIPS 180-4 SHA-256 verification. Replayed all 17 `proofs.json` modes
+  (174 entries, **154 `proved` / 1 `numeric`** [Row 138], 36 DAG edges, 174 binding + 174 target
+  mutations rejected), all 1,359 `links.json.gz` records (155 retained, 32 repeats, 1,172
+  combinations, 1,204 dependencies verified, 1,204 mutations rejected, **1,357 `proved` / 2
+  `numeric`**), and Studies 542–543 (36 `reverse_log` cases / 72 goals, 276 unique `odd` goals,
+  138 `odd_square` points + $10^{-32}$ interval checks / 690 mutations rejected, 973 `series_lift`
+  laws [`checked`: 429 canonical + 544 scaled] / 1,951 mutations rejected, 138 specializations
+  covering 69 distinct laws).
+- **Pure-Rust registry & deduplication**: Added [registry.rs](crates/discover/src/registry.rs)
+  and [track_b_registry.rs](crates/discover/src/bin/track_b_registry.rs) (zero `benchmarks/`
+  references; SHA-256-pinned archives; full `verify::series_links` / `verify::series_lift`
+  replay; strict evidence propagation). Re-derived the exact 155/32/1,172 link map, normalized
+  all 973 lift triples (429 canonical + 544 scaled), indexed all **32** distinct `tools/v7/library.py`
+  PCF classes (800 tail keys over shifts `12..=36`; bounded `no_match_within_bounds` verdict), and
+  classified Study 176 Trial 15 as **`independent`** within the rational partial-fraction basis.
+- **Audit & literature review**: Published [TRACK_B_STAGE1_AUDIT.md](docs/TRACK_B_STAGE1_AUDIT.md)
+  covering Studies 542–543, Row 135, Study 176 Trial 15, and Modular $1/\pi$ / Shifted-WZ /
+  Dougall families (21 documented `search_web` queries dated `2027-01-01`).
+- **Independent review & checks**: Completed GPT 6.3 Astra strict read-only review and fixed all
+  flagged items (zero-denominator guard `k <= 1`, exact set uniqueness checks, bounded interval
+  iterations, zero-rate/empty-summand rejection, archive digest pinning, strict parent-level
+  propagation, `b0_override` at shift 0, audit wording & differential identity). `cargo fmt`,
+  `cargo clippy -D warnings`, `cargo test --workspace --release` (incl. 80 `verify` and 5
+  `track_b_registry` tests), `cargo tree -p verify` (zero C deps), Python `replay.py` /
+  `registry.py` regressions all pass.
+
+### Stage 2 — Track B Novel Formula Families Sprint (Done)
+**Deliverables.**
+- **4 new pure-Rust `verify` modules (zero C deps)**: [parametric_wz.rs](crates/verify/src/parametric_wz.rs)
+  (`12/12` tests), [fuss_catalan.rs](crates/verify/src/fuss_catalan.rs) (`6/6` tests),
+  [deform_series.rs](crates/verify/src/deform_series.rs) (`10/10` tests, hardened after GPT 6.3 Astra
+  P0 audit for terminal boundary decay, axis equality, `TailAxis::K` guard, and polydisc pole
+  checks), and [pcf/parametric.rs](crates/verify/src/pcf/parametric.rs) (`10/10` tests).
+- **Row 138 campaign**: [row138_campaign.rs](crates/discover/src/bin/row138_campaign.rs) and
+  [ROW_138_CAMPAIGN.md](docs/ROW_138_CAMPAIGN.md) verified `19,322 / 19,322` exact `BigRational`
+  dual infeasibility certificates across rate-$1/4$ Markov–WZ boxes, plus Whipple ($\Delta = 192$)
+  and elliptic $K(x)$ period obstructions. Row 138 remains `numeric`.
+- **Track B frontier families**: [track_b_frontier.rs](crates/discover/src/bin/track_b_frontier.rs)
+  and [TRACK_B_STAGE2_DISCOVERIES.md](docs/TRACK_B_STAGE2_DISCOVERIES.md) (`732/732` tested
+  mutations rejected; audited by GPT 6.3 Astra and 48-query `Gemini Helium (High)` review):
+  - Family 1 (`fuss_catalan`, `checked`): `114` higher-power ($p \in \{3,4,5\}$) multi-shift laws
+    (`57` single-log + `57` pure-rational) and universal $p=3, m=1$ law $w(j) = (1, -2(2j-1))$
+    (`open explicit formula of known method`).
+  - Family 2 (`parametric_wz`, `proved`, `known`): `4` Rank-2 coupled WZ theorems.
+  - Family 3 (`deform_series`, `proved`): `7` `DeformedWzCert` / `42` `DeformedHarmonicGoal`
+    theorems (stride-$m$ inverse-binomial and $1/\binom{2k}{k}^2$ mixed harmonic extraction).
+  - Family 4 (`pcf::parametric`, `proved`): `8` accelerated parametric PCFs (`32/32`
+    `no_match_within_bounds` vs all 32 `TrackBRegistry` classes), led by Family 4A iterated
+    quadratic Bauer–Muir hierarchy for $\frac{4p}{\sqrt{4p+1}}\operatorname{arsinh}(\frac{1}{2\sqrt{p}})$
+    (+5.23 digits at $N=20, p=2$; `open explicit formula of known method`).
+
+### Stage 3 — Track A Novel Parametric Inequalities & Prover Loop (Done)
+**Deliverables.**
+- **Pure-L0 parametric sharpness verifier**: [sharp_param.rs](crates/verify/src/sharp_param.rs)
+  (`12/12` tests, hardened after GPT 6.3 Astra P0/P1/P2 audit for auxiliary assumption
+  satisfiability, piecewise regime problem identity, and total unused-witness checks).
+- **7 verified sharp parametric theorems (3 families)**: [sharp_discover.rs](crates/discover/src/bin/sharp_discover.rs)
+  and [TRACK_A_STAGE3_DISCOVERIES.md](docs/TRACK_A_STAGE3_DISCOVERIES.md) (`14` pure-L0
+  sharpness/regime certificates, `2,555` L0 steps, `1.40 s`, `30/30` mutations rejected; audited
+  by GPT 6.3 Astra and 40-query `Gemini Helium (High)` review):
+  - Family A (`A1`–`A3`, `unresolved`): joint compensating negative-power product-simplex bounds
+    ($a < n-1 < b$, sharp threshold $\lambda^*(a, b; n)$).
+  - Family B (`B1`–`B2`, `known method, exact-form priority unresolved`): piecewise degree-4/4
+    Maxwell bitangent jump envelope (`B1`) and cubic shifted AM–GM extension (`B2`).
+  - Family C (`C1`–`C2`, `known method, exact-form priority unresolved`): 5-contact `[2/2]`
+    Hermite–Padé radical stability family over $-1 < a < 1$ (`C2`) and `[1/1]` unification (`C1`).
+- **`LemmaBank::LocalIndex` compositional rewriting & ablation**: [lemma_bank.rs](crates/prover/src/lemma_bank.rs),
+  [search.rs](crates/prover/src/search.rs), [lemma_bank_local.rs](crates/prover/tests/lemma_bank_local.rs)
+  (`9/9` tests), and [local_lemma_export.rs](crates/discover/src/bin/local_lemma_export.rs)
+  (`2,022` leak-free multi-center L0 lemmas, `0` `benchmarks/` refs). Equal configured
+  timeout/thread ablation (`--threads 32 --timeout 15`, `2,766/2,766` offline replay, **0 false proofs**):
+  Suite 4 `629` / `628` / `628` proved (`2` disproved); Suite 6 `292` / `291` / `292` proved
+  (`923` / `921` / `922` combined; budget-starvation regression eliminated: `567_pdf_P312`
+  `15,086 ms` timeout → `54 ms` proved, Suite 6 wall time `98.47 s` → `68.59 s`). Post-`THEORIES`
+  1-variable local rewrites yielded no net solve-rate gain vs baseline on Suites 4 & 6.
+- **Repository hygiene**: Pruned `1,199` redundant one-off files (`16.85 MiB`) from `library/`,
+  legacy `tools/discovery_*.py`, `tools/v7/`, and `tools/v9/` while keeping all `.md` docs and
+  core Track B replay files green.
+
+### Stage 4 — Track B Higher-Order Deformed Series & Multi-Parameter PCFs (Next)
+- Extend Track B discovery using `deform_series`, `fuss_catalan`, and `pcf::parametric`:
+  genuine 2-index deformed WZ harmonic identities with certified terminal boundary decay,
+  symbolic-$j$ pure-Rust proofs of Fuss–Catalan multi-shift cancellation laws ($p=3,4$), and
+  additional iterated depth-2/3 Bauer–Muir PCF hierarchies checked against `TrackBRegistry`.
+- Run `Gemini Helium (High)` literature audit and GPT 6.3 Astra soundness review before commit.
+
+### Stage 5 — Track A 2-Variable Cyclic Local Bounds & Prover Loop (Planned)
+- Discover and pure-L0 verify 2-variable homogeneous and cyclic 3-variable sharp parametric
+  inequalities via `verify::sharp_param`.
+- Extend `LemmaBank::LocalIndex` to 2-variable local bounds for cyclic additive goals, export
+  a leak-free 1-var + 2-var lemma bank, and run an equal-budget paired ablation on Suites 4, 5,
+  and 6 with **0 false proofs**.
+- Run `Gemini Helium (High)` literature audit and GPT 6.3 Astra soundness review before commit.

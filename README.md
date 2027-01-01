@@ -4,8 +4,11 @@ A Rust engine for **proving** and **discovering** mathematical equations and ine
 The independent verifier uses only Rust. The optional [`egglog`](https://github.com/egraphs-good/egglog)
 backend provides equality saturation and Datalog rules.
 
-> See [PLAN.md](PLAN.md) for the current architecture and measurements. The archived Python v1 constants engine
+> See [PLAN.md](PLAN.md) for project goals, milestones and the current experiment. The archived Python v1 constants engine
 > (PCF / CMF / 3F2) is on branch `legacy-python-2026-12` (commit `b68a60f`).
+
+The [V9 experiments](tools/v9/README.md) include an offline proof bundle.
+The [row index](tools/v9/CATALOG.md) separates verified series from numeric matches.
 
 See the [V6 examples](examples/v6/README.md) for scoped proofs, algebraic matrices, real quantifier
 elimination, limits, sharp bounds and independent replay.
@@ -26,10 +29,9 @@ elimination, limits, sharp bounds and independent replay.
   AM-GM reductions, subterm local bounding, constraint-driven homogenization, Buffalo Way,
   cooperative per-problem `--timeout` budgets, and a stateless JSON-RPC `StepEnv` for interactive
   multi-step search.
-- **Leak-Free Mathematical Discovery (`crates/discover`)**: operates with zero benchmark access.
-  Includes reusable L1 lemma discovery (`l1.rs`), parametric sharp-constant discovery
-  (`parametric.rs`), evolutionary Conjecture-Refutation + multi-zero SOS synthesis (`evo.rs`),
-  and zero-leakage forward-wrapped synthetic trace generation (`synth_data.rs`).
+- **Symbolic discovery (`crates/discover`)** generates claims, checks evidence, reuses
+  verified lemmas and recovers parameter formulas. The benchmark runner owns synthetic
+  trace generation and comparison with proof suites.
 
 ## Workspace Layout
 
@@ -41,15 +43,33 @@ crates/
   egraph/    # Native egglog integration, equality and order rules, proof compatibility exports
   verify/    # Independent logic, arithmetic, sign cell and counterexample replay in Rust
   prover/    # Search engine, theory registry, arithmetic actions and StepEnv JSON-RPC server
-  discover/  # Leak-free L1 lemma, parametric sharp-constant, evolutionary, and synthetic data engines
+  discover/  # Symbolic generation, evidence archives, retrieval and formula recovery
   bench/     # CLI, parallel benchmark runner (rayon, <= 48 threads), and archive replay
 ai/          # Optional neuro-symbolic search harness and vLLM client over StepEnv
 benchmarks/  # Unified JSONL suites (Suites 0-6, 5,000 items); local *_solution.jsonl.gz are git-ignored
 ```
 
+## Symbolic discovery
+
+Build the standalone executable with
+`cargo build --release -p discover --bin discovery`.
+Run `target/release/discovery --help` for the archive and search commands.
+Use the [isolated experiments](docs/HISTORY.md#3-symbolic-discovery-progress-p0p5) for evaluation.
+Their launcher requires Linux Landlock ABI 3 or later on x86-64 or AArch64.
+It stops if the search process can read the proof suites.
+A direct invocation of the executable does not set up this sandbox.
+
+The `enumerate` command uses simultaneous variable permutations and checked
+certificate transport by default. `--mode raw`, `--mode orbit` and
+`--mode legacy` provide comparison runs. The `sparse` command searches for
+bounds on three nonnegative reals of sum three. The `refine` command tests
+moment corrections to a supplied gap. Run the [P4 experiments](docs/HISTORY.md#3-symbolic-discovery-progress-p0p5)
+with `python3 -B tools/discovery_p4.py results/discovery/new-run`.
+Use a fresh directory. Finish Cargo builds and tests before starting a run.
+
 ## V6 benchmark
 
-The [validation record](PLAN.md#validation) covers seven suites with
+The [validation record](docs/HISTORY.md#2-benchmark-validation-v6) covers seven suites with
 5,000 inputs. The engine proved 3,529 statements and disproved 377.
 It left 1,094 unknown. These include 42 checked domain failures. Replay checks
 proofs and counterexamples separately from domain failures.

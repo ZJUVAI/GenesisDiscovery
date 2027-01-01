@@ -32,7 +32,9 @@ pub use strategy::{BoundOutcome, ProverConfig, RelationOutcome, SolveOutcome, St
 
 pub mod engine;
 mod exact;
+pub use exact::SectionHistory;
 pub mod gram;
+pub mod lemma_bank;
 pub mod partition;
 pub mod planner;
 pub mod reduction;

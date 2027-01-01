@@ -18,9 +18,17 @@ thread_local! {
 pub(crate) struct DeadlineGuard(Option<Instant>);
 impl DeadlineGuard {
     pub(crate) fn enter(timeout_secs: u64) -> Self {
+        if timeout_secs == 0 {
+            Self(SOLVE_DEADLINE.with(Cell::get))
+        } else {
+            Self::enter_duration(Duration::from_secs(timeout_secs))
+        }
+    }
+
+    pub(crate) fn enter_duration(timeout: Duration) -> Self {
         let prev = SOLVE_DEADLINE.with(Cell::get);
-        if timeout_secs > 0
-            && let Some(proposed) = Instant::now().checked_add(Duration::from_secs(timeout_secs))
+        if !timeout.is_zero()
+            && let Some(proposed) = Instant::now().checked_add(timeout)
         {
             let effective = match prev {
                 Some(existing) if existing < proposed => existing,
@@ -178,7 +186,7 @@ pub(crate) fn schedule(
         if !minimal {
             actions.push(Action::Named("structural_sign"))
         }
-        actions.push(Action::Named("proof::prove_order_cert"))
+        actions.push(Action::Named("proof::prove_order_cert"));
     }
     actions.push(Action::Named(if minimal {
         "fixed_power_minimal"
@@ -203,6 +211,7 @@ pub(crate) fn schedule(
     let full = !minimal && !equality;
     actions
         .into_iter()
+        .chain(full.then_some(Action::Named("crate::lemma_bank::try_prove")))
         .chain(
             THEORIES
                 .iter()
@@ -210,6 +219,7 @@ pub(crate) fn schedule(
                 .flat_map(ArithmeticTheory::names)
                 .map(Action::Named),
         )
+        .chain((full && root).then_some(Action::Named("crate::lemma_bank::try_prove_local")))
         .chain((full && root).then_some(Action::Transform))
 }
 
@@ -286,6 +296,8 @@ const AUXILIARY: &[Tactic] = &[
     tactic!(prove_equality_cert, direct),
     tactic!(structural_sign, direct),
     tactic!(proof::prove_order_cert, direct),
+    tactic!(crate::lemma_bank::try_prove, direct),
+    tactic!(crate::lemma_bank::try_prove_local, recursive),
     Tactic {
         name: "fixed_power_goal",
         run: fixed_power,

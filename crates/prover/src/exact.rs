@@ -1,10 +1,13 @@
 //! Small exact leaves for the transformation planner.
+mod centers;
+mod sections;
 use crate::{sos, sparse_sos};
 use algebra::BoxAxis;
 use expr::{Expr, Monomial, Poly, PolyLimits};
 use num_rational::BigRational as Q;
 use num_traits::{Signed, Zero};
 use proof::{CertBuilder, Sign};
+pub use sections::SectionHistory;
 use verify::{L0Rule as R, Problem, ProofCert};
 
 /// Read the tightest coordinate bounds from proved affine facts.
@@ -135,6 +138,52 @@ fn complete(b: &mut CertBuilder, p: &Poly, vars: &[String]) -> Option<usize> {
     Some(base)
 }
 
+/// Expand around the unique center that removes the next-to-leading
+/// power. Accept only nonnegative multiples of even powers.
+fn centered_squares(b: &mut CertBuilder, p: &Poly, x: &str) -> Option<usize> {
+    let d = p.degree();
+    if !(4..=16).contains(&d) || !d.is_multiple_of(2) {
+        return None;
+    }
+    let coeff = |k| {
+        p.terms()
+            .iter()
+            .find(|(m, _)| m.degree() == k)
+            .map(|(_, c)| c.clone())
+            .unwrap_or_default()
+    };
+    let leading = coeff(d);
+    if !leading.is_positive() {
+        return None;
+    }
+    let center = -coeff(d - 1) / (Q::from_integer(d.into()) * leading);
+    let linear = Poly::var(x)
+        .sub(&Poly::constant(center.clone()), b.limits)
+        .ok()?;
+    let env = [(x.to_owned(), center)].into();
+    let mut derivative = p.clone();
+    let mut factorial = Q::from_integer(1.into());
+    let mut terms = vec![];
+    for k in 0..=d {
+        let value = derivative.eval_rational(&env)?;
+        if !value.is_zero() {
+            if k % 2 == 1 || value.is_negative() {
+                return None;
+            }
+            terms.push((value / &factorial, linear.pow(k / 2, b.limits).ok()?));
+        }
+        derivative = algebra::derivative(&derivative, x);
+        factorial *= Q::from_integer((k + 1).into());
+    }
+    Some(sos::emit_sos_steps(
+        &mut b.steps,
+        p,
+        vec![(None, terms)],
+        vec![],
+        &Default::default(),
+    ))
+}
+
 fn nonnegative(b: &mut CertBuilder, p: &Poly, vars: &[String], boxes: bool) -> Option<usize> {
     if let Some(i) = b.sign(&p.to_expr(), Sign::Nonnegative) {
         return Some(i);
@@ -185,6 +234,22 @@ fn nonnegative(b: &mut CertBuilder, p: &Poly, vars: &[String], boxes: bool) -> O
         let sq = b.push_step(R::SquareNonNeg(factor.to_expr()));
         return Some(b.push_step(R::MulNonNeg(sq, id)));
     }
+    if actual.len() == 1
+        && let Some(id) = centered_squares(b, p, actual.first()?)
+    {
+        return Some(id);
+    }
+    if (2..=4).contains(&actual.len()) && p.degree() <= 16 && p.num_terms() <= 96 {
+        for x in &actual {
+            let start = b.steps.len();
+            if let Some(id) = centers::prove_shift(b, p, x, boxes) {
+                return Some(id);
+            }
+            if b.steps.len() > start + 256 {
+                break;
+            }
+        }
+    }
     if !boxes || actual.is_empty() || actual.len() > 4 {
         return None;
     }
@@ -198,7 +263,7 @@ fn nonnegative(b: &mut CertBuilder, p: &Poly, vars: &[String], boxes: bool) -> O
     bernstein(b, p, &axes)
 }
 
-pub(crate) fn prove(p: &Problem, boxes: bool, ideal: bool) -> Option<ProofCert> {
+pub(crate) fn prove(p: &Problem, boxes: bool, ideal: bool, separate: bool) -> Option<ProofCert> {
     let lim = PolyLimits::default();
     let (mut b, target, vars, strict) = sparse_sos::lower_poly_target(p, lim)?;
     if strict || target.num_terms() > 96 || target.degree() > 16 {
@@ -209,6 +274,12 @@ pub(crate) fn prove(p: &Problem, boxes: bool, ideal: bool) -> Option<ProofCert> 
         if p.check_proof(&cert, lim).is_ok() {
             return Some(cert);
         }
+    }
+    if boxes
+        && separate
+        && let Some(c) = sections::propose(p, &target, &b)
+    {
+        return Some(c);
     }
     if !ideal || b.eq_steps.is_empty() {
         return None;

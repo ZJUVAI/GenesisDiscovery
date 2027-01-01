@@ -3,6 +3,10 @@
 //! univariate polynomial identities in `Q[n]`, and every disproof is checked by exact
 //! `BigRational` convergent enclosures for positive-term PCFs.
 
+pub mod equality;
+pub mod parametric;
+pub mod tail;
+
 use expr::{Expr, Interval, Poly, PolyLimits};
 use num_bigint::BigInt;
 use num_rational::BigRational;

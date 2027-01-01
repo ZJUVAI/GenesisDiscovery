@@ -22,7 +22,6 @@ algebra = { path = "crates/algebra" }
 proof = { path = "crates/proof" }
 verify = { path = "crates/verify" }
 prover = { path = "crates/prover" }
-discover = { path = "crates/discover" }
 
 num-bigint = { version = "0.4", features = ["serde"] }
 num-rational = { version = "0.4", features = ["serde"] }

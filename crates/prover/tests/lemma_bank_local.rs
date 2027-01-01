@@ -673,3 +673,380 @@ fn negative_2var_missing_positivity_guard_on_one_var_must_reject() -> TestResult
 
     Ok(())
 }
+
+/// Verified flat L0 gauge lemma: `x > 0, y > 0 |- 1 / sqrt(x) >= 2*y / (x + y^2)`.
+fn lemma_gauge_inv_sqrt_ge_amgm() -> Result<(Problem, ProofCert), Box<dyn std::error::Error>> {
+    let problem = Problem {
+        variables: vec!["x".into(), "y".into()],
+        assumptions: vec![parse_relation("x > 0")?, parse_relation("y > 0")?],
+        goal: parse_relation("1 / sqrt(x) >= 2*y / (x + y^2)")?,
+    };
+    let cert = ProofCert {
+        radical_lifts: vec![RadicalLift {
+            var: "r".into(),
+            radicand: parse("x")?,
+            nonneg_step: 0,
+            degree: 2,
+        }],
+        homogenization: None,
+        case_split: None,
+        steps: vec![
+            L0Rule::Assume(0),                     // 0: x > 0
+            L0Rule::Assume(1),                     // 1: y > 0
+            L0Rule::RadicalNonNeg(0),              // 2: r > 0
+            L0Rule::RadicalEq(0),                  // 3: r^2 - x = 0
+            L0Rule::MulPos(1, 1),                  // 4: y^2 > 0
+            L0Rule::AddNonNeg(0, 4),               // 5: x + y^2 > 0
+            L0Rule::SquareNonNeg(parse("r - y")?), // 6: (r - y)^2 >= 0
+            L0Rule::PolyIdentity {
+                target: parse("x + y^2 - 2*y*r")?,
+                base: Some(6),
+                ideal_terms: vec![(parse("-1")?, 3)],
+            },
+        ],
+        denom_guards: vec![(parse("r")?, 2), (parse("x + y^2")?, 5)],
+        conclusion: 7,
+    };
+    Ok((problem, cert))
+}
+
+/// Verified flat L0 constant-radical lemma:
+/// `x > 0, y > 0 |- sqrt(x^2 + x*y + y^2) >= sqrt(3)/2 * (x + y)`.
+fn lemma_const_rad_sqrt_x2_xy_y2() -> Result<(Problem, ProofCert), Box<dyn std::error::Error>> {
+    let problem = Problem {
+        variables: vec!["x".into(), "y".into()],
+        assumptions: vec![parse_relation("x > 0")?, parse_relation("y > 0")?],
+        goal: parse_relation("sqrt(x^2 + x*y + y^2) >= sqrt(3) / 2 * (x + y)")?,
+    };
+    let cert = ProofCert {
+        radical_lifts: vec![
+            RadicalLift {
+                var: "r1".into(),
+                radicand: parse("x^2 + x*y + y^2")?,
+                nonneg_step: 6,
+                degree: 2,
+            },
+            RadicalLift {
+                var: "r3".into(),
+                radicand: parse("3")?,
+                nonneg_step: 7,
+                degree: 2,
+            },
+        ],
+        homogenization: None,
+        case_split: None,
+        steps: vec![
+            L0Rule::Assume(0),                     // 0: x > 0
+            L0Rule::Assume(1),                     // 1: y > 0
+            L0Rule::MulPos(0, 0),                  // 2: x^2 > 0
+            L0Rule::MulPos(0, 1),                  // 3: x*y > 0
+            L0Rule::MulPos(1, 1),                  // 4: y^2 > 0
+            L0Rule::AddNonNeg(2, 3),               // 5: x^2 + x*y > 0
+            L0Rule::AddNonNeg(5, 4),               // 6: x^2 + x*y + y^2 > 0
+            L0Rule::ConstPos(rat(3, 1)),           // 7: 3 > 0
+            L0Rule::RadicalNonNeg(0),              // 8: r1 > 0
+            L0Rule::RadicalEq(0),                  // 9: r1^2 - (x^2 + x*y + y^2) = 0
+            L0Rule::RadicalNonNeg(1),              // 10: r3 > 0
+            L0Rule::RadicalEq(1),                  // 11: r3^2 - 3 = 0
+            L0Rule::AddNonNeg(8, 8),               // 12: 2*r1 > 0
+            L0Rule::AddNonNeg(0, 1),               // 13: x + y > 0
+            L0Rule::MulNonNeg(10, 13),             // 14: r3*(x + y) >= 0
+            L0Rule::SquareNonNeg(parse("x - y")?), // 15: (x - y)^2 >= 0
+            L0Rule::PolyIdentity {
+                target: parse("(2*r1)^2 - (r3*(x + y))^2")?,
+                base: Some(15),
+                ideal_terms: vec![(parse("4")?, 9), (parse("-(x + y)^2")?, 11)],
+            },
+            L0Rule::NonNegSquareDiff {
+                lhs_nonneg: 12,
+                rhs_nonneg: 14,
+                sq_diff: 16,
+            },
+        ],
+        denom_guards: vec![],
+        conclusion: 17,
+    };
+    Ok((problem, cert))
+}
+
+/// Verified flat L0 2-var AM-GM lemma: `x > 0, y > 0 |- sqrt(x*y) <= (x + y) / 2`.
+fn lemma_sqrt_xy_le_am() -> Result<(Problem, ProofCert), Box<dyn std::error::Error>> {
+    let problem = Problem {
+        variables: vec!["x".into(), "y".into()],
+        assumptions: vec![parse_relation("x > 0")?, parse_relation("y > 0")?],
+        goal: parse_relation("sqrt(x * y) <= (x + y) / 2")?,
+    };
+    let cert = ProofCert {
+        radical_lifts: vec![RadicalLift {
+            var: "r".into(),
+            radicand: parse("x * y")?,
+            nonneg_step: 2,
+            degree: 2,
+        }],
+        homogenization: None,
+        case_split: None,
+        steps: vec![
+            L0Rule::Assume(0),                     // 0: x > 0
+            L0Rule::Assume(1),                     // 1: y > 0
+            L0Rule::MulPos(0, 1),                  // 2: x*y > 0
+            L0Rule::AddNonNeg(0, 1),               // 3: x + y > 0
+            L0Rule::RadicalNonNeg(0),              // 4: r > 0
+            L0Rule::RadicalEq(0),                  // 5: r^2 - x*y = 0
+            L0Rule::AddNonNeg(4, 4),               // 6: 2*r > 0
+            L0Rule::SquareNonNeg(parse("x - y")?), // 7: (x - y)^2 >= 0
+            L0Rule::PolyIdentity {
+                target: parse("(x + y)^2 - (2*r)^2")?,
+                base: Some(7),
+                ideal_terms: vec![(parse("-4")?, 5)],
+            },
+            L0Rule::NonNegSquareDiff {
+                lhs_nonneg: 3,
+                rhs_nonneg: 6,
+                sq_diff: 8,
+            },
+        ],
+        denom_guards: vec![],
+        conclusion: 9,
+    };
+    Ok((problem, cert))
+}
+
+/// Verified flat L0 2-var rational tangent bound: `x > 0, y > 0 |- x / (x + y) <= (x + y) / (4*y)`.
+fn lemma_x_over_x_plus_y_le_tangent() -> Result<(Problem, ProofCert), Box<dyn std::error::Error>> {
+    let problem = Problem {
+        variables: vec!["x".into(), "y".into()],
+        assumptions: vec![parse_relation("x > 0")?, parse_relation("y > 0")?],
+        goal: parse_relation("x / (x + y) <= (x + y) / (4*y)")?,
+    };
+    let cert = ProofCert {
+        radical_lifts: vec![],
+        homogenization: None,
+        case_split: None,
+        steps: vec![
+            L0Rule::Assume(0),                     // 0: x > 0
+            L0Rule::Assume(1),                     // 1: y > 0
+            L0Rule::AddNonNeg(0, 1),               // 2: x + y > 0
+            L0Rule::ConstPos(rat(4, 1)),           // 3: 4 > 0
+            L0Rule::MulPos(3, 1),                  // 4: 4*y > 0
+            L0Rule::SquareNonNeg(parse("x - y")?), // 5: (x - y)^2 >= 0
+            L0Rule::PolyIdentity {
+                target: parse("(x + y)^2 - 4*x*y")?,
+                base: Some(5),
+                ideal_terms: vec![],
+            },
+        ],
+        denom_guards: vec![(parse("x + y")?, 2), (parse("4*y")?, 4)],
+        conclusion: 6,
+    };
+    Ok((problem, cert))
+}
+
+#[test]
+fn positive_gauge_imo_2001_p2() -> TestResult {
+    let limits = PolyLimits::default();
+    let cfg = ProverConfig::default();
+
+    let archive = TempArchive::from_lemmas(&[lemma_gauge_inv_sqrt_ge_amgm()?])?;
+    let bank = archive.load_bank();
+    assert_eq!(bank.local_len(), 1);
+
+    let imo = Problem {
+        variables: vec!["a".into(), "b".into(), "c".into()],
+        assumptions: vec![
+            parse_relation("a > 0")?,
+            parse_relation("b > 0")?,
+            parse_relation("c > 0")?,
+        ],
+        goal: parse_relation(
+            "a / sqrt(a^2 + 8*b*c) + b / sqrt(b^2 + 8*c*a) + c / sqrt(c^2 + 8*a*b) >= 1",
+        )?,
+    };
+    let cert = bank
+        .solve_local(&imo, &BaselineStrategy, &cfg, limits)
+        .ok_or("expected local gauge proof of IMO 2001 P2")?;
+    verify_proof(&imo, &cert, limits)?;
+    Ok(())
+}
+
+#[test]
+fn positive_const_radical_cyclic_bound() -> TestResult {
+    let limits = PolyLimits::default();
+    let cfg = ProverConfig::default();
+
+    let archive = TempArchive::from_lemmas(&[lemma_const_rad_sqrt_x2_xy_y2()?])?;
+    let bank = archive.load_bank();
+    assert!(bank.local_len() >= 1);
+
+    let prob = Problem {
+        variables: vec!["a".into(), "b".into(), "c".into()],
+        assumptions: vec![
+            parse_relation("a > 0")?,
+            parse_relation("b > 0")?,
+            parse_relation("c > 0")?,
+        ],
+        goal: parse_relation(
+            "sqrt(a^2 + a*b + b^2) + sqrt(b^2 + b*c + c^2) + sqrt(c^2 + c*a + a^2) >= sqrt(3) * (a + b + c)",
+        )?,
+    };
+    let cert = bank
+        .solve_local(&prob, &BaselineStrategy, &cfg, limits)
+        .ok_or("expected constant-radical local proof")?;
+    verify_proof(&prob, &cert, limits)?;
+    Ok(())
+}
+
+#[test]
+fn positive_case_split_composition() -> TestResult {
+    let limits = PolyLimits::default();
+    let cfg = ProverConfig::default();
+
+    let archive = TempArchive::from_lemmas(&[lemma_sqrt_xy_le_am()?])?;
+    let bank = archive.load_bank();
+    assert!(bank.local_len() >= 1);
+
+    let target = Problem {
+        variables: vec!["a".into(), "b".into()],
+        assumptions: vec![parse_relation("a > 0")?, parse_relation("b > 0")?],
+        goal: parse_relation("a + b - 2 * sqrt(a * b) >= 0")?,
+    };
+
+    struct CaseSplitMock;
+    impl Strategy for CaseSplitMock {
+        fn name(&self) -> &'static str {
+            "cs-mock"
+        }
+        fn solve(&self, problem: &Problem, _config: &ProverConfig) -> SolveOutcome {
+            let Ok(split_expr) = parse("a - b") else {
+                return SolveOutcome::Unknown {
+                    reason: "parse".into(),
+                };
+            };
+            let leaf = ProofCert {
+                radical_lifts: vec![],
+                homogenization: None,
+                case_split: None,
+                steps: vec![L0Rule::Assume(2), L0Rule::ConstZero],
+                denom_guards: vec![],
+                conclusion: 1,
+            };
+            let cert = ProofCert {
+                radical_lifts: vec![],
+                homogenization: None,
+                case_split: Some(Box::new(verify::CaseSplitCert {
+                    split_expr,
+                    nonneg_branch: Box::new(leaf.clone()),
+                    nonpos_branch: Box::new(leaf),
+                })),
+                steps: vec![],
+                denom_guards: vec![],
+                conclusion: 0,
+            };
+            if verify_proof(problem, &cert, PolyLimits::default()).is_ok() {
+                SolveOutcome::Proved(cert)
+            } else {
+                SolveOutcome::Unknown {
+                    reason: "mock failed".into(),
+                }
+            }
+        }
+    }
+
+    let cert = bank
+        .solve_local(&target, &CaseSplitMock, &cfg, limits)
+        .ok_or("expected case_split composition proof")?;
+    assert!(cert.case_split.is_some());
+    verify_proof(&target, &cert, limits)?;
+    Ok(())
+}
+
+#[test]
+fn positive_ac_additive_complement_matching() -> TestResult {
+    let limits = PolyLimits::default();
+    let cfg = ProverConfig::default();
+
+    let archive = TempArchive::from_lemmas(&[lemma_x_over_x_plus_y_le_tangent()?])?;
+    let bank = archive.load_bank();
+    assert!(bank.local_arity2_len() >= 1);
+
+    // Matches `x / (x + y)` on `a / ((a + b) + c)` via AC additive complement `(a, b + c)`.
+    let prob = Problem {
+        variables: vec!["a".into(), "b".into(), "c".into()],
+        assumptions: vec![
+            parse_relation("a > 0")?,
+            parse_relation("b > 0")?,
+            parse_relation("c > 0")?,
+        ],
+        goal: parse_relation("a / ((a + b) + c) <= (a + b + c) / (4 * (b + c))")?,
+    };
+    let cert = bank
+        .solve_local(&prob, &BaselineStrategy, &cfg, limits)
+        .ok_or("expected AC additive complement (a, b+c) local proof")?;
+    verify_proof(&prob, &cert, limits)?;
+    Ok(())
+}
+
+#[test]
+fn negative_sharp_boundary_counterexamples_zero_false_proofs() -> TestResult {
+    let limits = PolyLimits::default();
+    let cfg = ProverConfig::default();
+
+    let archive = TempArchive::from_lemmas(&[
+        lemma_gauge_inv_sqrt_ge_amgm()?,
+        lemma_const_rad_sqrt_x2_xy_y2()?,
+        lemma_x_over_x_plus_y_le_tangent()?,
+    ])?;
+    let bank = archive.load_bank();
+
+    let false_problems = [
+        // Sharp boundary violation on IMO 2001 P2 (equality at a = b = c = 1 gives 1 < 1001/1000).
+        Problem {
+            variables: vec!["a".into(), "b".into(), "c".into()],
+            assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("c > 0")?,
+            ],
+            goal: parse_relation(
+                "a / sqrt(a^2 + 8*b*c) + b / sqrt(b^2 + 8*c*a) + c / sqrt(c^2 + 8*a*b) >= 1001/1000",
+            )?,
+        },
+        // Sharp boundary violation on constant-radical cyclic bound (equality at a = b = c = 1).
+        Problem {
+            variables: vec!["a".into(), "b".into(), "c".into()],
+            assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("c > 0")?,
+            ],
+            goal: parse_relation(
+                "sqrt(a^2 + a*b + b^2) + sqrt(b^2 + b*c + c^2) + sqrt(c^2 + c*a + a^2) >= 1001/1000 * sqrt(3) * (a + b + c)",
+            )?,
+        },
+        // Sharp boundary violation on AC complement bound (equality at a = b + c = 2).
+        Problem {
+            variables: vec!["a".into(), "b".into(), "c".into()],
+            assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("c > 0")?,
+            ],
+            goal: parse_relation("a / ((a + b) + c) + 1/1000 <= (a + b + c) / (4 * (b + c))")?,
+        },
+    ];
+
+    for prob in &false_problems {
+        assert!(
+            bank.solve_local(prob, &BaselineStrategy, &cfg, limits)
+                .is_none(),
+            "local bank must reject false sharp-boundary goal: {:?}",
+            prob.goal
+        );
+        assert!(
+            !matches!(BaselineStrategy.solve(prob, &cfg), SolveOutcome::Proved(_)),
+            "baseline prover must not prove false sharp-boundary goal: {:?}",
+            prob.goal
+        );
+    }
+
+    Ok(())
+}

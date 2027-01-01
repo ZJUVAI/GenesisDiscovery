@@ -1392,6 +1392,1100 @@ pub fn verify_two_index_deformed_sum(
     verify_two_index_wz_boundary(&cert.wz_cert, &cert.boundary)
 }
 
+/// One monomial term `coeff * n^deg_n * t^deg_t` with exact rational coefficient.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NtScalarTerm {
+    pub deg_n: usize,
+    pub deg_t: usize,
+    pub coeff: BigRational,
+}
+
+/// Bivariate polynomial in `(n, t)` over `Q`, used for shift-deformed WZ pairs
+/// where `t = k + s`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NtScalarPoly {
+    pub terms: Vec<NtScalarTerm>,
+}
+
+impl NtScalarPoly {
+    /// Validate term count, degree limits, and coefficient bit bounds.
+    pub fn validate(&self) -> Result<(), DeformSeriesError> {
+        if self.terms.len() > MAX_POLY_TERMS {
+            return Err(DeformSeriesError::InvalidPoly(format!(
+                "term count {} exceeds limit {MAX_POLY_TERMS}",
+                self.terms.len()
+            )));
+        }
+        for term in &self.terms {
+            if term.deg_n > MAX_NK_DEGREE || term.deg_t > MAX_NK_DEGREE {
+                return Err(DeformSeriesError::InvalidPoly(format!(
+                    "monomial degree ({}, {}) exceeds limit {MAX_NK_DEGREE}",
+                    term.deg_n, term.deg_t
+                )));
+            }
+            if !within_bits(&term.coeff, MAX_CERT_BITS) {
+                return Err(DeformSeriesError::InvalidRational);
+            }
+        }
+        Ok(())
+    }
+
+    /// Maximum degree in `n` among non-zero terms.
+    pub fn deg_n(&self) -> usize {
+        self.terms
+            .iter()
+            .filter(|t| !t.coeff.is_zero())
+            .map(|t| t.deg_n)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Maximum degree in `t` among non-zero terms.
+    pub fn deg_t(&self) -> usize {
+        self.terms
+            .iter()
+            .filter(|t| !t.coeff.is_zero())
+            .map(|t| t.deg_t)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Collect exact `(m, deg_t)` coefficients of `P(n0 + m, t)`.
+    pub fn shifted_map(
+        &self,
+        n0: usize,
+    ) -> Result<BTreeMap<(usize, usize), BigRational>, DeformSeriesError> {
+        self.validate()?;
+        let mut map: BTreeMap<(usize, usize), BigRational> = BTreeMap::new();
+        let sn = BigInt::from(n0);
+        for term in &self.terms {
+            if term.coeff.is_zero() {
+                continue;
+            }
+            for i in 0..=term.deg_n {
+                let cn = binomial_usize(term.deg_n, i) * sn.pow((term.deg_n - i) as u32);
+                if cn.is_zero() {
+                    continue;
+                }
+                let contrib = &term.coeff * BigRational::from_integer(cn);
+                let entry = map.entry((i, term.deg_t)).or_insert_with(BigRational::zero);
+                *entry += contrib;
+            }
+        }
+        map.retain(|_, v| !v.is_zero());
+        Ok(map)
+    }
+
+    /// Expand `t = k + s` in `Q[s] / (s^(max_s + 1))` (with `max_t = 0`), producing an [`NkBivPoly`].
+    pub fn to_nk_biv_poly(&self, max_s: usize) -> Result<NkBivPoly, DeformSeriesError> {
+        self.validate()?;
+        BivSeries::check_bounds(max_s, 0)?;
+        let mut map: BTreeMap<(usize, usize), BivSeries> = BTreeMap::new();
+        for term in &self.terms {
+            if term.coeff.is_zero() {
+                continue;
+            }
+            let a_max = term.deg_t.min(max_s);
+            for a in 0..=a_max {
+                let deg_k = term.deg_t - a;
+                let contrib =
+                    &term.coeff * BigRational::from_integer(binomial_usize(term.deg_t, a));
+                if contrib.is_zero() {
+                    continue;
+                }
+                let entry = match map.get_mut(&(term.deg_n, deg_k)) {
+                    Some(existing) => existing,
+                    None => {
+                        map.insert((term.deg_n, deg_k), BivSeries::zero(max_s, 0)?);
+                        map.get_mut(&(term.deg_n, deg_k)).ok_or_else(|| {
+                            DeformSeriesError::InvalidPoly("missing map entry".into())
+                        })?
+                    }
+                };
+                entry.coeffs[a][0] += contrib;
+            }
+        }
+        let terms = map
+            .into_iter()
+            .filter(|(_, c)| !c.is_zero())
+            .map(|((deg_n, deg_k), coeff)| NkTerm {
+                deg_n,
+                deg_k,
+                coeff,
+            })
+            .collect();
+        let poly = NkBivPoly {
+            max_s,
+            max_t: 0,
+            terms,
+        };
+        poly.validate()?;
+        Ok(poly)
+    }
+
+    fn eval_univariate_t_at_n(&self, n0: usize) -> Result<Vec<BigRational>, DeformSeriesError> {
+        self.validate()?;
+        let n_big = BigInt::from(n0);
+        let mut coeffs = vec![BigRational::zero(); self.deg_t() + 1];
+        for term in &self.terms {
+            if term.coeff.is_zero() {
+                continue;
+            }
+            let scale = BigRational::from_integer(n_big.pow(term.deg_n as u32));
+            coeffs[term.deg_t] += &term.coeff * scale;
+        }
+        Ok(poly_t_trim(coeffs))
+    }
+}
+
+/// Univariate polynomial in `t` over `Q`: `coeffs[j]` is the coefficient of `t^j`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TScalarPoly {
+    pub coeffs: Vec<BigRational>,
+}
+
+impl TScalarPoly {
+    /// Validate degree limit and coefficient bit bounds.
+    pub fn validate(&self) -> Result<(), DeformSeriesError> {
+        if self.coeffs.len() > MAX_NK_DEGREE + 1 {
+            return Err(DeformSeriesError::InvalidPoly(format!(
+                "univariate t-polynomial length {} exceeds limit {}",
+                self.coeffs.len(),
+                MAX_NK_DEGREE + 1
+            )));
+        }
+        if self.coeffs.iter().any(|c| !within_bits(c, MAX_CERT_BITS)) {
+            return Err(DeformSeriesError::InvalidRational);
+        }
+        Ok(())
+    }
+
+    /// Highest index with a non-zero coefficient, or `0` if identically zero.
+    pub fn deg_t(&self) -> usize {
+        self.coeffs
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, c)| !c.is_zero())
+            .map(|(idx, _)| idx)
+            .unwrap_or(0)
+    }
+
+    /// Return `true` when every coefficient equals zero.
+    pub fn is_zero(&self) -> bool {
+        self.coeffs.iter().all(Zero::is_zero)
+    }
+
+    /// Evaluate `P(k + s)` in `Q[s] / (s^(max_s + 1))` (with `max_t = 0`).
+    pub fn eval_series_at_k_plus_s(
+        &self,
+        k: usize,
+        max_s: usize,
+    ) -> Result<BivSeries, DeformSeriesError> {
+        self.validate()?;
+        BivSeries::check_bounds(max_s, 0)?;
+        let k_big = BigInt::from(k);
+        let mut out = BivSeries::zero(max_s, 0)?;
+        for (j, c) in self.coeffs.iter().enumerate() {
+            if c.is_zero() {
+                continue;
+            }
+            let a_max = j.min(max_s);
+            for (a, row) in out.coeffs.iter_mut().enumerate().take(a_max + 1) {
+                let scale =
+                    BigRational::from_integer(binomial_usize(j, a) * k_big.pow((j - a) as u32));
+                row[0] += c * scale;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Embed this univariate `t`-polynomial as an [`NtScalarPoly`] with `deg_n = 0`.
+    pub fn to_nt_poly(&self) -> NtScalarPoly {
+        let terms = self
+            .coeffs
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !c.is_zero())
+            .map(|(deg_t, c)| NtScalarTerm {
+                deg_n: 0,
+                deg_t,
+                coeff: c.clone(),
+            })
+            .collect();
+        NtScalarPoly { terms }
+    }
+}
+
+fn poly_t_trim(mut coeffs: Vec<BigRational>) -> Vec<BigRational> {
+    while coeffs.last().is_some_and(Zero::is_zero) {
+        coeffs.pop();
+    }
+    coeffs
+}
+
+fn poly_t_shift_plus_one(coeffs: &[BigRational]) -> Vec<BigRational> {
+    if coeffs.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![BigRational::zero(); coeffs.len()];
+    for (j, c) in coeffs.iter().enumerate() {
+        if c.is_zero() {
+            continue;
+        }
+        for (r, slot) in out.iter_mut().enumerate().take(j + 1) {
+            *slot += c * BigRational::from_integer(binomial_usize(j, r));
+        }
+    }
+    poly_t_trim(out)
+}
+
+fn poly_t_mul(a: &[BigRational], b: &[BigRational]) -> Vec<BigRational> {
+    if a.is_empty() || b.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![BigRational::zero(); a.len() + b.len() - 1];
+    for (i, ca) in a.iter().enumerate() {
+        if ca.is_zero() {
+            continue;
+        }
+        for (j, cb) in b.iter().enumerate() {
+            if !cb.is_zero() {
+                out[i + j] += ca * cb;
+            }
+        }
+    }
+    poly_t_trim(out)
+}
+
+fn poly_mul_scalar(a: &ScalarNkPoly, b: &ScalarNkPoly) -> ScalarNkPoly {
+    let mut out = ScalarNkPoly::new();
+    for (&(dn_a, dk_a), ca) in a {
+        if ca.is_zero() {
+            continue;
+        }
+        for (&(dn_b, dk_b), cb) in b {
+            if cb.is_zero() {
+                continue;
+            }
+            let entry = out
+                .entry((dn_a + dn_b, dk_a + dk_b))
+                .or_insert_with(BigRational::zero);
+            *entry += ca * cb;
+        }
+    }
+    out.retain(|_, v| !v.is_zero());
+    out
+}
+
+/// Compute an exact sector lower-bound polynomial `Q^lo(m, dk)` on the growing disc
+/// `|s| <= eta * K` (`K = k1 + dk, dk >= 0`) such that
+/// `|P(n0 + m, K + s)| >= Re(sign * P(n0 + m, K + s)) >= Q^lo(m, dk) > 0`.
+fn sector_lower_poly(
+    poly: &NtScalarPoly,
+    n0: usize,
+    k1: usize,
+    eta: &BigRational,
+    sign: i8,
+    label: &str,
+) -> Result<ScalarNkPoly, DeformSeriesError> {
+    let shifted = poly.shifted_map(n0)?;
+    let one_plus_eta = BigRational::one() + eta;
+    let two = rat_int(2);
+    let sign_rat = rat_int(i64::from(sign));
+    let k1_big = BigInt::from(k1);
+    let mut out = ScalarNkPoly::new();
+
+    for ((m, j), c) in shifted {
+        if c.is_zero() {
+            continue;
+        }
+        let factor = &two - one_plus_eta.pow(j as i32);
+        if !factor.is_positive() {
+            return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+                "{label}: (1 + eta)^{j} >= 2 on growing disc"
+            )));
+        }
+        let signed_c = &c * &sign_rat;
+        if signed_c.is_negative() {
+            return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+                "{label}: mixed sign at shifted monomial m^{m} t^{j}"
+            )));
+        }
+        let scaled = signed_c * factor;
+        for r in 0..=j {
+            let ck = binomial_usize(j, r) * k1_big.pow((j - r) as u32);
+            if ck.is_zero() {
+                continue;
+            }
+            let entry = out.entry((m, r)).or_insert_with(BigRational::zero);
+            *entry += &scaled * BigRational::from_integer(ck);
+        }
+    }
+    out.retain(|_, v| !v.is_zero());
+    if !out.get(&(0, 0)).is_some_and(Signed::is_positive) {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+            "{label}: growing-disc constant lower bound is not strictly positive"
+        )));
+    }
+    Ok(out)
+}
+
+/// Compute an exact sector upper-bound polynomial `P^up(m, dk)` on the growing disc
+/// `|s| <= eta * K` (`K = k1 + dk, dk >= 0`) such that
+/// `|P(n0 + m, K + s)| <= P^up(m, dk)`.
+fn sector_upper_poly(
+    poly: &NtScalarPoly,
+    n0: usize,
+    k1: usize,
+    eta: &BigRational,
+) -> Result<ScalarNkPoly, DeformSeriesError> {
+    let shifted = poly.shifted_map(n0)?;
+    let one_plus_eta = BigRational::one() + eta;
+    let k1_big = BigInt::from(k1);
+    let mut out = ScalarNkPoly::new();
+
+    for ((m, j), c) in shifted {
+        if c.is_zero() {
+            continue;
+        }
+        let scaled = c.abs() * one_plus_eta.pow(j as i32);
+        for r in 0..=j {
+            let ck = binomial_usize(j, r) * k1_big.pow((j - r) as u32);
+            if ck.is_zero() {
+                continue;
+            }
+            let entry = out.entry((m, r)).or_insert_with(BigRational::zero);
+            *entry += &scaled * BigRational::from_integer(ck);
+        }
+    }
+    out.retain(|_, v| !v.is_zero());
+    Ok(out)
+}
+
+/// Exact untruncated `(m, dk) -> (a -> coeff)` expansion of `P(n0 + m, k0 + dk + s)`.
+type ScalarNksMap = BTreeMap<(usize, usize), BTreeMap<usize, BigRational>>;
+
+/// Expand `P(n0 + m, k0 + dk + s)` into exact `(m, dk) -> (a -> coeff)` coefficients
+/// without any truncation in `s`.
+fn nt_shifted_s_map(
+    poly: &NtScalarPoly,
+    n0: usize,
+    k0: usize,
+) -> Result<ScalarNksMap, DeformSeriesError> {
+    let shifted = poly.shifted_map(n0)?;
+    let k0_big = BigInt::from(k0);
+    let mut out = ScalarNksMap::new();
+    for ((m, j), c) in shifted {
+        if c.is_zero() {
+            continue;
+        }
+        for a in 0..=j {
+            let c_ja = binomial_usize(j, a);
+            let rem = j - a;
+            for dk in 0..=rem {
+                let scale_int = &c_ja * binomial_usize(rem, dk) * k0_big.pow((rem - dk) as u32);
+                if scale_int.is_zero() {
+                    continue;
+                }
+                let contrib = &c * BigRational::from_integer(scale_int);
+                let s_map = out.entry((m, dk)).or_default();
+                *s_map.entry(a).or_insert_with(BigRational::zero) += contrib;
+            }
+        }
+    }
+    for s_map in out.values_mut() {
+        s_map.retain(|_, v| !v.is_zero());
+    }
+    out.retain(|_, s_map| !s_map.is_empty());
+    Ok(out)
+}
+
+/// Certify that `poly(n0 + m, k0 + dk)` (at `s = 0`) has uniform non-zero sign (`+1` or `-1`)
+/// for all integers `m >= 0, dk >= 0`.
+fn certify_nt_uniform_const_sign(
+    poly: &NtScalarPoly,
+    n0: usize,
+    k0: usize,
+    label: &str,
+) -> Result<i8, DeformSeriesError> {
+    let map = nt_shifted_s_map(poly, n0, k0)?;
+    let c0 = map
+        .get(&(0, 0))
+        .and_then(|s_map| s_map.get(&0))
+        .cloned()
+        .unwrap_or_else(BigRational::zero);
+    if c0.is_zero() {
+        return Err(DeformSeriesError::DomainPositivityFailed(format!(
+            "{label} constant term vanishes at (n={n0}, k={k0})"
+        )));
+    }
+    let sign: i8 = if c0.is_positive() { 1 } else { -1 };
+    for ((dn, dk), s_map) in &map {
+        if let Some(val) = s_map.get(&0)
+            && ((sign > 0 && val.is_negative()) || (sign < 0 && val.is_positive()))
+        {
+            return Err(DeformSeriesError::DomainPositivityFailed(format!(
+                "{label} constant term has mixed sign at monomial n^{dn} k^{dk}"
+            )));
+        }
+    }
+    Ok(sign)
+}
+
+/// Compute an exact untruncated fixed-disc upper-bound polynomial `P^up(m, dk)` such that
+/// `|P(n0 + m, k0 + dk + s)| <= P^up(m, dk)` for all `m, dk >= 0` and `|s| <= r_s`.
+fn nt_fixed_disc_upper_poly(
+    poly: &NtScalarPoly,
+    n0: usize,
+    k0: usize,
+    r_s: &BigRational,
+) -> Result<ScalarNkPoly, DeformSeriesError> {
+    let map = nt_shifted_s_map(poly, n0, k0)?;
+    let mut out = ScalarNkPoly::new();
+    for (key, s_map) in map {
+        let mut bound = BigRational::zero();
+        for (a, c) in s_map {
+            if !c.is_zero() {
+                bound += c.abs() * r_s.pow(a as i32);
+            }
+        }
+        if !bound.is_zero() {
+            out.insert(key, bound);
+        }
+    }
+    Ok(out)
+}
+
+/// Compute an exact untruncated fixed-disc lower-bound polynomial `Q^lo(m, dk)` such that
+/// `|Q(n0 + m, k0 + dk + s)| >= Q^lo(m, dk) > 0` for all `m, dk >= 0` and `|s| <= r_s`.
+fn nt_fixed_disc_lower_poly(
+    poly: &NtScalarPoly,
+    n0: usize,
+    k0: usize,
+    r_s: &BigRational,
+    sign: i8,
+    label: &str,
+) -> Result<ScalarNkPoly, DeformSeriesError> {
+    let map = nt_shifted_s_map(poly, n0, k0)?;
+    let sign_rat = rat_int(i64::from(sign));
+    let mut out = ScalarNkPoly::new();
+    for (key, s_map) in map {
+        let base = s_map
+            .get(&0)
+            .map(|c| c * &sign_rat)
+            .unwrap_or_else(BigRational::zero);
+        let mut pert = BigRational::zero();
+        for (a, c) in s_map {
+            if a == 0 {
+                continue;
+            }
+            if !c.is_zero() {
+                pert += c.abs() * r_s.pow(a as i32);
+            }
+        }
+        let lo = base - pert;
+        if lo.is_negative() {
+            return Err(DeformSeriesError::InvalidTailMajorant(format!(
+                "{label} lower bound becomes negative at monomial n^{} k^{}",
+                key.0, key.1
+            )));
+        }
+        if !lo.is_zero() {
+            out.insert(key, lo);
+        }
+    }
+    let lo_const = out.get(&(0, 0)).cloned().unwrap_or_else(BigRational::zero);
+    if !lo_const.is_positive() {
+        return Err(DeformSeriesError::InvalidTailMajorant(format!(
+            "{label} constant lower bound is not strictly positive on polydisc"
+        )));
+    }
+    Ok(out)
+}
+
+/// Verify a [`TailMajorant`] directly from untruncated [`NtScalarPoly`] ratios on `|s| <= s0`.
+#[allow(clippy::too_many_arguments)]
+fn verify_nt_fixed_disc_majorant(
+    p_axis: &NtScalarPoly,
+    q_axis: &NtScalarPoly,
+    cert_den: &NtScalarPoly,
+    n_start: usize,
+    k_start: usize,
+    q_sign: i8,
+    cert_den_sign: i8,
+    majorant: &TailMajorant,
+    q_label: &str,
+) -> Result<(), DeformSeriesError> {
+    let (maj_s0, maj_t0) = majorant.polydisc();
+    validate_polydisc_radii(maj_s0, maj_t0)?;
+    let _ = nt_fixed_disc_lower_poly(
+        cert_den,
+        n_start,
+        k_start,
+        maj_s0,
+        cert_den_sign,
+        "cert_den",
+    )?;
+
+    match majorant {
+        TailMajorant::Geometric {
+            axis,
+            s0,
+            t0,
+            ratio,
+            start_index,
+        } => {
+            validate_polydisc_radii(s0, t0)?;
+            if !within_bits(ratio, MAX_CERT_BITS)
+                || !ratio.is_positive()
+                || ratio >= &BigRational::one()
+            {
+                return Err(DeformSeriesError::InvalidTailMajorant(
+                    "geometric contraction ratio must satisfy 0 < ratio < 1".into(),
+                ));
+            }
+            let (tail_n0, tail_k0) = match axis {
+                TailAxis::N => {
+                    if *start_index < n_start {
+                        return Err(DeformSeriesError::InvalidTailMajorant(
+                            "start_index must be >= n_start".into(),
+                        ));
+                    }
+                    (*start_index, k_start)
+                }
+                TailAxis::K => {
+                    if *start_index < k_start {
+                        return Err(DeformSeriesError::InvalidTailMajorant(
+                            "start_index must be >= k_start".into(),
+                        ));
+                    }
+                    (n_start, *start_index)
+                }
+            };
+            let _ = nt_fixed_disc_lower_poly(q_axis, n_start, k_start, s0, q_sign, q_label)?;
+            let q_lo = nt_fixed_disc_lower_poly(q_axis, tail_n0, tail_k0, s0, q_sign, q_label)?;
+            let p_up = nt_fixed_disc_upper_poly(p_axis, tail_n0, tail_k0, s0)?;
+
+            let mut margin = ScalarNkPoly::new();
+            scalar_add_scaled(&mut margin, &q_lo, ratio);
+            scalar_add_scaled(&mut margin, &p_up, &rat_int(-1));
+            for ((dn, dk), val) in &margin {
+                if val.is_negative() {
+                    return Err(DeformSeriesError::InvalidTailMajorant(format!(
+                        "geometric majorant fails at monomial n^{dn} k^{dk}"
+                    )));
+                }
+            }
+        }
+        TailMajorant::Raabe {
+            axis,
+            s0,
+            t0,
+            alpha,
+            shift,
+            start_index,
+        } => {
+            validate_polydisc_radii(s0, t0)?;
+            if !within_bits(alpha, MAX_CERT_BITS) || alpha <= &BigRational::one() {
+                return Err(DeformSeriesError::InvalidTailMajorant(
+                    "Raabe exponent alpha must satisfy alpha > 1".into(),
+                ));
+            }
+            if *shift == 0 {
+                return Err(DeformSeriesError::InvalidTailMajorant(
+                    "Raabe shift must be >= 1".into(),
+                ));
+            }
+            let (tail_n0, tail_k0) = match axis {
+                TailAxis::N => {
+                    if *start_index < n_start {
+                        return Err(DeformSeriesError::InvalidTailMajorant(
+                            "start_index must be >= n_start".into(),
+                        ));
+                    }
+                    (*start_index, k_start)
+                }
+                TailAxis::K => {
+                    if *start_index < k_start {
+                        return Err(DeformSeriesError::InvalidTailMajorant(
+                            "start_index must be >= k_start".into(),
+                        ));
+                    }
+                    (n_start, *start_index)
+                }
+            };
+            let total_shift = start_index
+                .checked_add(*shift)
+                .and_then(|v| i64::try_from(v).ok())
+                .ok_or_else(|| {
+                    DeformSeriesError::InvalidTailMajorant(
+                        "start_index + shift overflows i64".into(),
+                    )
+                })?;
+            let base_shift = rat_int(total_shift);
+            let shifted_minus_alpha = &base_shift - alpha;
+            if shifted_minus_alpha.is_negative() {
+                return Err(DeformSeriesError::InvalidTailMajorant(
+                    "start_index + shift must be >= alpha for Raabe bound".into(),
+                ));
+            }
+
+            let _ = nt_fixed_disc_lower_poly(q_axis, n_start, k_start, s0, q_sign, q_label)?;
+            let q_lo = nt_fixed_disc_lower_poly(q_axis, tail_n0, tail_k0, s0, q_sign, q_label)?;
+            let p_up = nt_fixed_disc_upper_poly(p_axis, tail_n0, tail_k0, s0)?;
+
+            let lhs = scalar_mul_linear_axis(&q_lo, *axis, &shifted_minus_alpha);
+            let rhs = scalar_mul_linear_axis(&p_up, *axis, &base_shift);
+            let mut margin = lhs;
+            scalar_add_scaled(&mut margin, &rhs, &rat_int(-1));
+            for ((dn, dk), val) in &margin {
+                if val.is_negative() {
+                    return Err(DeformSeriesError::InvalidTailMajorant(format!(
+                        "Raabe majorant fails at monomial n^{dn} k^{dk}"
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Complete certificate for a shift-deformed (`t = k + s`) 2D WZ infinite-sum equality
+///
+/// `[s^a] sum_{k >= k_start} F(n_start, k + s) = [s^a] sum_{n >= n_start} G(n, k_start + s)`
+/// for all `1 <= a <= max_s`,
+///
+/// where the `s^0` horizontal limit `lim_{K -> inf} sum_{n >= n_start} G(n, K; 0)` may be
+/// non-zero (and independent of `s`), while all positive Taylor orders `1 <= a <= max_s`
+/// vanish at the horizontal boundary via Cauchy estimates on the growing disc `|s| <= eta * K`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShiftDeformedTwoIndexSumCert {
+    pub max_s: usize,
+    pub n_start: usize,
+    pub k_start: usize,
+    pub p_n0: NtScalarPoly,
+    pub q_n0: NtScalarPoly,
+    pub p_k0: NtScalarPoly,
+    pub q_k0: NtScalarPoly,
+    pub cert_num0: NtScalarPoly,
+    pub cert_den0: NtScalarPoly,
+    pub base_f_num: TScalarPoly,
+    pub base_f_den: TScalarPoly,
+    pub r_s: BigRational,
+    pub n_majorant: TailMajorant,
+    pub k_majorant: TailMajorant,
+    pub growing_disc_eta: BigRational,
+    pub growing_disc_k_start: usize,
+    pub growing_disc_n_start: usize,
+    pub growing_disc_n_ratio: BigRational,
+}
+
+/// Structured summary returned by [`verify_shift_deformed_two_index_sum`] when all algebraic,
+/// base-ratio, polydisc, and growing-disc Cauchy boundary checks succeed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShiftDeformedTwoIndexSumVerdict {
+    pub max_s: usize,
+    pub n_start: usize,
+    pub k_start: usize,
+    pub r_s: BigRational,
+    pub growing_disc_eta: BigRational,
+    pub growing_disc_k_start: usize,
+    pub growing_disc_n_start: usize,
+    pub growing_disc_n_ratio: BigRational,
+    pub k_decay: VerifiedKDecay,
+    pub g_k_growth: Option<i64>,
+}
+
+/// Verify a [`ShiftDeformedTwoIndexSumCert`], certifying the unconditional shift-deformed
+/// (`t = k + s`) 2D infinite-sum equality
+///
+/// `[s^a] sum_{k >= k_start} F(n_start, k + s) = [s^a] sum_{n >= n_start} G(n, k_start + s)`
+/// for all `1 <= a <= cert.max_s`.
+pub fn verify_shift_deformed_two_index_sum(
+    cert: &ShiftDeformedTwoIndexSumCert,
+) -> Result<ShiftDeformedTwoIndexSumVerdict, DeformSeriesError> {
+    // (a) Validate inputs & build DeformedWzCert (max_t = 0) by substituting t = k + s.
+    if cert.max_s == 0 {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(
+            "shift-deformed 2D WZ certificate requires max_s >= 1".into(),
+        ));
+    }
+    BivSeries::check_bounds(cert.max_s, 0)?;
+
+    cert.p_n0.validate()?;
+    cert.q_n0.validate()?;
+    cert.p_k0.validate()?;
+    cert.q_k0.validate()?;
+    cert.cert_num0.validate()?;
+    cert.cert_den0.validate()?;
+    cert.base_f_num.validate()?;
+    cert.base_f_den.validate()?;
+
+    let wz_cert = DeformedWzCert {
+        max_s: cert.max_s,
+        max_t: 0,
+        n_start: cert.n_start,
+        k_start: cert.k_start,
+        p_n: cert.p_n0.to_nk_biv_poly(cert.max_s)?,
+        q_n: cert.q_n0.to_nk_biv_poly(cert.max_s)?,
+        p_k: cert.p_k0.to_nk_biv_poly(cert.max_s)?,
+        q_k: cert.q_k0.to_nk_biv_poly(cert.max_s)?,
+        cert_num: cert.cert_num0.to_nk_biv_poly(cert.max_s)?,
+        cert_den: cert.cert_den0.to_nk_biv_poly(cert.max_s)?,
+        tail_majorant: Some(cert.n_majorant.clone()),
+    };
+    let (q_n_sign, q_k_sign, cert_den_sign) = verify_deformed_wz_identity_and_signs(&wz_cert)?;
+
+    let quarter = BigRational::new(BigInt::one(), BigInt::from(4));
+    validate_polydisc_radii(&cert.r_s, &quarter)?;
+
+    // Require n_majorant to be Geometric along TailAxis::N covering |s| <= r_s.
+    let n_maj_start = match &cert.n_majorant {
+        TailMajorant::Geometric {
+            axis,
+            s0,
+            start_index,
+            ..
+        } => {
+            if *axis != TailAxis::N {
+                return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+                    "n_majorant must target TailAxis::N, got {axis:?}"
+                )));
+            }
+            if s0 < &cert.r_s {
+                return Err(DeformSeriesError::InvalidTwoIndexBoundary(
+                    "n_majorant polydisc must cover declared r_s".into(),
+                ));
+            }
+            *start_index
+        }
+        TailMajorant::Raabe { .. } => {
+            return Err(DeformSeriesError::InvalidTwoIndexBoundary(
+                "n_majorant must be a uniform Geometric contraction along TailAxis::N".into(),
+            ));
+        }
+    };
+    if n_maj_start < cert.n_start || n_maj_start - cert.n_start > 8 {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(
+            "n_majorant start_index must satisfy n_start <= n_maj_start <= n_start + 8".into(),
+        ));
+    }
+    verify_nt_fixed_disc_majorant(
+        &cert.p_n0,
+        &cert.q_n0,
+        &cert.cert_den0,
+        cert.n_start,
+        cert.k_start,
+        q_n_sign,
+        cert_den_sign,
+        &cert.n_majorant,
+        "q_n",
+    )?;
+
+    // For any vertical transition steps j in n_start..n_maj_start, ensure
+    // |p_n0(j, k + s) / q_n0(j, k + s)| = O(1) uniformly in k >= k_start on |s| <= r_s
+    // using untruncated fixed-disc bounds.
+    for j in cert.n_start..n_maj_start {
+        let p_j_up = nt_fixed_disc_upper_poly(&cert.p_n0, j, cert.k_start, &cert.r_s)?;
+        let q_j_lo =
+            nt_fixed_disc_lower_poly(&cert.q_n0, j, cert.k_start, &cert.r_s, q_n_sign, "q_n(j)")?;
+        let p_dk = p_j_up
+            .iter()
+            .filter(|&(&(dn, _), v)| dn == 0 && v.is_positive())
+            .map(|(&(_, dk), _)| dk)
+            .max()
+            .unwrap_or(0);
+        let q_dk = q_j_lo
+            .iter()
+            .filter(|&(&(dn, _), v)| dn == 0 && v.is_positive())
+            .map(|(&(_, dk), _)| dk)
+            .max()
+            .unwrap_or(0);
+        if p_dk > q_dk {
+            return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+                "polydisc vertical transition step j={j} has dk degree {p_dk} > {q_dk}"
+            )));
+        }
+    }
+
+    // Require k_majorant to target TailAxis::K and cover |s| <= r_s on the base row n = n_start.
+    if cert.k_majorant.axis() != TailAxis::K {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+            "k_majorant must target TailAxis::K, got {:?}",
+            cert.k_majorant.axis()
+        )));
+    }
+    let (k_s0, _) = cert.k_majorant.polydisc();
+    if k_s0 < &cert.r_s {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(
+            "k_majorant polydisc must cover declared r_s".into(),
+        ));
+    }
+    let q_k0_n0 = cert.q_k0.eval_univariate_t_at_n(cert.n_start)?;
+    let p_k0_n0 = cert.p_k0.eval_univariate_t_at_n(cert.n_start)?;
+    let p_k_base_nt = TScalarPoly {
+        coeffs: p_k0_n0.clone(),
+    }
+    .to_nt_poly();
+    let q_k_base_nt = TScalarPoly {
+        coeffs: q_k0_n0.clone(),
+    }
+    .to_nt_poly();
+    let q_k_base_sign =
+        certify_nt_uniform_const_sign(&q_k_base_nt, 0, cert.k_start, "q_k(n_start)")?;
+    verify_nt_fixed_disc_majorant(
+        &p_k_base_nt,
+        &q_k_base_nt,
+        &cert.cert_den0,
+        cert.n_start,
+        cert.k_start,
+        q_k_base_sign,
+        cert_den_sign,
+        &cert.k_majorant,
+        "q_k(n_start)",
+    )?;
+
+    // Certify strict untruncated polydisc non-vanishing on |s| <= r_s for q_n0, q_k0, cert_den0,
+    // and base_f_den.
+    let _ = nt_fixed_disc_lower_poly(
+        &cert.q_n0,
+        cert.n_start,
+        cert.k_start,
+        &cert.r_s,
+        q_n_sign,
+        "q_n",
+    )?;
+    let _ = nt_fixed_disc_lower_poly(
+        &cert.q_k0,
+        cert.n_start,
+        cert.k_start,
+        &cert.r_s,
+        q_k_sign,
+        "q_k",
+    )?;
+    let _ = nt_fixed_disc_lower_poly(
+        &cert.cert_den0,
+        cert.n_start,
+        cert.k_start,
+        &cert.r_s,
+        cert_den_sign,
+        "cert_den",
+    )?;
+    let bf_den_nt = cert.base_f_den.to_nt_poly();
+    let bf_den_sign = certify_nt_uniform_const_sign(&bf_den_nt, 0, cert.k_start, "base_f_den")?;
+    let _ = nt_fixed_disc_lower_poly(
+        &bf_den_nt,
+        0,
+        cert.k_start,
+        &cert.r_s,
+        bf_den_sign,
+        "base_f_den",
+    )?;
+
+    // (b) Base-F horizontal ratio binding in Q[t]:
+    // base_f_num(t + 1) * base_f_den(t) * q_k0(n_start, t)
+    //   == base_f_num(t) * base_f_den(t + 1) * p_k0(n_start, t).
+    if cert.base_f_den.is_zero() {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(
+            "base_f_den must be non-zero".into(),
+        ));
+    }
+    let bf_num_t = poly_t_trim(cert.base_f_num.coeffs.clone());
+    let bf_den_t = poly_t_trim(cert.base_f_den.coeffs.clone());
+    let bf_num_t1 = poly_t_shift_plus_one(&bf_num_t);
+    let bf_den_t1 = poly_t_shift_plus_one(&bf_den_t);
+    let lhs_t = poly_t_mul(&poly_t_mul(&bf_num_t1, &bf_den_t), &q_k0_n0);
+    let rhs_t = poly_t_mul(&poly_t_mul(&bf_num_t, &bf_den_t1), &p_k0_n0);
+    if lhs_t != rhs_t {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(
+            "base_f horizontal ratio binding failed in Q[t]".into(),
+        ));
+    }
+
+    // (c) Growing-disc sector bounds on |s| <= eta * K (K = K1 + dk, dk >= 0).
+    let half = BigRational::new(BigInt::one(), BigInt::from(2));
+    if !within_bits(&cert.growing_disc_eta, MAX_CERT_BITS)
+        || !within_bits(&cert.growing_disc_n_ratio, MAX_CERT_BITS)
+    {
+        return Err(DeformSeriesError::InvalidRational);
+    }
+    if !cert.growing_disc_eta.is_positive() || cert.growing_disc_eta >= half {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(
+            "growing_disc_eta must satisfy 0 < eta < 1/2".into(),
+        ));
+    }
+    let k1 = cert.growing_disc_k_start;
+    if k1 < cert.k_start.max(1) {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(
+            "growing_disc_k_start must be >= max(k_start, 1)".into(),
+        ));
+    }
+    let n1 = cert.growing_disc_n_start;
+    if n1 < cert.n_start || n1 - cert.n_start > 8 {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(
+            "growing_disc_n_start must satisfy n_start <= n1 <= n_start + 8".into(),
+        ));
+    }
+    if !cert.growing_disc_n_ratio.is_positive() || cert.growing_disc_n_ratio >= BigRational::one() {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(
+            "growing_disc_n_ratio must satisfy 0 < r_N < 1".into(),
+        ));
+    }
+
+    let bf_den_lo = sector_lower_poly(
+        &bf_den_nt,
+        0,
+        k1,
+        &cert.growing_disc_eta,
+        bf_den_sign,
+        "base_f_den",
+    )?;
+    let _ = sector_lower_poly(
+        &cert.q_n0,
+        cert.n_start,
+        k1,
+        &cert.growing_disc_eta,
+        q_n_sign,
+        "q_n0",
+    )?;
+    let cert_den_lo = sector_lower_poly(
+        &cert.cert_den0,
+        cert.n_start,
+        k1,
+        &cert.growing_disc_eta,
+        cert_den_sign,
+        "cert_den0",
+    )?;
+
+    // Uniform vertical contraction for n >= n1 on |s| <= eta * K.
+    let q_n1_lo = sector_lower_poly(
+        &cert.q_n0,
+        n1,
+        k1,
+        &cert.growing_disc_eta,
+        q_n_sign,
+        "q_n0(n1)",
+    )?;
+    let p_n1_up = sector_upper_poly(&cert.p_n0, n1, k1, &cert.growing_disc_eta)?;
+    let mut margin = ScalarNkPoly::new();
+    scalar_add_scaled(&mut margin, &q_n1_lo, &cert.growing_disc_n_ratio);
+    scalar_add_scaled(&mut margin, &p_n1_up, &rat_int(-1));
+    for ((dn, dk), val) in &margin {
+        if val.is_negative() {
+            return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+                "growing-disc vertical contraction fails at monomial dn^{dn} dk^{dk}"
+            )));
+        }
+    }
+
+    // Transition indices j in n_start..n1: ensure |p_n0(j, K+s) / q_n0(j, K+s)| = O(1) in K.
+    for j in cert.n_start..n1 {
+        let p_j_up = sector_upper_poly(&cert.p_n0, j, k1, &cert.growing_disc_eta)?;
+        let q_j_lo = sector_lower_poly(
+            &cert.q_n0,
+            j,
+            k1,
+            &cert.growing_disc_eta,
+            q_n_sign,
+            "q_n0(j)",
+        )?;
+        let p_dk = p_j_up
+            .iter()
+            .filter(|&(&(dn, _), v)| dn == 0 && v.is_positive())
+            .map(|(&(_, dk), _)| dk)
+            .max()
+            .unwrap_or(0);
+        let q_dk = q_j_lo
+            .iter()
+            .filter(|&(&(dn, _), v)| dn == 0 && v.is_positive())
+            .map(|(&(_, dk), _)| dk)
+            .max()
+            .unwrap_or(0);
+        if p_dk > q_dk {
+            return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+                "growing-disc transition step j={j} has dk degree {p_dk} > {q_dk}"
+            )));
+        }
+    }
+
+    // Uniform dk-growth of (base_f_num * cert_num0) / (base_f_den * cert_den0) <= 0 on |s| <= eta * K.
+    let bf_num_up =
+        sector_upper_poly(&cert.base_f_num.to_nt_poly(), 0, k1, &cert.growing_disc_eta)?;
+    let cert_num_up = sector_upper_poly(&cert.cert_num0, cert.n_start, k1, &cert.growing_disc_eta)?;
+    let num_up = poly_mul_scalar(&bf_num_up, &cert_num_up);
+    let den_lo = poly_mul_scalar(&bf_den_lo, &cert_den_lo);
+    let den_k_deg_at_n0 = den_lo
+        .iter()
+        .filter(|&(&(dn, _), v)| dn == 0 && v.is_positive())
+        .map(|(&(_, dk), _)| dk)
+        .max()
+        .unwrap_or(0);
+    let den_k_deg_all = den_lo
+        .iter()
+        .filter(|&(_, v)| v.is_positive())
+        .map(|(&(_, dk), _)| dk)
+        .max()
+        .unwrap_or(0);
+    let g_k_growth = num_up
+        .iter()
+        .filter(|&(_, v)| v.is_positive())
+        .map(|(&(dn, dk), _)| {
+            let den_deg = if dn == 0 {
+                den_k_deg_at_n0
+            } else {
+                den_k_deg_all
+            };
+            dk as i64 - den_deg as i64
+        })
+        .max();
+    if g_k_growth.unwrap_or(0) > 0 {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+            "growing-disc G(n, K; s) has positive dk-growth {:?} > 0",
+            g_k_growth
+        )));
+    }
+
+    let k_decay = match &cert.k_majorant {
+        TailMajorant::Geometric {
+            ratio, start_index, ..
+        } => VerifiedKDecay::Geometric {
+            ratio: ratio.clone(),
+            start_index: *start_index,
+        },
+        TailMajorant::Raabe {
+            alpha,
+            shift,
+            start_index,
+            ..
+        } => VerifiedKDecay::Raabe {
+            alpha: alpha.clone(),
+            shift: *shift,
+            start_index: *start_index,
+            horizontal_decay_margin: None,
+        },
+    };
+
+    Ok(ShiftDeformedTwoIndexSumVerdict {
+        max_s: cert.max_s,
+        n_start: cert.n_start,
+        k_start: cert.k_start,
+        r_s: cert.r_s.clone(),
+        growing_disc_eta: cert.growing_disc_eta.clone(),
+        growing_disc_k_start: cert.growing_disc_k_start,
+        growing_disc_n_start: cert.growing_disc_n_start,
+        growing_disc_n_ratio: cert.growing_disc_n_ratio.clone(),
+        k_decay,
+        g_k_growth,
+    })
+}
+
 /// One rising-factorial factor `((base + coeff_s * s + coeff_t * t)_{stride * m + offset})^power`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3877,6 +4971,331 @@ mod tests {
         pole_cert.wz_cert.cert_den = poly_mul_nk(&pole_cert.wz_cert.cert_den, &pole_factor)?;
         assert!(matches!(
             verify_two_index_deformed_sum(&pole_cert),
+            Err(DeformSeriesError::InvalidTailMajorant(_))
+        ));
+        Ok(())
+    }
+
+    fn nt_poly(terms: &[(usize, usize, i64)]) -> NtScalarPoly {
+        NtScalarPoly {
+            terms: terms
+                .iter()
+                .map(|&(deg_n, deg_t, c)| NtScalarTerm {
+                    deg_n,
+                    deg_t,
+                    coeff: rat(c, 1),
+                })
+                .collect(),
+        }
+    }
+
+    fn t_poly(coeffs: &[i64]) -> TScalarPoly {
+        TScalarPoly {
+            coeffs: coeffs.iter().map(|&c| rat(c, 1)).collect(),
+        }
+    }
+
+    fn row138_shift_deformed_cert() -> ShiftDeformedTwoIndexSumCert {
+        // Row 138 mixed-slope shift-deformed WZ pair (t = k + s):
+        //   F(n, t) = -(1/2) / (2t + 2n + 1)^2 * (1)_n * (t + 1)_n / ((2t + n + 1)_n * (1/2)_n)
+        //   F(0, t) = -1 / (2 * (2t + 1)^2)   =>  [s^1] F(0, k + s) = 2 / (2k + 1)^3
+        //   G(n, t) = F(n, t) * (-2 * t * (2t + 3n + 2)) / ((n + 1) * (2n + 1))
+        //   [s^1] G(m, s) = (m!)^2 / ((2m + 1)!!)^2 * (1/(m + 1) + 1/(2m + 1))
+        //                 = 2, 5/54, 32/3375, ... for m = 0, 1, 2, ...
+        //
+        //   p_n0      = (n + 1) * (2t + n + 1) * (2t + 2n + 1)
+        //   q_n0      = (2n + 1) * (2t + 2n + 3)^2
+        //   p_k0      = (2t + 2n + 1) * (2t + n + 1) * (2t + n + 2)
+        //   q_k0      = 2 * (t + 1) * (2t + 2n + 3)^2
+        //   cert_num0 = -2 * t * (2t + 3n + 2)
+        //   cert_den0 = (n + 1) * (2n + 1)
+        ShiftDeformedTwoIndexSumCert {
+            max_s: 4,
+            n_start: 0,
+            k_start: 0,
+            p_n0: nt_poly(&[
+                (3, 0, 2),
+                (2, 1, 6),
+                (2, 0, 5),
+                (1, 2, 4),
+                (1, 1, 10),
+                (1, 0, 4),
+                (0, 2, 4),
+                (0, 1, 4),
+                (0, 0, 1),
+            ]),
+            q_n0: nt_poly(&[
+                (3, 0, 8),
+                (2, 1, 16),
+                (2, 0, 28),
+                (1, 2, 8),
+                (1, 1, 32),
+                (1, 0, 30),
+                (0, 2, 4),
+                (0, 1, 12),
+                (0, 0, 9),
+            ]),
+            p_k0: nt_poly(&[
+                (3, 0, 2),
+                (2, 1, 10),
+                (2, 0, 7),
+                (1, 2, 16),
+                (1, 1, 22),
+                (1, 0, 7),
+                (0, 3, 8),
+                (0, 2, 16),
+                (0, 1, 10),
+                (0, 0, 2),
+            ]),
+            q_k0: nt_poly(&[
+                (2, 1, 8),
+                (2, 0, 8),
+                (1, 2, 16),
+                (1, 1, 40),
+                (1, 0, 24),
+                (0, 3, 8),
+                (0, 2, 32),
+                (0, 1, 42),
+                (0, 0, 18),
+            ]),
+            cert_num0: nt_poly(&[(1, 1, -6), (0, 2, -4), (0, 1, -4)]),
+            cert_den0: nt_poly(&[(2, 0, 2), (1, 0, 3), (0, 0, 1)]),
+            base_f_num: t_poly(&[-1]),
+            base_f_den: t_poly(&[2, 8, 8]),
+            r_s: rat(1, 16),
+            n_majorant: TailMajorant::Geometric {
+                axis: TailAxis::N,
+                s0: rat(1, 16),
+                t0: rat(1, 4),
+                ratio: rat(3, 4),
+                start_index: 1,
+            },
+            k_majorant: TailMajorant::Raabe {
+                axis: TailAxis::K,
+                s0: rat(1, 16),
+                t0: rat(1, 4),
+                alpha: rat(3, 2),
+                shift: 4,
+                start_index: 0,
+            },
+            growing_disc_eta: rat(1, 64),
+            growing_disc_k_start: 1,
+            growing_disc_n_start: 1,
+            growing_disc_n_ratio: rat(3, 4),
+        }
+    }
+
+    #[test]
+    fn verifies_shift_deformed_two_index_sum_row138() -> Result<(), Box<dyn std::error::Error>> {
+        let cert = row138_shift_deformed_cert();
+        let verdict = verify_shift_deformed_two_index_sum(&cert)?;
+        assert_eq!(verdict.max_s, 4);
+        assert_eq!(verdict.n_start, 0);
+        assert_eq!(verdict.k_start, 0);
+        assert_eq!(verdict.r_s, rat(1, 16));
+        assert_eq!(verdict.growing_disc_eta, rat(1, 64));
+        assert_eq!(verdict.growing_disc_k_start, 1);
+        assert_eq!(verdict.growing_disc_n_start, 1);
+        assert_eq!(verdict.growing_disc_n_ratio, rat(3, 4));
+        assert_eq!(verdict.g_k_growth, Some(0));
+
+        // Verify [s^1] F(0, k + s) == 2 / (2k + 1)^3 for k = 0..=4.
+        for k in 0usize..=4 {
+            let num = cert.base_f_num.eval_series_at_k_plus_s(k, cert.max_s)?;
+            let den = cert.base_f_den.eval_series_at_k_plus_s(k, cert.max_s)?;
+            let f0k = num.div(&den)?;
+            let odd = (2 * k + 1) as i64;
+            assert_eq!(f0k.coeff(1, 0), Some(&rat(2, odd * odd * odd)));
+        }
+
+        // Verify [s^1] G(m, s) for m = 0, 1, 2 gives 2, 5/54, 32/3375.
+        let p_n_nk = cert.p_n0.to_nk_biv_poly(cert.max_s)?;
+        let q_n_nk = cert.q_n0.to_nk_biv_poly(cert.max_s)?;
+        let cert_num_nk = cert.cert_num0.to_nk_biv_poly(cert.max_s)?;
+        let cert_den_nk = cert.cert_den0.to_nk_biv_poly(cert.max_s)?;
+        let mut f_m_s = cert
+            .base_f_num
+            .eval_series_at_k_plus_s(0, cert.max_s)?
+            .div(&cert.base_f_den.eval_series_at_k_plus_s(0, cert.max_s)?)?;
+        let expected_g_s1 = [rat(2, 1), rat(5, 54), rat(32, 3375)];
+        for (m, expected) in expected_g_s1.iter().enumerate() {
+            let r_m_s = cert_num_nk
+                .eval(m as i64, 0)?
+                .div(&cert_den_nk.eval(m as i64, 0)?)?;
+            let g_m_s = f_m_s.mul(&r_m_s)?;
+            assert_eq!(g_m_s.coeff(0, 0), Some(&rat(0, 1)));
+            assert_eq!(g_m_s.coeff(1, 0), Some(expected));
+            let step = p_n_nk.eval(m as i64, 0)?.div(&q_n_nk.eval(m as i64, 0)?)?;
+            f_m_s = f_m_s.mul(&step)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_shift_deformed_two_index_sum_mutations() -> Result<(), Box<dyn std::error::Error>> {
+        let valid = row138_shift_deformed_cert();
+        verify_shift_deformed_two_index_sum(&valid)?;
+
+        // 1. Wrong base_f_num fails base-F horizontal ratio binding in Q[t].
+        let mut wrong_base_f = valid.clone();
+        wrong_base_f.base_f_num = t_poly(&[-1, 1]);
+        assert!(matches!(
+            verify_shift_deformed_two_index_sum(&wrong_base_f),
+            Err(DeformSeriesError::InvalidTwoIndexBoundary(_))
+        ));
+
+        // 2. Mutated p_n0 fails compatibility or WZ telescoping identity.
+        let mut bad_pn0 = valid.clone();
+        bad_pn0.p_n0.terms[0].coeff += rat(1, 1);
+        assert!(matches!(
+            verify_shift_deformed_two_index_sum(&bad_pn0),
+            Err(DeformSeriesError::CompatibilityIdentityFailed { .. })
+                | Err(DeformSeriesError::TelescopingIdentityFailed { .. })
+        ));
+
+        // 3. Mutated cert_num0 with g_k_growth = +1 > 0 must reject.
+        let mut growing_cert_num = valid.clone();
+        growing_cert_num.cert_num0.terms.push(NtScalarTerm {
+            deg_n: 0,
+            deg_t: 3,
+            coeff: rat(1, 1),
+        });
+        assert!(verify_shift_deformed_two_index_sum(&growing_cert_num).is_err());
+
+        // 4. growing_disc_n_ratio = 1 (not strictly < 1) must reject.
+        let mut bad_rn = valid.clone();
+        bad_rn.growing_disc_n_ratio = rat(1, 1);
+        assert!(matches!(
+            verify_shift_deformed_two_index_sum(&bad_rn),
+            Err(DeformSeriesError::InvalidTwoIndexBoundary(_))
+        ));
+
+        // 5. growing_disc_eta too large so (1 + eta)^deg >= 2 must reject.
+        // Here q_n0 has deg_t = 2, and (1 + 9/20)^2 = 841/400 > 2 while 9/20 < 1/2.
+        let mut large_eta = valid.clone();
+        large_eta.growing_disc_eta = rat(9, 20);
+        assert!(matches!(
+            verify_shift_deformed_two_index_sum(&large_eta),
+            Err(DeformSeriesError::InvalidTwoIndexBoundary(_))
+        ));
+
+        // 6. max_s = 0 must reject.
+        let mut zero_max_s = valid.clone();
+        zero_max_s.max_s = 0;
+        assert!(matches!(
+            verify_shift_deformed_two_index_sum(&zero_max_s),
+            Err(DeformSeriesError::InvalidTwoIndexBoundary(_))
+        ));
+
+        // 7. Non-covering n_majorant (s0 = 1/32 < r_s = 1/16) must reject.
+        let mut small_n_maj = valid.clone();
+        small_n_maj.n_majorant = TailMajorant::Geometric {
+            axis: TailAxis::N,
+            s0: rat(1, 32),
+            t0: rat(1, 4),
+            ratio: rat(3, 4),
+            start_index: 1,
+        };
+        assert!(matches!(
+            verify_shift_deformed_two_index_sum(&small_n_maj),
+            Err(DeformSeriesError::InvalidTwoIndexBoundary(_))
+        ));
+
+        // 8. Non-covering k_majorant (s0 = 1/32 < r_s = 1/16) must reject.
+        let mut small_k_maj = valid.clone();
+        small_k_maj.k_majorant = TailMajorant::Raabe {
+            axis: TailAxis::K,
+            s0: rat(1, 32),
+            t0: rat(1, 4),
+            alpha: rat(3, 2),
+            shift: 4,
+            start_index: 0,
+        };
+        assert!(matches!(
+            verify_shift_deformed_two_index_sum(&small_k_maj),
+            Err(DeformSeriesError::InvalidTwoIndexBoundary(_))
+        ));
+
+        // 9. Unbounded vertical transition loop (n_maj_start = 10 > n_start + 8) must reject.
+        let mut large_n_maj_start = valid;
+        large_n_maj_start.n_majorant = TailMajorant::Geometric {
+            axis: TailAxis::N,
+            s0: rat(1, 16),
+            t0: rat(1, 4),
+            ratio: rat(3, 4),
+            start_index: 10,
+        };
+        assert!(matches!(
+            verify_shift_deformed_two_index_sum(&large_n_maj_start),
+            Err(DeformSeriesError::InvalidTwoIndexBoundary(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_shift_deformed_untruncated_fixed_disc_violation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Direct untruncated fixed-disc check: base_f_den(t) = 1 + 8*t + 32*t^2 has deg_t = 2 > max_s = 1.
+        // Expanding t = dk + s gives (1 + 8*s + 32*s^2) + (8 + 64*s)*dk + 32*dk^2.
+        // On |s| <= 1/10 at k_start = 0, truncating at max_s = 1 drops 32*s^2 and yields
+        // constant lower bound 1 - 8/10 = 1/5 > 0 (and dk^1 bound 8 - 64/10 = 8/5 > 0),
+        // while the exact untruncated lower bound is 1 - 8/10 - 32/100 = -3/25 < 0 (must reject).
+        let quad_den = t_poly(&[1, 8, 32]).to_nt_poly();
+        let quad_den_trunc = quad_den.to_nk_biv_poly(1)?;
+        assert!(
+            lower_bound_poly(
+                &quad_den_trunc,
+                0,
+                0,
+                &rat(1, 10),
+                &rat(1, 4),
+                1,
+                "base_f_den"
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            nt_fixed_disc_lower_poly(&quad_den, 0, 0, &rat(1, 10), 1, "base_f_den"),
+            Err(DeformSeriesError::InvalidTailMajorant(_))
+        ));
+
+        // End-to-end ShiftDeformedTwoIndexSumCert check: Row 138 with max_s = 1 and r_s = 9/40.
+        // base_f_den(t) = 2 + 8*t + 8*t^2 has constant-in-k part 2 + 8*s + 8*s^2.
+        // Truncated at max_s = 1: 2 - 8*(9/40) = 1/5 > 0 (would pass if truncated).
+        // Untruncated: 2 - 8*(9/40) - 8*(81/1600) = -41/200 < 0 (must reject).
+        let mut trunc_bypass = row138_shift_deformed_cert();
+        trunc_bypass.max_s = 1;
+        trunc_bypass.r_s = rat(9, 40);
+        trunc_bypass.n_majorant = TailMajorant::Geometric {
+            axis: TailAxis::N,
+            s0: rat(9, 40),
+            t0: rat(1, 4),
+            ratio: rat(9, 10),
+            start_index: 1,
+        };
+        trunc_bypass.k_majorant = TailMajorant::Raabe {
+            axis: TailAxis::K,
+            s0: rat(9, 40),
+            t0: rat(1, 4),
+            alpha: rat(3, 2),
+            shift: 8,
+            start_index: 0,
+        };
+        let bf_den_trunc = trunc_bypass.base_f_den.to_nt_poly().to_nk_biv_poly(1)?;
+        assert!(
+            lower_bound_poly(
+                &bf_den_trunc,
+                0,
+                0,
+                &rat(9, 40),
+                &rat(1, 4),
+                1,
+                "base_f_den"
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            verify_shift_deformed_two_index_sum(&trunc_bypass),
             Err(DeformSeriesError::InvalidTailMajorant(_))
         ));
         Ok(())

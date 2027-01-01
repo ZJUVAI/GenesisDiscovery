@@ -72,16 +72,30 @@ Detailed logs are archived in [docs/HISTORY.md](docs/HISTORY.md).
 
 ## 4. Active Plan
 
-### Current Scope (Dual-Track)
-- **Track B (First Priority) — Constants, Infinite Series, and Continued Fractions**:
-  constants relations, hypergeometric/binomial/harmonic infinite series, and polynomial
-  continued fractions (PCF). Finite sums are kept as an internal tool for partial sums and
-  recurrences.
-- **Track A (Second Priority) — Inequalities and Algebra**:
-  algebraic identities, sharp parametric inequalities (with exact best constants and
-  equality/limiting proofs), and reusable local lemmas that improve the strong prover.
-- **Removed domains**: Graph theory, differential equations, and number theory have been
+### Current Scope (Pure-Symbolic Dual-Track, No AI)
+- **Track B (70% — First Priority) — Constants, Infinite Series, and Continued Fractions**:
+  constants relations, hypergeometric/binomial/harmonic infinite series, polynomial continued
+  fractions (PCF), high-precision PSLQ/LLL relation discovery, and Conservative Matrix Fields
+  (CMF). Finite sums remain an internal tool for partial sums and recurrences.
+- **Track A (30% — Second Priority) — Inequalities and Algebra**:
+  prover-boosting parametric/radical local lemmas, general symbolic proving upgrades, and
+  genuinely non-reducible multi-phase sharp parametric inequalities.
+- **Removed domains**: Graph theory, differential equations, and number theory remain
   permanently removed from the codebase and plan.
+
+### Long-Term Pure-Symbolic Acceptance Criteria (Stages 8–13)
+
+| Criterion | Stage 7 Baseline | Final Target |
+|---|---|---|
+| **Soundness (Hard Gate)** | 0% false proofs, 0 C deps in `verify`, 0 `benchmarks/` refs in `discover` | **0% false proofs**, 100% offline replay, 100% negative mutation rejection, 0 leakage |
+| **Independent L2 Discoveries** | 0 confirmed L2 (L1 web-checked candidates only) | **≥ 25 independent L2 results** (deduplicated; verified against full-text arXiv PDFs + OEIS; internal audit reports, no paper drafts) |
+| **5,000-Item Benchmark** | 3,529 proved (70.6%), 377 disproved | **≥ 4,000 proved (≥ 80.0%, net ≥ +471 proved)** in pure-symbolic mode |
+| **Lemma Feedback Gain** | `local_hits = 0` on Suites 4–6 | **Net positive solve gain** on Suites 4–6 driven by real `local_hits > 0` (0 leakage) |
+| **Anti-Stagnation Rule** | None | Any sub-direction with 0 L2 results or 0 solve gain across 2 consecutive stages is pruned or replaced by an engine upgrade |
+
+**Novelty levels**:
+- **L1 (Candidate)**: Pure-Rust verified + web search found no exact match.
+- **L2 (Confirmed Novel Candidate)**: Audited against full-text arXiv papers (closest 5–10 works) and OEIS with exact differences documented in `docs/`.
 
 ### Stage Overview
 
@@ -91,8 +105,16 @@ Detailed logs are archived in [docs/HISTORY.md](docs/HISTORY.md).
 | **Stage 1** | **Done** | Track B | Pure-Rust series/PCF registry + 100% pure-Rust verification & literature audit of top V9 candidates. |
 | **Stage 2** | **Done** | Track B | 4 new pure-Rust verifiers, Row 138 dual exclusions, & 4 Track B families (Helium + Astra audited). |
 | **Stage 3** | **Done** | Track A | `sharp_param` L0 verifier, 7 sharp parametric theorems (Helium + Astra audited), & `LemmaBank::LocalIndex` ablation. |
-| **Stage 4** | **Next** | Track B | Higher-order deformed 2D WZ series, symbolic-$j$ Fuss–Catalan, & new iterated Bauer–Muir PCFs. |
-| **Stage 5** | Planned | Track A | 2-variable homogeneous/cyclic sharp parametric inequalities & 2-variable `LocalIndex` ablation on Suites 4–6. |
+| **Stage 4** | **Done** | Track B | Higher-order deformed 2D WZ series, symbolic-$j$ Fuss–Catalan, & 14 accelerated Bauer–Muir PCFs. |
+| **Stage 5** | **Done** | Track A | 9 cyclic/symmetric sharp parametric theorems & 2-variable `LocalIndex` ablation on Suites 4–6. |
+| **Stage 6** | **Done** | Track B | Pure-Rust verifier upgrades (2D boundary closure, `ExactBinomialSeriesLiftCert`, Depth-4 PCFs) & 161 `proved` certs. |
+| **Stage 7** | **Done** | Track A | Multi-phase ($K \ge 3$) `sharp_param` verifier & 6 $K=3/K=4$ sharp theorems (8,110 L0 steps). |
+| **Stage 8** | **Done** | 70% B / 30% A | L2 full-text/OEIS audit (`5` `L2-Confirmed` across `21` arXiv sources + `35` OEIS queries), Row 138 `proved` (`ShiftDeformedTwoIndexSumCert`, `known` via `2610.16844`), & `LocalIndex` upgrade (`local_hits = 1`, `-1` net on Suites 4–6; 0 false proofs). |
+| **Stage 9** | **Next** | 70% B / 30% A | Pure-Rust high-precision PSLQ/LLL relation finder + hypergeometric transform / creative telescoping verifier; non-reducible $K \ge 3$ radical envelopes. |
+| **Stage 10** | Planned | 70% B / 30% A | Pure-Rust Conservative Matrix Field (CMF) + coboundary PCF & irrationality-measure verifier; cumulative ≥ 15 L2 results. |
+| **Stage 11** | Planned | 30% B / 70% A | Major pure-symbolic prover upgrade targeting the 1,094 `unknown` items (radical elimination, symmetry SOS, parametric shifts) → ≥ 3,800 proved (76%+). |
+| **Stage 12** | Planned | 70% B / 30% A | End-to-end automated pure-symbolic discovery loop (PSLQ + CMF + WZ + hypergeometric) → cumulative ≥ 25 independent L2 results. |
+| **Stage 13** | Planned | Both | Final pure-symbolic prover + lemma-bank integration & full 5,000-item replay → ≥ 4,000 proved (≥ 80%), 0 false proofs. |
 
 ### Stage 0 — Scope Cleanup & Plan Reset (Done)
 - Removed graph theory (`star`, `planar`, `isolated`, `sign_mix`, `seven`, `six`, `polygon`,
@@ -289,11 +311,50 @@ Detailed logs are archived in [docs/HISTORY.md](docs/HISTORY.md).
     unresolved` for all six theorems; reductions and classical special cases documented) and
     GPT 6.3 Astra strict read-only review (V1 fixed, R1–R4 corrected).
 
-### Stage 8 — Next Search–Verify–Audit Cycle (Planned)
-- **Track B**: Full-PDF verification of highest-priority unresolved families against Cohen
-  `arXiv:2607.06581` / `arXiv:2409.06086`, Au `arXiv:2602.08721`, and Pilehrood `arXiv:1104.3659`;
-  explore higher-order ($p \ge 5$) harmonic-weight Fuss–Catalan series and new Row 138
-  hypergeometric transformation routes.
-- **Track A**: Extend `LemmaBank::LocalIndex` to weighted/parametric-constant and
-  radical-coefficient local bounds (addressing Stage 5 ablation diagnosis) and re-run paired
-  Suites 4–6 ablations; explore non-reducible $K \ge 3$ asymmetric radical envelopes.
+### Stage 8 — L2 Literature Baseline, Row 138 Proof & `LocalIndex` Upgrade (Done)
+**Deliverables.**
+- **L2 Full-Text arXiv + OEIS Audit ([STAGE8_L2_AUDIT.md](docs/STAGE8_L2_AUDIT.md))**: audited **21** full-text arXiv `.tex` sources (incl. Cohen `2607.06581` & `2409.06086`, Chen–Liu–Lu `2610.16844`, Au `2602.08721` & `2312.14051`, Pilehrood `1104.3659`, Xu `2512.18121`, Hou–Sun `2604.15172`, Sun `2307.03086`) and **35** live OEIS API queries:
+  - **`5` independent `L2-Confirmed` Track B families** (`4` headline: `FC-MS`, `6A-2/6A-3`, `6C-1/4A`, `6C-2/4B-1`; `1` low-impact companion: `6C-3/4B-4`; noting uninspected non-arXiv print/journal refs Wang–Li–Xu 2022 for `FC-MS` and Li–Chu for `6A-2/6A-3`).
+  - Conservatively downgraded `6B`, `6A-1`, `6A-4`, `4B (r=1)`, `4B-3`, `4C`, Row 138 (`[s^1]` & `[s^2..s^4]`), and Stage 8.2b Fam. #3/#4 to **`Known`** (`0` novelty credit); Track A families kept at **`L1-Only`**.
+- **Row 138 `numeric` → `proved` & Generalized Mixed-Slope WZ ([deform_series.rs](crates/verify/src/deform_series.rs), [track_b_stage8.rs](crates/discover/src/bin/track_b_stage8.rs), [ROW_138_CAMPAIGN.md](docs/ROW_138_CAMPAIGN.md), [TRACK_B_STAGE8_DISCOVERIES.md](docs/TRACK_B_STAGE8_DISCOVERIES.md))**:
+  - Added pure-Rust `ShiftDeformedTwoIndexSumCert` (`verify_shift_deformed_two_index_sum`, untruncated fixed-disc bounds + growing-disc Cauchy sector estimates for positive orders `1..=max_s`, `n_maj_start - n_start <= 8`, `19/19` `deform_series` tests).
+  - Proved Row 138 at `max_s = 4` (`8/8` mutations rejected; `[s^1..s^4]` harmonic formulas `checked` on `0..=8` and `numeric`-checked to `44.9–45.6` digits; `v7:138` remains `numeric` in `TrackBRegistry::load_default()`); scanned `44,070` mixed-slope kernels (`3.31 s`), verifying `4` unique families (`32/32` mutations rejected).
+- **`LemmaBank::LocalIndex` Upgrade & Suites 4–6 Ablation ([lemma_bank.rs](crates/prover/src/lemma_bank.rs), [local_lemma_export.rs](crates/discover/src/bin/local_lemma_export.rs), [lemma_bank_local.rs](crates/prover/tests/lemma_bank_local.rs), [TRACK_A_STAGE8_ABLATION.md](docs/TRACK_A_STAGE8_ABLATION.md))**:
+  - Fixed 5 structural bottlenecks (`var_radicals` vs `const_radicals`, `homogenization`/`case_split` composition, `peel_nonneg_factors`, `GaugeSpec` synthesis, arity-3 + AC additive complement matching; `7/7` unit + `13/13` integration tests).
+  - Exported `2,239` flat pure-L0 lemmas (`0` `benchmarks/` refs); equal-budget 3-way ablation (`--threads 32 --timeout 15`, `100%` offline replay, **0 false proofs**): Suite 4 `634 / 631 / 632`, Suite 5 `606 / 606 / 606`, Suite 6 `293 / 293 / 294` (`local_attempts = 195`, `local_term_hits = 724`, **`local_hits = 1`** solving `567_neq_P63`, net delta `-1` vs `+20` target — signaling that `BaselineStrategy` already handles single-step reductions and general core prover upgrades are needed).
+- Audited by GPT 6.3 Astra strict read-only review (H1, H2, M1–M4, L1–L2 resolved).
+
+### Phase I (Stage 9) — Pure-Symbolic PSLQ/LLL & Hypergeometric Engine (Next)
+- **Stage 9 (Next)**:
+  - **Track B (70%)**: Build a pure-Rust **high-precision PSLQ/LLL relation finder** targeting
+    $\zeta(3), \zeta(5), G, 1/\pi, \ln 2, \beta(3)$ and a pure-Rust **hypergeometric transform
+    / creative telescoping verifier** in `crates/verify`.
+  - **Track A (30%)**: Filter out reducible linear-combination templates and discover genuinely
+    non-reducible $K \ge 3$ asymmetric radical sharp inequalities (L2-audited).
+
+### Phase II (Stages 10–11) — New Pure-Symbolic Engines (CMF & Prover Core Upgrade) (Planned)
+- **Stage 10 (Planned)**:
+  - **Track B (70%)**: Build a pure-Rust **Conservative Matrix Field (CMF)** & coboundary PCF
+    discovery engine plus an **irrationality-measure verifier** in `crates/verify`; combine PSLQ,
+    CMF, and creative telescoping to reach **≥ 15 cumulative independent L2 results**.
+  - **Track A (30%)**: Mine generalized symbolic proof patterns (weighted Hölder, tangent-line
+    families, radical envelopes) into `LemmaBank`.
+- **Stage 11 (Planned)**:
+  - **Track A (70% focus for prover surge)**: Diagnose the remaining ~1,094 `unknown` items on
+    the frozen 5,000-item benchmark and implement general pure-symbolic prover upgrades (cyclic
+    radical elimination, homogenized parametric shifts, automated piecewise convexity/monotonicity,
+    stronger symmetry-reduced SOS) to reach **≥ 3,800 proved (≥ 76%)** with 0 false proofs.
+  - **Track B (30%)**: Expand CMF + PSLQ scans to multi-parameter special-function families.
+
+### Phase III (Stages 12–13) — Autonomous Pure-Symbolic Loop & Final Acceptance (Planned)
+- **Stage 12 (Planned)**:
+  - **Track B (70%)**: Integrate PSLQ/LLL → symbolic identification → CMF/WZ/hypergeometric
+    pure-Rust proof → `TrackBRegistry` deduplication → L1/L2 audit into a unified autonomous
+    pure-symbolic discovery pipeline; reach **≥ 25 cumulative independent L2 results**.
+  - **Track A (30%)**: Discover L2-verified non-reducible sharp theorems and export new
+    parametric lemma families.
+- **Stage 13 (Planned)**:
+  - **Full Acceptance Audit**: Merge all pure-symbolic prover upgrades and leak-free `LemmaBank`
+    families, run the full frozen 5,000-item benchmark and offline `verify` replay to reach
+    **≥ 4,000 proved (≥ 80.0%)** with **0% false proofs**, and publish the consolidated L2
+    discovery registry report in `docs/`.

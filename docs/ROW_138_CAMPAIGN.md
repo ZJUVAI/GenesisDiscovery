@@ -1,7 +1,11 @@
 # Row 138 Focused Campaign (Milestone M2.2)
 
 Date: `2027-01-01`
-Evidence status of Row 138: `numeric` (no proof found in the searched boxes).
+Evidence status of Row 138: **`proved`** (upgraded from `numeric` in Stage 8.2b via the pure-Rust `ShiftDeformedTwoIndexSumCert` certificate in [`verify/src/deform_series.rs`](../crates/verify/src/deform_series.rs) and [`discover/src/bin/track_b_stage8.rs`](../crates/discover/src/bin/track_b_stage8.rs); see [`TRACK_B_STAGE8_DISCOVERIES.md`](TRACK_B_STAGE8_DISCOVERIES.md)).
+Literature status: **`Known`** (`0` novelty credit; exact match to Chen–Liu–Lu, `arXiv:2610.16844`, Thm. 1.2 & Thm. 2.6, using Cor. 2.5; full-text L2 audit recorded in [`STAGE8_L2_AUDIT.md`](STAGE8_L2_AUDIT.md)).
+
+> [!NOTE]
+> The Milestone M2.2 negative results below remain exact and valid for the non-deformed Markov-WZ boxes they searched. The unconditional pure-Rust proof of Row 138 instead uses a **mixed-slope shift-deformed** (`t = k + s`) WZ certificate (`max_s = 4`), whose `[s^1]` Taylor coefficient yields Row 138 directly with `0` harmonic symbols and whose `[s^2..s^4]` coefficients yield harmonic-weighted inverse-binomial identities for `-(45/8)*zeta(4)`, `(31/2)*zeta(5)`, and `-(315/8)*zeta(6)`.
 
 ## 1. Summary of Facts
 
@@ -137,9 +141,12 @@ The binary [`row138_campaign.rs`](../crates/discover/src/bin/row138_campaign.rs)
    An exploratory 40-digit PSLQ search found no integer relation between $S_1$ and the tested finite bases $\{\zeta(3), \pi G, \pi\,\mathrm{Cl}_2(\pi/3), \pi^2 \ln 2, \ln^3 2, \pi^3, \mathrm{Li}_3(1/2)\}$ or $\{\zeta(3), \pi G, \pi\,\mathrm{Cl}_2(\pi/3), K(1/2)\ln 2, K(1/2)\pi, E(1/2)\pi, K(1/2)^2, K(1/2)E(1/2), E(1/2)^2\}$. A failed finite-basis PSLQ search does not prove linear independence or unique cancellation.
 4. **Elliptic Picard-Fuchs homogeneous period**: The generating function $f(x) = 4 \sum_{m \ge 0} J_m^2 x^{2m+1}$ satisfies the inhomogeneous second-order Picard-Fuchs equation $L[f] = 4$, where $D = x \frac{d}{dx}$ and
    $$L = \frac{D^2 - x^2 (D+1)^2}{x}.$$
-   The binary verified through order `40` that $L[f] = 4$ and $L[{}_2F_1(1/2, 1/2; 1; x^2)] = 0$. Hence the homogeneous kernel of $L$ is spanned by the complete elliptic integrals $K(x) = \frac{\pi}{2}\,{}_2F_1(1/2, 1/2; 1; x^2)$ and $K'(x)$. At $x = 1/2$, $K(1/2)$ is a non-elementary elliptic period, whereas Row 138 conjectures (`numeric` evidence only) that $4(S_1 + S_2) = 8A(1/2) + 2B(1/2)$ equals the pure zeta value $7\zeta(3) = A(1) + B(1)$. By [`BETA_PAIR.md`](../tools/v9/BETA_PAIR.md) Study 417, no rational map preserves the Schwarzian potential of $L$ and moves $1/2$ to $1$.
+   The binary verified through order `40` that $L[f] = 4$ and $L[{}_2F_1(1/2, 1/2; 1; x^2)] = 0$. Hence the homogeneous kernel of $L$ is spanned by the complete elliptic integrals $K(x) = \frac{\pi}{2}\,{}_2F_1(1/2, 1/2; 1; x^2)$ and $K'(x)$. At $x = 1/2$, $K(1/2)$ is a non-elementary elliptic period, whereas Row 138 (historical Milestone M2.2 `numeric` status; subsequently `proved` in Stage 8.2b via `ShiftDeformedTwoIndexSumCert`) gives $4(S_1 + S_2) = 8A(1/2) + 2B(1/2) = 7\zeta(3) = A(1) + B(1)$. By [`BETA_PAIR.md`](../tools/v9/BETA_PAIR.md) Study 417, no rational map preserves the Schwarzian potential of $L$ and moves $1/2$ to $1$.
 
-## 7. Targeted Literature Check (`2027-01-01`)
+## 7. Historical Milestone M2.2 Targeted Literature Check (`2027-01-01`)
+
+> [!NOTE]
+> This section records the initial Milestone M2.2 web-summary check before Stage 8.2b. It is superseded by the full-text L2 arXiv audit in [`STAGE8_L2_AUDIT.md`](STAGE8_L2_AUDIT.md), which matched Row 138 identically to Chen–Liu–Lu, `arXiv:2610.16844` (Thm. 1.2 & Thm. 2.6, **`Known`**, `0` novelty credit).
 
 Web and arXiv queries were run on `2027-01-01` across the target references:
 
@@ -152,11 +159,14 @@ Web and arXiv queries were run on `2027-01-01` across the target references:
 | W. Chu & W. Zhang (2014), *Math. Comp.* 83(285), 475-512 (*Accelerating Dougall's ${}_5F_4$-sum...*) | Example 11 gives Row 140: $\sum_{n \ge 1} \frac{30n - 11}{n^3 (2n - 1) \binom{2n}{n}^2} = 4\zeta(3)$ (rate $1/16$, proved in [`SHIFTED_WZ.md`](../tools/v9/SHIFTED_WZ.md) and Hou-Sun `arXiv:2604.15172` Remark 1.5); Example 24 gives Row 131. | No exact match to Row 138 found in query summaries; `DOUGALL.md` Study 162 found `0` offset matches for Row 138 in 4-length Dougall ${}_5F_4$. |
 | Zhi-Wei Sun & `site:arxiv.org` exact-term queries (`"3n-1" "2n-1" "zeta(3)" "4^n"`, `"6F5" "5/3" "2/3" "1/4" "zeta(3)"`) | No arXiv preprint matched all four literal tokens simultaneously; related papers evaluate $\sum 2^{4n}/(\binom{2n}{n}^2 (2n+1)^3) = -\pi G + \frac{7}{2}\zeta(3)$ and $\int_0^1 \frac{\arcsin(x)\arccos(x)}{x}\,dx = \frac{7}{8}\zeta(3)$. | No exact match found. |
 
-**Unknowns and novelty discipline**: Web search summaries do not index every equation inside PDF bodies (for example, numbered tables in Chu-Zhang 2014, Sun's conjecture lists, or Au's appendix tables). Therefore, this report makes **no novelty claim** for Row 138. Full PDF inspection of Chu-Zhang (2014) and Au (`2312.14051`, `2602.08721`) remains open.
+**Historical Milestone M2.2 unknowns note**: At Milestone M2.2, web search summaries did not index every equation inside PDF bodies, so no novelty claim was made. Stage 8.2b subsequently completed full-text inspection of `arXiv:2610.16844`, `2312.14051`, and `2602.08721` (see [`STAGE8_L2_AUDIT.md`](STAGE8_L2_AUDIT.md)) and classified Row 138 as **`Known`**.
 
-## 8. Open Proposals (Outside the Excluded Boxes)
+## 8. Historical Milestone M2.2 Open Proposals (Resolved by Stage 8.2b)
 
-The facts above exclude all `19,322` tested single-kernel Markov-WZ boxes in Families 1, 2, and 3. Three directions remain open for future milestones:
+> [!NOTE]
+> These three directions were recorded at Milestone M2.2 while Row 138 was still `numeric`. Direction #2 (auxiliary-parameter WZ deformation) subsequently succeeded in Stage 8.2b via the pure-Rust `ShiftDeformedTwoIndexSumCert` (`t = k + s`, `max_s = 4`; see [`TRACK_B_STAGE8_DISCOVERIES.md`](TRACK_B_STAGE8_DISCOVERIES.md)).
+
+The Milestone M2.2 facts above excluded all `19,322` tested single-kernel Markov-WZ boxes in Families 1, 2, and 3, leaving three directions at that milestone:
 
 1. **Analytic integral / Fourier-Clausen proof on $S_1 + S_2$**: Transform the coupled arcsin-arccos integral $S_1 + S_2 = 4 \int_0^1 \frac{\arcsin(u/2)^2}{u\sqrt{1-u^2}}\,du + 2 \int_0^1 \frac{\arcsin(u/2)\arccos(u)}{u\sqrt{1-u^2/4}}\,du$ directly into $2 \int_0^1 \frac{\arcsin(x)\arccos(x)}{x}\,dx = \frac{7}{4}\zeta(3)$ via complex contour or polylogarithmic functional equations (e.g., $\mathrm{Li}_3$ / Clausen identities on the 6th-root-of-unity circle where $2\sin\theta = |1 - e^{2i\theta}|$).
 2. **Higher-order / multi-term WZ or Au WZ-seed parameter extraction**: Test whether Row 138 arises as a derivative with respect to an auxiliary parameter $\alpha$ at $\alpha = 0$ (as in Au `arXiv:2312.14051`), or from a non-hypergeometric / $2 \times 2$ matrix Markov-WZ system coupling $A(x)$ and $B(x)$.

@@ -187,11 +187,15 @@ struct Candidate {
 
 impl Candidate {
     fn vars(&self) -> Vec<String> {
-        if self.pattern.free_vars().contains("y") || self.bound.free_vars().contains("y") {
-            vec!["x".into(), "y".into()]
-        } else {
-            vec!["x".into()]
+        let mut fvs = self.pattern.free_vars();
+        fvs.extend(self.bound.free_vars());
+        let mut out = Vec::new();
+        for v in ["x", "y", "z"] {
+            if fvs.contains(v) {
+                out.push(v.to_string());
+            }
         }
+        out
     }
 }
 
@@ -365,7 +369,103 @@ fn screen(vars: &[String], lhs: &E, op: RelOp, rhs: &E, domain: DomainKind) -> b
         }
         return true;
     }
+    if vars.len() == 3 {
+        let pts: &[f64] = match domain {
+            DomainKind::Any => &[-2.0, 0.0, 0.5, 2.0],
+            DomainKind::NonNeg => &[0.0, 0.25, 1.0, 2.5],
+            DomainKind::Pos => &[0.1, 0.5, 1.0, 2.5],
+        };
+        let (v0, v1, v2) = (&vars[0], &vars[1], &vars[2]);
+        for &x in pts {
+            for &y in pts {
+                for &z in pts {
+                    let env: BTreeMap<String, f64> =
+                        [(v0.clone(), x), (v1.clone(), y), (v2.clone(), z)].into();
+                    let (Some(lv), Some(rv)) = (lhs.eval_f64(&env), rhs.eval_f64(&env)) else {
+                        return false;
+                    };
+                    if !lv.is_finite() || !rv.is_finite() {
+                        return false;
+                    }
+                    let ok = match op {
+                        RelOp::Ge => lv >= rv - 1e-9,
+                        RelOp::Le => lv <= rv + 1e-9,
+                        _ => false,
+                    };
+                    if !ok {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
     false
+}
+
+/// Splice a flat pure-L0 polynomial proof cert into `builder`.
+fn splice_flat_cert(builder: &mut proof::CertBuilder, cert: &ProofCert) -> Option<usize> {
+    let mut remap = Vec::with_capacity(cert.steps.len());
+    for rule in &cert.steps {
+        let mapped = match rule {
+            L0Rule::Assume(i) => builder.push_step(L0Rule::Assume(*i)),
+            L0Rule::ConstPos(c) => builder.push_step(L0Rule::ConstPos(c.clone())),
+            L0Rule::ConstZero => builder.push_step(L0Rule::ConstZero),
+            L0Rule::SquareNonNeg(e) => builder.push_step(L0Rule::SquareNonNeg(e.clone())),
+            L0Rule::AddNonNeg(a, b) => {
+                builder.push_step(L0Rule::AddNonNeg(*remap.get(*a)?, *remap.get(*b)?))
+            }
+            L0Rule::MulNonNeg(a, b) => {
+                builder.push_step(L0Rule::MulNonNeg(*remap.get(*a)?, *remap.get(*b)?))
+            }
+            L0Rule::MulPos(a, b) => {
+                builder.push_step(L0Rule::MulPos(*remap.get(*a)?, *remap.get(*b)?))
+            }
+            L0Rule::WeakenGtToGe(a) => builder.push_step(L0Rule::WeakenGtToGe(*remap.get(*a)?)),
+            L0Rule::PolyIdentity {
+                target,
+                base,
+                ideal_terms,
+            } => {
+                let mb = match base {
+                    Some(b) => Some(*remap.get(*b)?),
+                    None => None,
+                };
+                let mut mi = Vec::with_capacity(ideal_terms.len());
+                for (ce, eid) in ideal_terms {
+                    mi.push((ce.clone(), *remap.get(*eid)?));
+                }
+                builder.push_step(L0Rule::PolyIdentity {
+                    target: target.clone(),
+                    base: mb,
+                    ideal_terms: mi,
+                })
+            }
+            L0Rule::InvertPos(a) => builder.push_step(L0Rule::InvertPos(*remap.get(*a)?)),
+            L0Rule::InvertNeg(a) => builder.push_step(L0Rule::InvertNeg(*remap.get(*a)?)),
+            L0Rule::DivPosFactor {
+                product_step,
+                pos_factor_step,
+                quotient,
+            } => builder.push_step(L0Rule::DivPosFactor {
+                product_step: *remap.get(*product_step)?,
+                pos_factor_step: *remap.get(*pos_factor_step)?,
+                quotient: quotient.clone(),
+            }),
+            L0Rule::NonNegSquareDiff {
+                lhs_nonneg,
+                rhs_nonneg,
+                sq_diff,
+            } => builder.push_step(L0Rule::NonNegSquareDiff {
+                lhs_nonneg: *remap.get(*lhs_nonneg)?,
+                rhs_nonneg: *remap.get(*rhs_nonneg)?,
+                sq_diff: *remap.get(*sq_diff)?,
+            }),
+            _ => return None,
+        };
+        remap.push(mapped);
+    }
+    remap.get(cert.conclusion).copied()
 }
 
 /// Direct flat pure-L0 builder for `sqrt(R) >= B` or `sqrt(R) <= B` (and `1/sqrt(R) >= B` / `<= B`)
@@ -444,71 +544,6 @@ fn try_prove_flat_sqrt_bound(prob: &Problem, limits: PolyLimits) -> Option<Proof
     let mut builder = proof::CertBuilder::new(limits);
     builder.seed_assumptions(prob);
 
-    // Helper to splice a flat pure-L0 polynomial proof cert into `builder`.
-    let splice_flat = |builder: &mut proof::CertBuilder, cert: &ProofCert| -> Option<usize> {
-        let mut remap = Vec::with_capacity(cert.steps.len());
-        for rule in &cert.steps {
-            let mapped = match rule {
-                L0Rule::Assume(i) => builder.push_step(L0Rule::Assume(*i)),
-                L0Rule::ConstPos(c) => builder.push_step(L0Rule::ConstPos(c.clone())),
-                L0Rule::ConstZero => builder.push_step(L0Rule::ConstZero),
-                L0Rule::SquareNonNeg(e) => builder.push_step(L0Rule::SquareNonNeg(e.clone())),
-                L0Rule::AddNonNeg(a, b) => {
-                    builder.push_step(L0Rule::AddNonNeg(*remap.get(*a)?, *remap.get(*b)?))
-                }
-                L0Rule::MulNonNeg(a, b) => {
-                    builder.push_step(L0Rule::MulNonNeg(*remap.get(*a)?, *remap.get(*b)?))
-                }
-                L0Rule::MulPos(a, b) => {
-                    builder.push_step(L0Rule::MulPos(*remap.get(*a)?, *remap.get(*b)?))
-                }
-                L0Rule::WeakenGtToGe(a) => builder.push_step(L0Rule::WeakenGtToGe(*remap.get(*a)?)),
-                L0Rule::PolyIdentity {
-                    target,
-                    base,
-                    ideal_terms,
-                } => {
-                    let mb = match base {
-                        Some(b) => Some(*remap.get(*b)?),
-                        None => None,
-                    };
-                    let mut mi = Vec::with_capacity(ideal_terms.len());
-                    for (ce, eid) in ideal_terms {
-                        mi.push((ce.clone(), *remap.get(*eid)?));
-                    }
-                    builder.push_step(L0Rule::PolyIdentity {
-                        target: target.clone(),
-                        base: mb,
-                        ideal_terms: mi,
-                    })
-                }
-                L0Rule::InvertPos(a) => builder.push_step(L0Rule::InvertPos(*remap.get(*a)?)),
-                L0Rule::InvertNeg(a) => builder.push_step(L0Rule::InvertNeg(*remap.get(*a)?)),
-                L0Rule::DivPosFactor {
-                    product_step,
-                    pos_factor_step,
-                    quotient,
-                } => builder.push_step(L0Rule::DivPosFactor {
-                    product_step: *remap.get(*product_step)?,
-                    pos_factor_step: *remap.get(*pos_factor_step)?,
-                    quotient: quotient.clone(),
-                }),
-                L0Rule::NonNegSquareDiff {
-                    lhs_nonneg,
-                    rhs_nonneg,
-                    sq_diff,
-                } => builder.push_step(L0Rule::NonNegSquareDiff {
-                    lhs_nonneg: *remap.get(*lhs_nonneg)?,
-                    rhs_nonneg: *remap.get(*rhs_nonneg)?,
-                    sq_diff: *remap.get(*sq_diff)?,
-                }),
-                _ => return None,
-            };
-            remap.push(mapped);
-        }
-        remap.get(cert.conclusion).copied()
-    };
-
     // Guard bound denominators and prove D > 0, N >= 0, R >= 0 (or R > 0 if in denom).
     for d in bound_expr.denominators() {
         builder.guard_denominator(&d)?;
@@ -533,7 +568,7 @@ fn try_prove_flat_sqrt_bound(prob: &Problem, limits: PolyLimits) -> Option<Proof
             .filter(|c| {
                 c.homogenization.is_none() && c.case_split.is_none() && c.radical_lifts.is_empty()
             })?;
-        splice_flat(&mut builder, &rad_cert)?
+        splice_flat_cert(&mut builder, &rad_cert)?
     };
     let rad_idx = builder.radical_lifts.len();
     builder.radical_lifts.push(RadicalLift {
@@ -561,7 +596,7 @@ fn try_prove_flat_sqrt_bound(prob: &Problem, limits: PolyLimits) -> Option<Proof
             .push((E::Call("sqrt".into(), vec![rad_expr.clone()]), r_pos));
     }
 
-    let sq_step = splice_flat(&mut builder, &sq_cert)?;
+    let sq_step = splice_flat_cert(&mut builder, &sq_cert)?;
 
     let (lhs_nonneg, rhs_nonneg, ideal_coeff) = match (is_recip, op) {
         (false, RelOp::Ge) => (
@@ -600,6 +635,423 @@ fn try_prove_flat_sqrt_bound(prob: &Problem, limits: PolyLimits) -> Option<Proof
         lhs_nonneg,
         rhs_nonneg,
         sq_diff: sq_lifted,
+    });
+    let cert = builder.finish(concl);
+    verify_proof(prob, &cert, limits).ok()?;
+    Some(cert)
+}
+
+/// Find the unique constant `sqrt(m)` (`m > 0` integer) inside `e`, if any.
+fn find_const_sqrt(e: &E) -> Option<i64> {
+    match e {
+        E::Num(_) | E::Var(_) => None,
+        E::Neg(a) => find_const_sqrt(a),
+        E::Add(a, b) | E::Sub(a, b) | E::Mul(a, b) | E::Div(a, b) | E::Pow(a, b) => {
+            find_const_sqrt(a).or_else(|| find_const_sqrt(b))
+        }
+        E::Call(name, args) if name == "sqrt" && args.len() == 1 => {
+            if let Ok(r) = args[0].eval_rational(&BTreeMap::new())
+                && r.is_integer()
+                && r.is_positive()
+            {
+                use num_traits::ToPrimitive;
+                r.numer().to_i64()
+            } else {
+                find_const_sqrt(&args[0])
+            }
+        }
+        E::Call(_, args) => args.iter().find_map(find_const_sqrt),
+    }
+}
+
+/// Direct flat pure-L0 builder for `sqrt(R) op sqrt(m) * N / D` and
+/// `1/sqrt(R) op sqrt(m) * N / D` using two `RadicalLift`s (`_r = sqrt(R)`, `_cm = sqrt(m)`).
+fn try_prove_flat_const_rad_sqrt_bound(prob: &Problem, limits: PolyLimits) -> Option<ProofCert> {
+    let (rad_expr, is_recip, bound_expr, op) = match &prob.goal.lhs {
+        E::Call(name, args) if name == "sqrt" && args.len() == 1 => {
+            (args[0].clone(), false, prob.goal.rhs.clone(), prob.goal.op)
+        }
+        E::Div(num, den) => {
+            let one = num.eval_rational(&BTreeMap::new()).ok()?;
+            if !one.is_one() {
+                return None;
+            }
+            let E::Call(name, args) = den.as_ref() else {
+                return None;
+            };
+            if name != "sqrt" || args.len() != 1 {
+                return None;
+            }
+            (args[0].clone(), true, prob.goal.rhs.clone(), prob.goal.op)
+        }
+        _ => return None,
+    };
+    if rad_expr.has_radicals() || !bound_expr.has_radicals() {
+        return None;
+    }
+    let m_val = find_const_sqrt(&bound_expr)?;
+    let replaced = bound_expr.replace_frac_power(&E::int(m_val), 2, "_cm");
+    if replaced.has_radicals() {
+        return None;
+    }
+    let (num_raw, bd) = Poly::rational_from_expr(&replaced, limits).ok()?;
+    if bd.terms().keys().any(|m| m.powers().contains_key("_cm")) {
+        return None;
+    }
+    // Extract `bn` such that `num_raw == _cm * bn` and `bn` has no `_cm`.
+    let mut bn_terms = BTreeMap::new();
+    for (mon, coeff) in num_raw.terms() {
+        let deg_cm = mon.powers().get("_cm").copied().unwrap_or(0);
+        if deg_cm != 1 {
+            return None;
+        }
+        let mut new_pows = mon.powers().clone();
+        new_pows.remove("_cm");
+        bn_terms.insert(expr::Monomial::from_powers(new_pows), coeff.clone());
+    }
+    let bn = Poly::from_terms(bn_terms);
+    let rad_p = Poly::from_expr(&rad_expr, limits).ok()?;
+    let m_poly = Poly::constant(q(m_val, 1));
+    let bn2 = bn.mul(&bn, limits).ok()?;
+    let bd2 = bd.mul(&bd, limits).ok()?;
+    let m_bn2 = m_poly.mul(&bn2, limits).ok()?;
+
+    let (lhs_lin_e, rhs_lin_e, sq_diff_p) = match (is_recip, op) {
+        (false, RelOp::Ge) => (
+            E::mk_mul(E::var("_r"), bd.to_expr()),
+            E::mk_mul(E::var("_cm"), bn.to_expr()),
+            rad_p.mul(&bd2, limits).ok()?.sub(&m_bn2, limits).ok()?,
+        ),
+        (false, RelOp::Le) => (
+            E::mk_mul(E::var("_cm"), bn.to_expr()),
+            E::mk_mul(E::var("_r"), bd.to_expr()),
+            m_bn2.sub(&rad_p.mul(&bd2, limits).ok()?, limits).ok()?,
+        ),
+        (true, RelOp::Ge) => (
+            bd.to_expr(),
+            E::mk_mul(E::mk_mul(E::var("_r"), E::var("_cm")), bn.to_expr()),
+            bd2.sub(&rad_p.mul(&m_bn2, limits).ok()?, limits).ok()?,
+        ),
+        (true, RelOp::Le) => (
+            E::mk_mul(E::mk_mul(E::var("_r"), E::var("_cm")), bn.to_expr()),
+            bd.to_expr(),
+            rad_p.mul(&m_bn2, limits).ok()?.sub(&bd2, limits).ok()?,
+        ),
+        _ => return None,
+    };
+
+    let sq_prob = Problem {
+        variables: prob.variables.clone(),
+        assumptions: prob.assumptions.clone(),
+        goal: Relation {
+            lhs: sq_diff_p.to_expr(),
+            op: RelOp::Ge,
+            rhs: E::int(0),
+        },
+    };
+    let sq_cert =
+        prover::sos::prove_inequality_sos_no_homog(&sq_prob, 2, 10, 3, limits).filter(|c| {
+            c.homogenization.is_none() && c.case_split.is_none() && c.radical_lifts.is_empty()
+        })?;
+
+    let mut builder = proof::CertBuilder::new(limits);
+    builder.seed_assumptions(prob);
+
+    for d in bound_expr.denominators() {
+        builder.guard_denominator(&d)?;
+    }
+    let d_pos = builder.prove_pos(&bd.to_expr())?;
+    let n_nonneg = builder.prove_nonneg(&bn.to_expr())?;
+    let rad_nonneg = if is_recip {
+        builder.prove_pos(&rad_expr)?
+    } else if let Some(sid) = builder.prove_nonneg(&rad_expr) {
+        sid
+    } else {
+        let rad_prob = Problem {
+            variables: prob.variables.clone(),
+            assumptions: prob.assumptions.clone(),
+            goal: Relation {
+                lhs: rad_expr.clone(),
+                op: RelOp::Ge,
+                rhs: E::int(0),
+            },
+        };
+        let rad_cert = prover::sos::prove_inequality_sos_no_homog(&rad_prob, 2, 6, 3, limits)
+            .filter(|c| {
+                c.homogenization.is_none() && c.case_split.is_none() && c.radical_lifts.is_empty()
+            })?;
+        splice_flat_cert(&mut builder, &rad_cert)?
+    };
+    let m_pos = builder.push_step(L0Rule::ConstPos(q(m_val, 1)));
+
+    let rad_idx = builder.radical_lifts.len();
+    builder.radical_lifts.push(RadicalLift {
+        var: "_r".into(),
+        radicand: rad_expr.clone(),
+        nonneg_step: rad_nonneg,
+        degree: 2,
+    });
+    let cm_idx = builder.radical_lifts.len();
+    builder.radical_lifts.push(RadicalLift {
+        var: "_cm".into(),
+        radicand: E::int(m_val),
+        nonneg_step: m_pos,
+        degree: 2,
+    });
+
+    let r_nonneg = builder.push_step(L0Rule::RadicalNonNeg(rad_idx));
+    let r_eq = builder.push_step(L0Rule::RadicalEq(rad_idx));
+    let cm_pos = builder.push_step(L0Rule::RadicalNonNeg(cm_idx));
+    let cm_eq = builder.push_step(L0Rule::RadicalEq(cm_idx));
+
+    if is_recip {
+        let zero_step = builder.push_step(L0Rule::SquareNonNeg(E::int(0)));
+        let r2_pos = builder.push_step(L0Rule::PolyIdentity {
+            target: E::mk_pow(E::var("_r"), E::int(2)),
+            base: Some(rad_nonneg),
+            ideal_terms: vec![(E::int(1), r_eq)],
+        });
+        let r_pos = builder.push_step(L0Rule::NonNegSquareDiff {
+            lhs_nonneg: r_nonneg,
+            rhs_nonneg: zero_step,
+            sq_diff: r2_pos,
+        });
+        builder
+            .denom_guards
+            .push((E::Call("sqrt".into(), vec![rad_expr.clone()]), r_pos));
+    }
+
+    let sq_step = splice_flat_cert(&mut builder, &sq_cert)?;
+
+    let r2_e = E::mk_pow(E::var("_r"), E::int(2));
+    let (lhs_nonneg, rhs_nonneg, r_coeff, cm_coeff) = match (is_recip, op) {
+        (false, RelOp::Ge) => (
+            builder.push_step(L0Rule::MulNonNeg(r_nonneg, d_pos)),
+            builder.push_step(L0Rule::MulNonNeg(cm_pos, n_nonneg)),
+            bd2.to_expr(),
+            bn2.neg().to_expr(),
+        ),
+        (false, RelOp::Le) => (
+            builder.push_step(L0Rule::MulNonNeg(cm_pos, n_nonneg)),
+            builder.push_step(L0Rule::MulNonNeg(r_nonneg, d_pos)),
+            bd2.neg().to_expr(),
+            bn2.to_expr(),
+        ),
+        (true, RelOp::Ge) => {
+            let r_cm = builder.push_step(L0Rule::MulNonNeg(r_nonneg, cm_pos));
+            (
+                d_pos,
+                builder.push_step(L0Rule::MulNonNeg(r_cm, n_nonneg)),
+                m_bn2.neg().to_expr(),
+                E::mk_neg(E::mk_mul(r2_e, bn2.to_expr())),
+            )
+        }
+        (true, RelOp::Le) => {
+            let r_cm = builder.push_step(L0Rule::MulNonNeg(r_nonneg, cm_pos));
+            (
+                builder.push_step(L0Rule::MulNonNeg(r_cm, n_nonneg)),
+                d_pos,
+                m_bn2.to_expr(),
+                E::mk_mul(r2_e, bn2.to_expr()),
+            )
+        }
+        _ => return None,
+    };
+
+    let sq_target = E::mk_sub(
+        E::mk_pow(lhs_lin_e, E::int(2)),
+        E::mk_pow(rhs_lin_e, E::int(2)),
+    );
+    let sq_lifted = builder.push_step(L0Rule::PolyIdentity {
+        target: sq_target,
+        base: Some(sq_step),
+        ideal_terms: vec![(r_coeff, r_eq), (cm_coeff, cm_eq)],
+    });
+    let concl = builder.push_step(L0Rule::NonNegSquareDiff {
+        lhs_nonneg,
+        rhs_nonneg,
+        sq_diff: sq_lifted,
+    });
+    let cert = builder.finish(concl);
+    verify_proof(prob, &cert, limits).ok()?;
+    Some(cert)
+}
+
+/// Direct flat pure-L0 builder for cube-root gauge bounds `x^(1/3) op N/D` and
+/// `1/x^(1/3) op N/D` (where the cleared polynomial is linear in `x`).
+fn try_prove_flat_cbrt_bound(prob: &Problem, limits: PolyLimits) -> Option<ProofCert> {
+    let is_cbrt_x = |e: &E| -> bool {
+        if let E::Pow(base, exp) = e {
+            **base == E::var("x")
+                && exp
+                    .eval_rational(&BTreeMap::new())
+                    .is_ok_and(|r| r == q(1, 3))
+        } else {
+            false
+        }
+    };
+    let (is_recip, bound_expr, op) = match &prob.goal.lhs {
+        e if is_cbrt_x(e) => (false, prob.goal.rhs.clone(), prob.goal.op),
+        E::Div(num, den)
+            if num
+                .eval_rational(&BTreeMap::new())
+                .is_ok_and(|r| r.is_one())
+                && is_cbrt_x(den) =>
+        {
+            (true, prob.goal.rhs.clone(), prob.goal.op)
+        }
+        _ => return None,
+    };
+    if bound_expr.has_radicals() {
+        return None;
+    }
+    let (bn, bd) = Poly::rational_from_expr(&bound_expr, limits).ok()?;
+    let target_e = match (is_recip, op) {
+        (false, RelOp::Ge) => E::mk_sub(E::mk_mul(E::var("_r"), bd.to_expr()), bn.to_expr()),
+        (false, RelOp::Le) => E::mk_sub(bn.to_expr(), E::mk_mul(E::var("_r"), bd.to_expr())),
+        (true, RelOp::Ge) => E::mk_sub(bd.to_expr(), E::mk_mul(E::var("_r"), bn.to_expr())),
+        (true, RelOp::Le) => E::mk_sub(E::mk_mul(E::var("_r"), bn.to_expr()), bd.to_expr()),
+        _ => return None,
+    };
+    let target_p = Poly::from_expr(&target_e, limits).ok()?;
+
+    // Decompose `target_p = a_poly(_r, y) * x + b_poly(_r, y)` (linear in `x`).
+    let mut a_terms = BTreeMap::new();
+    let mut b_terms = BTreeMap::new();
+    for (mon, coeff) in target_p.terms() {
+        let deg_x = mon.powers().get("x").copied().unwrap_or(0);
+        if deg_x > 1 {
+            return None;
+        }
+        let mut new_pows = mon.powers().clone();
+        new_pows.remove("x");
+        let new_mon = expr::Monomial::from_powers(new_pows);
+        if deg_x == 1 {
+            a_terms.insert(new_mon, coeff.clone());
+        } else {
+            b_terms.insert(new_mon, coeff.clone());
+        }
+    }
+    let a_poly = Poly::from_terms(a_terms);
+    let b_poly = Poly::from_terms(b_terms);
+    let r3 = Poly::var("_r").pow(3, limits).ok()?;
+    let base_p = a_poly.mul(&r3, limits).ok()?.add(&b_poly, limits).ok()?;
+
+    // Prove `base_p >= 0` in `(_r, y)` with `_r > 0, y > 0` (or `>= 0`).
+    let mut sub_vars = Vec::new();
+    let mut sub_assumps = Vec::new();
+    for v in &prob.variables {
+        if v == "x" {
+            sub_vars.push("_r".to_string());
+        } else {
+            sub_vars.push(v.clone());
+        }
+    }
+    let mut sub_map = BTreeMap::new();
+    sub_map.insert("x".to_string(), E::var("_r"));
+    for a in &prob.assumptions {
+        sub_assumps.push(Relation {
+            lhs: a.lhs.substitute(&sub_map),
+            rhs: a.rhs.substitute(&sub_map),
+            op: a.op,
+        });
+    }
+    let base_prob = Problem {
+        variables: sub_vars,
+        assumptions: sub_assumps,
+        goal: Relation {
+            lhs: base_p.to_expr(),
+            op: RelOp::Ge,
+            rhs: E::int(0),
+        },
+    };
+    let base_cert = prover::sos::prove_inequality_sos_no_homog(&base_prob, 2, 8, 3, limits)
+        .filter(|c| {
+            c.homogenization.is_none() && c.case_split.is_none() && c.radical_lifts.is_empty()
+        })?;
+
+    let mut builder = proof::CertBuilder::new(limits);
+    builder.seed_assumptions(prob);
+    for d in bound_expr.denominators() {
+        builder.guard_denominator(&d)?;
+    }
+    let x_nonneg = if is_recip {
+        builder.prove_pos(&E::var("x"))?
+    } else {
+        builder.prove_nonneg(&E::var("x"))?
+    };
+    let rad_idx = builder.radical_lifts.len();
+    builder.radical_lifts.push(RadicalLift {
+        var: "_r".into(),
+        radicand: E::var("x"),
+        nonneg_step: x_nonneg,
+        degree: 3,
+    });
+    let r_nonneg = builder.push_step(L0Rule::RadicalNonNeg(rad_idx));
+    let r_eq = builder.push_step(L0Rule::RadicalEq(rad_idx));
+    if is_recip {
+        builder.denom_guards.push((
+            E::mk_pow(E::var("x"), E::mk_div(E::int(1), E::int(3))),
+            r_nonneg,
+        ));
+    }
+
+    // Splice `base_cert`, remapping `Assume(i)` where `prob.assumptions[i]` was on `x` to `r_nonneg`.
+    let mut remap = Vec::with_capacity(base_cert.steps.len());
+    for rule in &base_cert.steps {
+        let mapped = match rule {
+            L0Rule::Assume(i) => {
+                if prob
+                    .assumptions
+                    .get(*i)
+                    .is_some_and(|a| a.lhs == E::var("x"))
+                {
+                    r_nonneg
+                } else {
+                    builder.push_step(L0Rule::Assume(*i))
+                }
+            }
+            L0Rule::ConstPos(c) => builder.push_step(L0Rule::ConstPos(c.clone())),
+            L0Rule::ConstZero => builder.push_step(L0Rule::ConstZero),
+            L0Rule::SquareNonNeg(e) => builder.push_step(L0Rule::SquareNonNeg(e.clone())),
+            L0Rule::AddNonNeg(a, b) => {
+                builder.push_step(L0Rule::AddNonNeg(*remap.get(*a)?, *remap.get(*b)?))
+            }
+            L0Rule::MulNonNeg(a, b) => {
+                builder.push_step(L0Rule::MulNonNeg(*remap.get(*a)?, *remap.get(*b)?))
+            }
+            L0Rule::MulPos(a, b) => {
+                builder.push_step(L0Rule::MulPos(*remap.get(*a)?, *remap.get(*b)?))
+            }
+            L0Rule::WeakenGtToGe(a) => builder.push_step(L0Rule::WeakenGtToGe(*remap.get(*a)?)),
+            L0Rule::PolyIdentity {
+                target,
+                base,
+                ideal_terms,
+            } => {
+                let mb = match base {
+                    Some(b) => Some(*remap.get(*b)?),
+                    None => None,
+                };
+                let mut mi = Vec::with_capacity(ideal_terms.len());
+                for (ce, eid) in ideal_terms {
+                    mi.push((ce.clone(), *remap.get(*eid)?));
+                }
+                builder.push_step(L0Rule::PolyIdentity {
+                    target: target.clone(),
+                    base: mb,
+                    ideal_terms: mi,
+                })
+            }
+            _ => return None,
+        };
+        remap.push(mapped);
+    }
+    let base_step = *remap.get(base_cert.conclusion)?;
+    let concl = builder.push_step(L0Rule::PolyIdentity {
+        target: target_p.to_expr(),
+        base: Some(base_step),
+        ideal_terms: vec![(a_poly.neg().to_expr(), r_eq)],
     });
     let cert = builder.finish(concl);
     verify_proof(prob, &cert, limits).ok()?;
@@ -653,6 +1105,12 @@ fn try_prove_on_domain(
         return Some((prob, cert));
     }
     if let Some(cert) = try_prove_flat_sqrt_bound(&prob, limits) {
+        return Some((prob, cert));
+    }
+    if let Some(cert) = try_prove_flat_const_rad_sqrt_bound(&prob, limits) {
+        return Some((prob, cert));
+    }
+    if let Some(cert) = try_prove_flat_cbrt_bound(&prob, limits) {
         return Some((prob, cert));
     }
     None
@@ -1485,6 +1943,7 @@ fn generate_candidates(limits: PolyLimits) -> Vec<Candidate> {
     }
 
     generate_2var_candidates(&mut out, limits);
+    generate_stage8_candidates(&mut out, limits);
 
     out
 }
@@ -2083,6 +2542,457 @@ fn generate_2var_candidates(out: &mut Vec<Candidate>, limits: PolyLimits) {
     }
 }
 
+fn generate_stage8_candidates(out: &mut Vec<Candidate>, limits: PolyLimits) {
+    let x = E::var("x");
+    let y = E::var("y");
+    let z = E::var("z");
+    let x2 = pow_var("x", 2);
+    let y2 = pow_var("y", 2);
+    let z2 = pow_var("z", 2);
+    let x3 = pow_var("x", 3);
+    let y3 = pow_var("y", 3);
+    let x4 = pow_var("x", 4);
+    let y4 = pow_var("y", 4);
+    let xpy = E::mk_add(x.clone(), y.clone());
+    let xpypz = E::mk_add(xpy.clone(), z.clone());
+    let x_plus_y2 = E::mk_add(x.clone(), y2.clone());
+    let pade_den = E::mk_add(
+        E::mk_add(
+            x2.clone(),
+            E::mk_mul(E::int(6), E::mk_mul(x.clone(), y2.clone())),
+        ),
+        y4.clone(),
+    );
+
+    // -------------------------------------------------------------------------
+    // Family 14: Gauge-parametric sqrt(x) and 1/sqrt(x) bounds (x > 0, y > 0)
+    // -------------------------------------------------------------------------
+    let sqrt_x = E::Call("sqrt".into(), vec![x.clone()]);
+    let inv_sqrt_x = E::mk_div(E::int(1), sqrt_x.clone());
+    let num_4y_xpy2 = E::mk_mul(E::mk_mul(E::int(4), y.clone()), x_plus_y2.clone());
+    let num_4xy_xpy2 = E::mk_mul(
+        E::mk_mul(E::int(4), E::mk_mul(x.clone(), y.clone())),
+        x_plus_y2.clone(),
+    );
+
+    out.push(Candidate {
+        family: "gauge_sqrt",
+        slot_key: "gauge_amgm".into(),
+        pattern: inv_sqrt_x.clone(),
+        op: RelOp::Ge,
+        bound: E::mk_div(E::mk_mul(E::int(2), y.clone()), x_plus_y2.clone()),
+        priority: 0,
+    });
+    out.push(Candidate {
+        family: "gauge_sqrt",
+        slot_key: "gauge_pade".into(),
+        pattern: inv_sqrt_x.clone(),
+        op: RelOp::Ge,
+        bound: E::mk_div(num_4y_xpy2.clone(), pade_den.clone()),
+        priority: 1,
+    });
+    out.push(Candidate {
+        family: "gauge_sqrt",
+        slot_key: "gauge_amgm".into(),
+        pattern: inv_sqrt_x.clone(),
+        op: RelOp::Le,
+        bound: E::mk_div(
+            x_plus_y2.clone(),
+            E::mk_mul(E::int(2), E::mk_mul(x.clone(), y.clone())),
+        ),
+        priority: 0,
+    });
+    out.push(Candidate {
+        family: "gauge_sqrt",
+        slot_key: "gauge_pade".into(),
+        pattern: inv_sqrt_x,
+        op: RelOp::Le,
+        bound: E::mk_div(pade_den.clone(), num_4xy_xpy2.clone()),
+        priority: 1,
+    });
+    out.push(Candidate {
+        family: "gauge_sqrt",
+        slot_key: "gauge_amgm".into(),
+        pattern: sqrt_x.clone(),
+        op: RelOp::Le,
+        bound: E::mk_div(x_plus_y2.clone(), E::mk_mul(E::int(2), y.clone())),
+        priority: 0,
+    });
+    out.push(Candidate {
+        family: "gauge_sqrt",
+        slot_key: "gauge_pade".into(),
+        pattern: sqrt_x.clone(),
+        op: RelOp::Le,
+        bound: E::mk_div(pade_den.clone(), num_4y_xpy2.clone()),
+        priority: 1,
+    });
+    out.push(Candidate {
+        family: "gauge_sqrt",
+        slot_key: "gauge_amgm".into(),
+        pattern: sqrt_x.clone(),
+        op: RelOp::Ge,
+        bound: E::mk_div(
+            E::mk_mul(E::int(2), E::mk_mul(x.clone(), y.clone())),
+            x_plus_y2.clone(),
+        ),
+        priority: 0,
+    });
+    out.push(Candidate {
+        family: "gauge_sqrt",
+        slot_key: "gauge_pade".into(),
+        pattern: sqrt_x,
+        op: RelOp::Ge,
+        bound: E::mk_div(num_4xy_xpy2.clone(), pade_den.clone()),
+        priority: 1,
+    });
+
+    // -------------------------------------------------------------------------
+    // Family 15: Gauge-parametric sqrt(m*x) and 1/sqrt(m*x) for m in
+    //   {2, 3, 5, 6, 7, 10, 12, 15} via RadicalLift on sqrt(m) and sqrt(m*x)
+    // -------------------------------------------------------------------------
+    for m in [2i64, 3, 5, 6, 7, 10, 12, 15] {
+        let mx = E::mk_mul(E::int(m), x.clone());
+        let sqrt_mx = E::Call("sqrt".into(), vec![mx.clone()]);
+        let inv_sqrt_mx = E::mk_div(E::int(1), sqrt_mx.clone());
+        let sqrt_m = E::Call("sqrt".into(), vec![E::int(m)]);
+        let mx_plus_y2 = E::mk_add(mx.clone(), y2.clone());
+
+        // Constant-radical sqrt(m) gauge bounds (equality at x = y^2)
+        out.push(Candidate {
+            family: "gauge_sqrt_mx",
+            slot_key: "gauge_cm_amgm".into(),
+            pattern: inv_sqrt_mx.clone(),
+            op: RelOp::Ge,
+            bound: E::mk_div(
+                E::mk_mul(E::mk_mul(E::int(2), y.clone()), sqrt_m.clone()),
+                E::mk_mul(E::int(m), x_plus_y2.clone()),
+            ),
+            priority: 0,
+        });
+        out.push(Candidate {
+            family: "gauge_sqrt_mx",
+            slot_key: "gauge_cm_pade".into(),
+            pattern: inv_sqrt_mx.clone(),
+            op: RelOp::Ge,
+            bound: E::mk_div(
+                E::mk_mul(num_4y_xpy2.clone(), sqrt_m.clone()),
+                E::mk_mul(E::int(m), pade_den.clone()),
+            ),
+            priority: 1,
+        });
+        out.push(Candidate {
+            family: "gauge_sqrt_mx",
+            slot_key: "gauge_cm_amgm".into(),
+            pattern: sqrt_mx.clone(),
+            op: RelOp::Le,
+            bound: E::mk_div(
+                E::mk_mul(sqrt_m.clone(), x_plus_y2.clone()),
+                E::mk_mul(E::int(2), y.clone()),
+            ),
+            priority: 0,
+        });
+        out.push(Candidate {
+            family: "gauge_sqrt_mx",
+            slot_key: "gauge_cm_pade".into(),
+            pattern: sqrt_mx.clone(),
+            op: RelOp::Le,
+            bound: E::mk_div(
+                E::mk_mul(sqrt_m.clone(), pade_den.clone()),
+                num_4y_xpy2.clone(),
+            ),
+            priority: 1,
+        });
+        out.push(Candidate {
+            family: "gauge_sqrt_mx",
+            slot_key: "gauge_cm_amgm".into(),
+            pattern: sqrt_mx.clone(),
+            op: RelOp::Ge,
+            bound: E::mk_div(
+                E::mk_mul(
+                    E::mk_mul(E::int(2), E::mk_mul(x.clone(), y.clone())),
+                    sqrt_m.clone(),
+                ),
+                x_plus_y2.clone(),
+            ),
+            priority: 0,
+        });
+        out.push(Candidate {
+            family: "gauge_sqrt_mx",
+            slot_key: "gauge_cm_pade".into(),
+            pattern: sqrt_mx.clone(),
+            op: RelOp::Ge,
+            bound: E::mk_div(E::mk_mul(num_4xy_xpy2.clone(), sqrt_m), pade_den.clone()),
+            priority: 1,
+        });
+
+        // Pure-rational m*x gauge bounds (equality at m*x = y^2)
+        out.push(Candidate {
+            family: "gauge_sqrt_mx",
+            slot_key: "gauge_rat_amgm".into(),
+            pattern: inv_sqrt_mx,
+            op: RelOp::Ge,
+            bound: E::mk_div(E::mk_mul(E::int(2), y.clone()), mx_plus_y2.clone()),
+            priority: 0,
+        });
+        out.push(Candidate {
+            family: "gauge_sqrt_mx",
+            slot_key: "gauge_rat_amgm".into(),
+            pattern: sqrt_mx.clone(),
+            op: RelOp::Le,
+            bound: E::mk_div(mx_plus_y2.clone(), E::mk_mul(E::int(2), y.clone())),
+            priority: 0,
+        });
+        out.push(Candidate {
+            family: "gauge_sqrt_mx",
+            slot_key: "gauge_rat_amgm".into(),
+            pattern: sqrt_mx,
+            op: RelOp::Ge,
+            bound: E::mk_div(E::mk_mul(E::int(2), E::mk_mul(mx, y.clone())), mx_plus_y2),
+            priority: 0,
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Family 16: Cube-root gauge lemmas (x > 0, y > 0)
+    // -------------------------------------------------------------------------
+    let cbrt_x = E::mk_pow(x.clone(), E::mk_div(E::int(1), E::int(3)));
+    let inv_cbrt_x = E::mk_div(E::int(1), cbrt_x.clone());
+    let x_plus_2y3 = E::mk_add(x.clone(), E::mk_mul(E::int(2), y3.clone()));
+    let two_x_plus_y3 = E::mk_add(E::mk_mul(E::int(2), x.clone()), y3.clone());
+    let three_y2 = E::mk_mul(E::int(3), y2.clone());
+    let three_xy = E::mk_mul(E::int(3), E::mk_mul(x.clone(), y.clone()));
+
+    out.push(Candidate {
+        family: "gauge_cbrt",
+        slot_key: "gauge_amgm".into(),
+        pattern: cbrt_x.clone(),
+        op: RelOp::Le,
+        bound: E::mk_div(x_plus_2y3.clone(), three_y2.clone()),
+        priority: 0,
+    });
+    out.push(Candidate {
+        family: "gauge_cbrt",
+        slot_key: "gauge_amgm".into(),
+        pattern: cbrt_x,
+        op: RelOp::Ge,
+        bound: E::mk_div(three_xy.clone(), two_x_plus_y3.clone()),
+        priority: 0,
+    });
+    out.push(Candidate {
+        family: "gauge_cbrt",
+        slot_key: "gauge_amgm".into(),
+        pattern: inv_cbrt_x.clone(),
+        op: RelOp::Ge,
+        bound: E::mk_div(three_y2, x_plus_2y3),
+        priority: 0,
+    });
+    out.push(Candidate {
+        family: "gauge_cbrt",
+        slot_key: "gauge_amgm".into(),
+        pattern: inv_cbrt_x,
+        op: RelOp::Le,
+        bound: E::mk_div(two_x_plus_y3, three_xy),
+        priority: 0,
+    });
+
+    // -------------------------------------------------------------------------
+    // Family 17: Rational convex/tangent gauge lemmas & x/(x+y) ratio tangents
+    // -------------------------------------------------------------------------
+    out.push(Candidate {
+        family: "gauge_rat_convex",
+        slot_key: "gauge_tan".into(),
+        pattern: x2.clone(),
+        op: RelOp::Ge,
+        bound: E::mk_sub(
+            E::mk_mul(E::int(2), E::mk_mul(x.clone(), y.clone())),
+            y2.clone(),
+        ),
+        priority: 0,
+    });
+    out.push(Candidate {
+        family: "gauge_rat_convex",
+        slot_key: "gauge_tan".into(),
+        pattern: x3,
+        op: RelOp::Ge,
+        bound: E::mk_sub(
+            E::mk_mul(E::int(3), E::mk_mul(x.clone(), y2.clone())),
+            E::mk_mul(E::int(2), y3.clone()),
+        ),
+        priority: 0,
+    });
+    out.push(Candidate {
+        family: "gauge_rat_convex",
+        slot_key: "gauge_tan".into(),
+        pattern: x4,
+        op: RelOp::Ge,
+        bound: E::mk_sub(
+            E::mk_mul(E::int(4), E::mk_mul(x.clone(), y3)),
+            E::mk_mul(E::int(3), y4),
+        ),
+        priority: 0,
+    });
+    out.push(Candidate {
+        family: "gauge_rat_convex",
+        slot_key: "gauge_tan".into(),
+        pattern: E::mk_div(E::int(1), x.clone()),
+        op: RelOp::Ge,
+        bound: E::mk_div(
+            E::mk_sub(E::mk_mul(E::int(2), y.clone()), x.clone()),
+            y2.clone(),
+        ),
+        priority: 0,
+    });
+    let x_over_xpy = E::mk_div(x.clone(), xpy.clone());
+    for (p, r, label) in [
+        (1i64, 1i64, "1"),
+        (1, 2, "1/2"),
+        (2, 1, "2"),
+        (1, 3, "1/3"),
+        (3, 1, "3"),
+    ] {
+        // Tangent at x/y = p/r:
+        // Upper: x/(x+y) <= (r^2*x + p^2*y) / ((p+r)^2 * y)
+        // Lower: x/(x+y) >= ((p^2 + 2*p*r)*x - p^2*y) / ((p+r)^2 * x)
+        let pr2 = (p + r) * (p + r);
+        let ub = E::mk_div(
+            poly_expr_canonical(&lin_xy(r * r, p * p), limits),
+            E::mk_mul(E::int(pr2), y.clone()),
+        );
+        let lb = E::mk_div(
+            poly_expr_canonical(
+                &E::mk_sub(
+                    scale_term(p * p + 2 * p * r, x.clone()),
+                    scale_term(p * p, y.clone()),
+                ),
+                limits,
+            ),
+            E::mk_mul(E::int(pr2), x.clone()),
+        );
+        out.push(Candidate {
+            family: "gauge_rat_convex",
+            slot_key: format!("ratio_{label}"),
+            pattern: x_over_xpy.clone(),
+            op: RelOp::Le,
+            bound: ub,
+            priority: 0,
+        });
+        out.push(Candidate {
+            family: "gauge_rat_convex",
+            slot_key: format!("ratio_{label}"),
+            pattern: x_over_xpy.clone(),
+            op: RelOp::Ge,
+            bound: lb,
+            priority: 0,
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Family 18: 2-var constant-radical local bounds (flat L0 via sqrt(m))
+    // -------------------------------------------------------------------------
+    for (k, m, op) in [
+        (0i64, 2i64, RelOp::Ge),
+        (1, 3, RelOp::Ge),
+        (3, 5, RelOp::Le),
+        (4, 6, RelOp::Le),
+        (5, 7, RelOp::Le),
+        (8, 10, RelOp::Le),
+        (13, 15, RelOp::Le),
+    ] {
+        let pat = E::Call("sqrt".into(), vec![quad_xy(k)]);
+        let sqrt_m = E::Call("sqrt".into(), vec![E::int(m)]);
+        let bnd = E::mk_mul(E::mk_div(sqrt_m.clone(), E::int(2)), xpy.clone());
+        out.push(Candidate {
+            family: "const_rad_2var",
+            slot_key: format!("const_sqrt_{m}"),
+            pattern: pat.clone(),
+            op,
+            bound: bnd,
+            priority: 0,
+        });
+        let recip_op = if op == RelOp::Ge {
+            RelOp::Le
+        } else {
+            RelOp::Ge
+        };
+        let recip_bnd = if m == 2 {
+            E::mk_div(sqrt_m, xpy.clone())
+        } else {
+            E::mk_div(
+                E::mk_mul(E::int(2), sqrt_m),
+                E::mk_mul(E::int(m), xpy.clone()),
+            )
+        };
+        out.push(Candidate {
+            family: "const_rad_2var",
+            slot_key: format!("const_sqrt_{m}_recip"),
+            pattern: E::mk_div(E::int(1), pat),
+            op: recip_op,
+            bound: recip_bnd,
+            priority: 0,
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Family 19: 3-var constant-radical local bounds (x, y, z >= 0 or > 0)
+    // -------------------------------------------------------------------------
+    let sum_sq3 = E::mk_add(E::mk_add(x2, y2), z2);
+    let sym2_3 = E::mk_add(
+        E::mk_add(
+            E::mk_mul(x.clone(), y.clone()),
+            E::mk_mul(y.clone(), z.clone()),
+        ),
+        E::mk_mul(z, x),
+    );
+    let sqrt3 = E::Call("sqrt".into(), vec![E::int(3)]);
+    let sqrt6 = E::Call("sqrt".into(), vec![E::int(6)]);
+
+    let rad_sq3 = E::Call("sqrt".into(), vec![sum_sq3.clone()]);
+    out.push(Candidate {
+        family: "const_rad_3var",
+        slot_key: "const_sqrt_3".into(),
+        pattern: rad_sq3.clone(),
+        op: RelOp::Ge,
+        bound: E::mk_mul(E::mk_div(sqrt3.clone(), E::int(3)), xpypz.clone()),
+        priority: 0,
+    });
+    out.push(Candidate {
+        family: "const_rad_3var",
+        slot_key: "const_sqrt_3_recip".into(),
+        pattern: E::mk_div(E::int(1), rad_sq3),
+        op: RelOp::Le,
+        bound: E::mk_div(sqrt3.clone(), xpypz.clone()),
+        priority: 0,
+    });
+
+    let rad_sq3_sym2 = E::Call("sqrt".into(), vec![E::mk_add(sum_sq3, sym2_3.clone())]);
+    out.push(Candidate {
+        family: "const_rad_3var",
+        slot_key: "const_sqrt_6".into(),
+        pattern: rad_sq3_sym2,
+        op: RelOp::Ge,
+        bound: E::mk_mul(E::mk_div(sqrt6, E::int(3)), xpypz.clone()),
+        priority: 0,
+    });
+
+    let rad_sym2 = E::Call("sqrt".into(), vec![sym2_3]);
+    out.push(Candidate {
+        family: "const_rad_3var",
+        slot_key: "const_sqrt_3".into(),
+        pattern: rad_sym2.clone(),
+        op: RelOp::Le,
+        bound: E::mk_mul(E::mk_div(sqrt3.clone(), E::int(3)), xpypz.clone()),
+        priority: 0,
+    });
+    out.push(Candidate {
+        family: "const_rad_3var",
+        slot_key: "const_sqrt_3_recip".into(),
+        pattern: E::mk_div(E::int(1), rad_sym2),
+        op: RelOp::Ge,
+        bound: E::mk_div(sqrt3, xpypz),
+        priority: 0,
+    });
+}
+
 struct ProvedLemma {
     family: &'static str,
     slot_key: String,
@@ -2254,6 +3164,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let mut by_center: BTreeMap<String, usize> = BTreeMap::new();
     let mut n_arity1 = 0usize;
     let mut n_arity2 = 0usize;
+    let mut n_arity3 = 0usize;
     let mut n_any = 0usize;
     let mut n_nonneg = 0usize;
     let mut n_pos = 0usize;
@@ -2261,10 +3172,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     for item in &selected {
         *by_family.entry(item.family).or_default() += 1;
         *by_center.entry(item.slot_key.clone()).or_default() += 1;
-        if item.arity == 2 {
-            n_arity2 += 1;
-        } else {
-            n_arity1 += 1;
+        match item.arity {
+            3 => n_arity3 += 1,
+            2 => n_arity2 += 1,
+            _ => n_arity1 += 1,
         }
         match item.domain {
             DomainKind::Any => n_any += 1,
@@ -2277,10 +3188,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!(
-        "Exported {} L0-verified local lemmas (1-var={}, 2-var={}, from {} candidates) -> {} in {:.2}s",
+        "Exported {} L0-verified local lemmas (1-var={}, 2-var={}, 3-var={}, from {} candidates) -> {} in {:.2}s",
         selected.len(),
         n_arity1,
         n_arity2,
+        n_arity3,
         total_cands,
         cli.out.display(),
         started.elapsed().as_secs_f64()

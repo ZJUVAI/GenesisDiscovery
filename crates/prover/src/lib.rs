@@ -1059,4 +1059,420 @@ mod tests {
         verify_proof(&p_mac54, &c_mac54, lim)?;
         Ok(())
     }
+
+    #[test]
+    fn stage12_wave3_u1_irrational_gcd_facial_and_unconstrained_sos()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let lim = PolyLimits::default();
+        let cfg = ProverConfig::default();
+
+        // 1a. Exact `Q[t]` GCD irrational-root facial reduction (`t^2 - 4*t + 1 = 0` on `z = 0`):
+        let p_454 = Problem {
+            variables: vec!["x".into(), "y".into(), "z".into()],
+            assumptions: vec![
+                parse_relation("x > 0")?,
+                parse_relation("y > 0")?,
+                parse_relation("z > 0")?,
+            ],
+            goal: parse_relation(
+                "x^4*(y + z) + y^4*(z + x) + z^4*(x + y) <= (1/12)*(x + y + z)^5",
+            )?,
+        };
+        let c_454 = sos::prove_inequality_sos(&p_454, 2, 6, 4, lim)
+            .ok_or("expected Q[t] GCD irrational-root facial SOS proof for ineqmath_train_454")?;
+        verify_proof(&p_454, &c_454, lim)?;
+
+        // 1b. Unconstrained 3-var inhomogeneous deg-8 SOS:
+        let p_u3 = Problem {
+            variables: vec!["x".into(), "y".into(), "z".into()],
+            assumptions: vec![],
+            goal: parse_relation("x^8 + y^8 + z^8 - 2*x^4*y^2 + y^4 + 1 >= 0")?,
+        };
+        let c_u3 = sos::prove_inequality_sos(&p_u3, 0, 6, 4, lim)
+            .ok_or("expected unconstrained 3-var deg-8 SOS proof")?;
+        verify_proof(&p_u3, &c_u3, lim)?;
+
+        // 1c. Unconstrained 4-var homogeneous deg-8 SOS:
+        let p_u4 = Problem {
+            variables: vec!["x".into(), "y".into(), "z".into(), "w".into()],
+            assumptions: vec![],
+            goal: parse_relation(
+                "(x^2 + y^2 + z^2 + w^2)^4 - 4*(x^4*y^4 + y^4*z^4 + z^4*w^4 + w^4*x^4) >= 0",
+            )?,
+        };
+        let c_u4 = sos::prove_inequality_sos(&p_u4, 0, 6, 4, lim)
+            .ok_or("expected unconstrained 4-var homogeneous deg-8 SOS proof")?;
+        verify_proof(&p_u4, &c_u4, lim)?;
+        let _ = cfg;
+        Ok(())
+    }
+
+    #[test]
+    fn stage12_wave3_u2_farkas_rad_squaring_sqrt_lift_cyclic_env()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let lim = PolyLimits::default();
+        let cfg = ProverConfig::default();
+
+        // 2a. Linear Farkas cone positivity (`0 <= p, p + 1 <= q |- q + 1 > 0` and `a + b < 6 |- 6 - a - b > 0`):
+        let p_farkas1 = Problem {
+            variables: vec!["p".into(), "q".into()],
+            assumptions: vec![parse_relation("0 <= p")?, parse_relation("p + 1 <= q")?],
+            goal: parse_relation("q + 1 > 0")?,
+        };
+        let c_f1 = sos::prove_inequality_sos(&p_farkas1, 1, 4, 4, lim)
+            .ok_or("expected Linear Farkas cone proof for q + 1 > 0")?;
+        verify_proof(&p_farkas1, &c_f1, lim)?;
+
+        let p_farkas2 = Problem {
+            variables: vec!["a".into(), "b".into()],
+            assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("a + b < 6")?,
+            ],
+            goal: parse_relation("6 - a - b > 0")?,
+        };
+        let c_f2 = sos::prove_inequality_sos(&p_farkas2, 1, 4, 4, lim)
+            .ok_or("expected Linear Farkas cone proof for 6 - a - b > 0")?;
+        verify_proof(&p_farkas2, &c_f2, lim)?;
+
+        // 2b. Constant-radical conjugate squaring (`ineqmath_dev_29` with nested `sqrt(2)`):
+        let p_dev29 = Problem {
+            variables: vec!["a".into(), "b".into()],
+            assumptions: vec![],
+            goal: parse_relation(
+                "sqrt(a^2 + b^2 + sqrt(2)*a + sqrt(2)*b + 1) + sqrt(a^2 + b^2 - sqrt(2)*a - sqrt(2)*b + 1) >= 2",
+            )?,
+        };
+        let c_dev29 = rad_env::prove_via_radical_squaring(&p_dev29, lim)
+            .ok_or("expected constant-radical conjugate squaring proof for ineqmath_dev_29")?;
+        verify_proof(&p_dev29, &c_dev29, lim)?;
+
+        // 2c. Rational-radicand 2-sqrt squaring (`sqrt(a/b) + sqrt(b/a) >= 2`):
+        let p_rat2 = Problem {
+            variables: vec!["a".into(), "b".into()],
+            assumptions: vec![parse_relation("a > 0")?, parse_relation("b > 0")?],
+            goal: parse_relation("sqrt(a/b) + sqrt(b/a) >= 2")?,
+        };
+        let c_rat2 = rad_env::prove_via_radical_squaring(&p_rat2, lim)
+            .ok_or("expected rational-radicand 2-sqrt squaring proof")?;
+        verify_proof(&p_rat2, &c_rat2, lim)?;
+
+        // 2d. Ravi + square-root variable lifting (`chen_neq_P17`):
+        let p_p17 = Problem {
+            variables: vec!["a".into(), "b".into(), "c".into()],
+            assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("c > 0")?,
+                parse_relation("a + b > c")?,
+                parse_relation("b + c > a")?,
+                parse_relation("c + a > b")?,
+            ],
+            goal: parse_relation(
+                "sqrt(a + b - c) + sqrt(b + c - a) + sqrt(c + a - b) <= sqrt(a) + sqrt(b) + sqrt(c)",
+            )?,
+        };
+        let c_p17 = subst::prove_via_ravi_triangle_subst(&p_p17, &BaselineStrategy, &cfg, lim)
+            .ok_or("expected Ravi + sqrt-var lifting proof for chen_neq_P17")?;
+        verify_proof(&p_p17, &c_p17, lim)?;
+
+        // 2e. Cyclic per-term radical envelope (`chen_neq_P23`):
+        let p_p23 = Problem {
+            variables: vec!["a".into(), "b".into(), "c".into()],
+            assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("c > 0")?,
+            ],
+            goal: parse_relation(
+                "a/sqrt(a^2 + 8*b*c) + b/sqrt(b^2 + 8*c*a) + c/sqrt(c^2 + 8*a*b) <= 2",
+            )?,
+        };
+        let c_p23 = rad_env::prove_via_cyclic_radical_term_envelope(&p_p23, lim)
+            .ok_or("expected cyclic per-term radical envelope proof for chen_neq_P23")?;
+        verify_proof(&p_p23, &c_p23, lim)?;
+        Ok(())
+    }
+
+    #[test]
+    fn stage12_wave3_u3_geom_mean_ratio_and_cuberoot_k3() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let lim = PolyLimits::default();
+        let cfg = ProverConfig::default();
+
+        // 3a. Geometric-mean cyclic ratio parametrization (`ineqmath_train_268` with `(a*b*c)^(1/3)`):
+        let p_gm = Problem {
+            variables: vec!["a".into(), "b".into(), "c".into()],
+            assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("c > 0")?,
+            ],
+            goal: parse_relation(
+                "1/(a*(1 + b)) + 1/(b*(1 + c)) + 1/(c*(1 + a)) >= 3/((a*b*c)^(1/3)*(1 + (a*b*c)^(1/3)))",
+            )?,
+        };
+        let c_gm = subst::prove_via_geom_mean_ratio_param(&p_gm, &BaselineStrategy, &cfg, lim)
+            .ok_or("expected geometric-mean ratio parametrization proof for ineqmath_train_268")?;
+        verify_proof(&p_gm, &c_gm, lim)?;
+
+        // 3b. Single cube-root `NonNegSquareDiff` (`k = 3`):
+        let p_cb = Problem {
+            variables: vec!["x".into(), "y".into()],
+            assumptions: vec![parse_relation("x >= 0")?, parse_relation("y >= 0")?],
+            goal: parse_relation("(4*(x^3 + y^3))^(1/3) >= x + y")?,
+        };
+        let c_cb = rad_env::prove_via_radical_squaring(&p_cb, lim)
+            .ok_or("expected single cube-root NonNegSquareDiff (k=3) proof")?;
+        verify_proof(&p_cb, &c_cb, lim)?;
+        Ok(())
+    }
+
+    #[test]
+    fn stage12_wave3_u4_prod_one_arity6_and_term_homog() -> Result<(), Box<dyn std::error::Error>> {
+        let lim = PolyLimits::default();
+        let cfg = ProverConfig::default();
+
+        // 4a. Product-one arity `n = 5` and `prod(v_i) >= 1` scaling:
+        let p_p5 = Problem {
+            variables: vec!["a".into(), "b".into(), "c".into(), "d".into(), "e".into()],
+            assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("c > 0")?,
+                parse_relation("d > 0")?,
+                parse_relation("e > 0")?,
+                parse_relation("a*b*c*d*e = 1")?,
+            ],
+            goal: parse_relation(
+                "1/(1 + a + a*b + a*b*c + a*b*c*d) + 1/(1 + b + b*c + b*c*d + b*c*d*e) + 1/(1 + c + c*d + c*d*e + c*d*e*a) + 1/(1 + d + d*e + d*e*a + d*e*a*b) + 1/(1 + e + e*a + e*a*b + e*a*b*c) >= 1",
+            )?,
+        };
+        let c_p5 = subst::prove_via_prod_one_param(&p_p5, 2, 6, 4, lim)
+            .ok_or("expected 5-var product-one parametrization proof")?;
+        verify_proof(&p_p5, &c_p5, lim)?;
+
+        let p_ge1 = Problem {
+            variables: vec!["a".into(), "b".into(), "c".into()],
+            assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("c > 0")?,
+                parse_relation("a*b*c >= 1")?,
+            ],
+            goal: parse_relation("a + b + c >= 3")?,
+        };
+        let c_ge1 = subst::prove_via_prod_one_param(&p_ge1, 2, 6, 4, lim)
+            .ok_or("expected prod(v_i) >= 1 scaling parametrization proof")?;
+        verify_proof(&p_ge1, &c_ge1, lim)?;
+
+        // 4b. Rational term-level constraint homogenization preserving triangle assumptions (`567_pdf_P79`):
+        let p_p79 = Problem {
+            variables: vec!["a".into(), "b".into(), "c".into()],
+            assumptions: vec![
+                parse_relation("a > 0")?,
+                parse_relation("b > 0")?,
+                parse_relation("c > 0")?,
+                parse_relation("a + b > c")?,
+                parse_relation("b + c > a")?,
+                parse_relation("c + a > b")?,
+                parse_relation("a^2 + b^2 + c^2 = 3")?,
+            ],
+            goal: parse_relation("b*c/(1 + a^2) + c*a/(1 + b^2) + a*b/(1 + c^2) >= 3/2")?,
+        };
+        let c_p79 = constraint_homog::prove_via_expr_eq_homog(&p_p79, &BaselineStrategy, &cfg, lim)
+            .ok_or("expected term-level constraint homogenization proof for 567_pdf_P79")?;
+        verify_proof(&p_p79, &c_p79, lim)?;
+        Ok(())
+    }
+
+    #[test]
+    fn stage12_wave3_u5_u6_equality_deg36_and_strict_bound()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let lim = PolyLimits::default();
+        let cfg = ProverConfig::default();
+
+        // 5a. Algebraic equality with variable-subset elimination (`minif2f_mathd_algebra_421`):
+        let p_421 = Problem {
+            variables: vec!["a".into(), "b".into(), "c".into(), "d".into()],
+            assumptions: vec![
+                parse_relation("b = a^2 + 4*a + 6")?,
+                parse_relation("b = 1/2*a^2 + a + 6")?,
+                parse_relation("d = c^2 + 4*c + 6")?,
+                parse_relation("d = 1/2*c^2 + c + 6")?,
+                parse_relation("a < c")?,
+            ],
+            goal: parse_relation("c - a = 6")?,
+        };
+        match BaselineStrategy.solve(&p_421, &cfg) {
+            SolveOutcome::Proved(c) => verify_proof(&p_421, &c, lim)?,
+            other => {
+                return Err(
+                    format!("expected minif2f_mathd_algebra_421 proof, got {other:?}").into(),
+                );
+            }
+        }
+
+        // 5b. Rational cubic factor cancellation (`a^2 * b^3 = 32/27, a = (27/4)*b^3 |- a + b = 8/3`):
+        let p_362 = Problem {
+            variables: vec!["a".into(), "b".into()],
+            assumptions: vec![
+                parse_relation("a^2 * b^3 = 32/27")?,
+                parse_relation("4 * a = 27 * b^3")?,
+            ],
+            goal: parse_relation("a + b = 8/3")?,
+        };
+        match BaselineStrategy.solve(&p_362, &cfg) {
+            SolveOutcome::Proved(c) => verify_proof(&p_362, &c, lim)?,
+            other => {
+                return Err(
+                    format!("expected rational cubic cancellation proof, got {other:?}").into(),
+                );
+            }
+        }
+
+        // 5c. Prime-base exponential equality (`p = 2^m, q = 3^n, m = 2, n = 3 |- p^(2*n)*q^m = 12^(m*n)`):
+        let p_exp = Problem {
+            variables: vec!["p".into(), "q".into(), "m".into(), "n".into()],
+            assumptions: vec![
+                parse_relation("p = 2^m")?,
+                parse_relation("q = 3^n")?,
+                parse_relation("m = 2")?,
+                parse_relation("n = 3")?,
+            ],
+            goal: parse_relation("p^(2*n) * q^m = 12^(m*n)")?,
+        };
+        match BaselineStrategy.solve(&p_exp, &cfg) {
+            SolveOutcome::Proved(c) => verify_proof(&p_exp, &c, lim)?,
+            other => {
+                return Err(format!("expected prime-base exponential proof, got {other:?}").into());
+            }
+        }
+
+        // 5c. Univariate Euclidean reduction up to deg 36 (`deg 18`):
+        let p_deg18 = Problem {
+            variables: vec!["u".into()],
+            assumptions: vec![parse_relation("u^2 - 3*u + 1 = 0")?],
+            goal: parse_relation("u^18 - 5778*u^9 + 1 = 0")?,
+        };
+        match BaselineStrategy.solve(&p_deg18, &cfg) {
+            SolveOutcome::Proved(c) => verify_proof(&p_deg18, &c, lim)?,
+            other => return Err(format!("expected deg-18 equality proof, got {other:?}").into()),
+        }
+
+        // 6. Strict deg-12 relation (`x^12 - x^9 + x^4 - x + 1 > 0`):
+        let p_strict12 = Problem {
+            variables: vec!["x".into()],
+            assumptions: vec![],
+            goal: parse_relation("x^12 - x^9 + x^4 - x + 1 > 0")?,
+        };
+        let rel = solve_relation(&p_strict12, &BaselineStrategy, &cfg);
+        assert_eq!(rel.evidence, verify::EvidenceLevel::Proved);
+        assert_eq!(rel.relation.as_deref(), Some(">"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_wave3d_upgrades() -> Result<(), Box<dyn std::error::Error>> {
+        let lim = PolyLimits::default();
+        let cfg = ProverConfig::default();
+
+        let cases: &[(&str, &[&str], &[&str], &str)] = &[
+            (
+                "even_power_sum_bound",
+                &["a", "b", "c"],
+                &["a^4 + b^4 + c^4 = 1"],
+                "a^5 + b^5 + c^5 <= 1",
+            ),
+            (
+                "4factor_holder",
+                &["a", "b", "c", "d"],
+                &["a > 0", "b > 0", "c > 0", "d > 0"],
+                "(a^6 - a^2 + 4)*(b^6 - b^2 + 4)*(c^6 - c^2 + 4)*(d^6 - d^2 + 4) >= (a + b + c + d)^4",
+            ),
+            (
+                "even_square_elim",
+                &["a", "b", "c"],
+                &["a^2 + b*c = 1"],
+                "1/(a^2 + 1) + 1/(b^2 + 1) + 1/(c^2 + 1) <= 5/2",
+            ),
+            (
+                "separable_tangent_cden_div_dall",
+                &["a", "b", "c"],
+                &[
+                    "a > 1",
+                    "b > 1",
+                    "c > 1",
+                    "1/(a^2 - 1) + 1/(b^2 - 1) + 1/(c^2 - 1) = 1",
+                ],
+                "1/(a + 1) + 1/(b + 1) + 1/(c + 1) <= 1",
+            ),
+            (
+                "factor_product_eq_homog",
+                &["a", "b", "c"],
+                &["a > 0", "b > 0", "c > 0", "a*b + b*c + c*a = 3"],
+                "(a^3 - a + 5)*(b^5 - b^3 + 5)*(c^7 - c^5 + 5) >= 125",
+            ),
+            (
+                "2v2_sqrt_sum_diff",
+                &["x", "y"],
+                &["x >= 0", "y >= 0"],
+                "sqrt(x^3 + y) + sqrt(y^3 + x) >= (1)*(sqrt(x^3 + x) + sqrt(y^3 + y))",
+            ),
+            (
+                "sqrt_sum_cauchy_div_const",
+                &["a", "b", "c"],
+                &["a > 0", "b > 0", "c > 0"],
+                "sqrt(a*(b + 1)) + sqrt(b*(c + 1)) + sqrt(c*(a + 1)) <= 3*sqrt((a + 1)*(b + 1)*(c + 1))/2",
+            ),
+            (
+                "sqrt_var_subst_denom_eq",
+                &["a", "b", "c"],
+                &["a > 0", "b > 0", "c > 0", "1/a + 1/b + 1/c = 3"],
+                "sqrt(a) + sqrt(b) + sqrt(c) >= 3",
+            ),
+            (
+                "linear_param_cauchy",
+                &["a", "b", "x"],
+                &["x^4 + a*x^3 + 2*x^2 + b*x + 1 = 0"],
+                "a^2 + b^2 >= 8",
+            ),
+            (
+                "assumption_sqrt_lift_567_p454",
+                &["a", "b", "c", "d"],
+                &["a*d - b*c = sqrt(3)"],
+                "a^2 + b^2 + c^2 + d^2 + a*c + b*d >= 3",
+            ),
+            (
+                "assumption_sqrt_lift_imo_1962",
+                &["x"],
+                &[
+                    "0 <= 3 - x",
+                    "0 <= x + 1",
+                    "(2 * sqrt(3 - x) * sqrt(x + 1))^2 < (4 - 1/4)^2",
+                ],
+                "4 * (x + 1) * (3 - x) < 225 / 16",
+            ),
+        ];
+
+        for &(name, vars, assumps, goal_s) in cases {
+            let mut parsed_assumps = Vec::with_capacity(assumps.len());
+            for a in assumps {
+                parsed_assumps.push(parse_relation(a)?);
+            }
+            let prob = Problem {
+                variables: vars.iter().map(|v| (*v).to_string()).collect(),
+                assumptions: parsed_assumps,
+                goal: parse_relation(goal_s)?,
+            };
+            match BaselineStrategy.solve(&prob, &cfg) {
+                SolveOutcome::Proved(c) => verify_proof(&prob, &c, lim)?,
+                other => {
+                    return Err(format!("expected wave3d proof for {name}, got {other:?}").into());
+                }
+            }
+        }
+        Ok(())
+    }
 }

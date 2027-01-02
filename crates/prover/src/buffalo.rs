@@ -41,6 +41,13 @@ pub fn prove_via_buffalo_way(
     {
         return None;
     }
+    // Fast direct ordered-variable chain substitution (`v_{p(0)} >= v_{p(1)} >= ... >= v_{p(n-1)} >= 0`)
+    // without any CaseSplit (handles `x >= y >= z > 0`, `a >= b >= c >= 0` in < 5 ms!).
+    if (2..=4).contains(&problem.variables.len())
+        && let Some(c) = prove_via_ordered_chain_diff(problem, allow_sos, limits)
+    {
+        return Some(c);
+    }
     if problem.variables.len() == 2 {
         return prove_via_buffalo_way_2var(problem, allow_sos, limits);
     }
@@ -62,9 +69,22 @@ pub fn prove_via_buffalo_way(
             return None;
         }
     }
-    if !base_builder.guard_all_denominators(&problem.goal.lhs)
-        || !base_builder.guard_all_denominators(&problem.goal.rhs)
-    {
+    let mut g_bud = 8usize;
+    let mut gh =
+        |ob: &proof::DomainObligation| crate::sos::prove_domain_obligation(ob, &mut g_bud, limits);
+    if !crate::sos::guard_all_denominators_nested(
+        &mut base_builder,
+        problem,
+        &problem.goal.lhs,
+        &mut gh,
+        limits,
+    ) || !crate::sos::guard_all_denominators_nested(
+        &mut base_builder,
+        problem,
+        &problem.goal.rhs,
+        &mut gh,
+        limits,
+    ) {
         return None;
     }
 
@@ -275,9 +295,23 @@ pub fn prove_via_buffalo_way(
         };
         let mut builder = CertBuilder::new(limits);
         builder.seed_assumptions(&branch_prob);
-        if !builder.guard_all_denominators(&branch_prob.goal.lhs)
-            || !builder.guard_all_denominators(&branch_prob.goal.rhs)
-        {
+        let mut b_bud = 8usize;
+        let mut b_gh = |ob: &proof::DomainObligation| {
+            crate::sos::prove_domain_obligation(ob, &mut b_bud, limits)
+        };
+        if !crate::sos::guard_all_denominators_nested(
+            &mut builder,
+            &branch_prob,
+            &branch_prob.goal.lhs,
+            &mut b_gh,
+            limits,
+        ) || !crate::sos::guard_all_denominators_nested(
+            &mut builder,
+            &branch_prob,
+            &branch_prob.goal.rhs,
+            &mut b_gh,
+            limits,
+        ) {
             return None;
         }
         let (z_step, z_is_pos) = if let Some(&ps) = builder.pos_steps.get(&Poly::var(zv)) {
@@ -481,9 +515,22 @@ fn prove_via_buffalo_way_4var(problem: &Problem, limits: PolyLimits) -> Option<P
             return None;
         }
     }
-    if !base_builder.guard_all_denominators(&problem.goal.lhs)
-        || !base_builder.guard_all_denominators(&problem.goal.rhs)
-    {
+    let mut g_bud = 8usize;
+    let mut gh =
+        |ob: &proof::DomainObligation| crate::sos::prove_domain_obligation(ob, &mut g_bud, limits);
+    if !crate::sos::guard_all_denominators_nested(
+        &mut base_builder,
+        problem,
+        &problem.goal.lhs,
+        &mut gh,
+        limits,
+    ) || !crate::sos::guard_all_denominators_nested(
+        &mut base_builder,
+        problem,
+        &problem.goal.rhs,
+        &mut gh,
+        limits,
+    ) {
         return None;
     }
 
@@ -608,9 +655,23 @@ fn prove_via_buffalo_way_4var(problem: &Problem, limits: PolyLimits) -> Option<P
         };
         let mut builder = CertBuilder::new(limits);
         builder.seed_assumptions(&branch_prob);
-        if !builder.guard_all_denominators(&branch_prob.goal.lhs)
-            || !builder.guard_all_denominators(&branch_prob.goal.rhs)
-        {
+        let mut b_bud = 8usize;
+        let mut b_gh = |ob: &proof::DomainObligation| {
+            crate::sos::prove_domain_obligation(ob, &mut b_bud, limits)
+        };
+        if !crate::sos::guard_all_denominators_nested(
+            &mut builder,
+            &branch_prob,
+            &branch_prob.goal.lhs,
+            &mut b_gh,
+            limits,
+        ) || !crate::sos::guard_all_denominators_nested(
+            &mut builder,
+            &branch_prob,
+            &branch_prob.goal.rhs,
+            &mut b_gh,
+            limits,
+        ) {
             return None;
         }
         let (z_step, z_is_pos) = if let Some(&ps) = builder.pos_steps.get(&Poly::var(&vars[iz])) {
@@ -1038,9 +1099,22 @@ fn prove_via_buffalo_way_2var(
             return None;
         }
     }
-    if !base_builder.guard_all_denominators(&problem.goal.lhs)
-        || !base_builder.guard_all_denominators(&problem.goal.rhs)
-    {
+    let mut g_bud = 8usize;
+    let mut gh =
+        |ob: &proof::DomainObligation| crate::sos::prove_domain_obligation(ob, &mut g_bud, limits);
+    if !crate::sos::guard_all_denominators_nested(
+        &mut base_builder,
+        problem,
+        &problem.goal.lhs,
+        &mut gh,
+        limits,
+    ) || !crate::sos::guard_all_denominators_nested(
+        &mut base_builder,
+        problem,
+        &problem.goal.rhs,
+        &mut gh,
+        limits,
+    ) {
         return None;
     }
 
@@ -1208,9 +1282,23 @@ fn prove_via_buffalo_way_2var(
         };
         let mut builder = CertBuilder::new(limits);
         builder.seed_assumptions(&branch_prob);
-        if !builder.guard_all_denominators(&branch_prob.goal.lhs)
-            || !builder.guard_all_denominators(&branch_prob.goal.rhs)
-        {
+        let mut b_bud = 8usize;
+        let mut b_gh = |ob: &proof::DomainObligation| {
+            crate::sos::prove_domain_obligation(ob, &mut b_bud, limits)
+        };
+        if !crate::sos::guard_all_denominators_nested(
+            &mut builder,
+            &branch_prob,
+            &branch_prob.goal.lhs,
+            &mut b_gh,
+            limits,
+        ) || !crate::sos::guard_all_denominators_nested(
+            &mut builder,
+            &branch_prob,
+            &branch_prob.goal.rhs,
+            &mut b_gh,
+            limits,
+        ) {
             return None;
         }
         let (z_step, z_is_pos) = if let Some(&ps) = builder.pos_steps.get(&Poly::var(yv)) {
@@ -1338,6 +1426,359 @@ fn prove_via_buffalo_way_2var(
     };
     if verify_proof(problem, &root_cert, limits).is_ok() {
         return Some(root_cert);
+    }
+    None
+}
+
+/// Direct Ordered-Variable Difference Substitution (no `CaseSplit`):
+/// When `problem.assumptions` already imply a chain `v_{p(0)} >= v_{p(1)} >= ... >= v_{p(n-1)} >= 0`
+/// (e.g. `x >= y >= z > 0` in `ineqmath_hf_train_579` or `0 < a, b <= a, c <= b`), substitutes
+/// `v_{p(n-1)} = z`, `v_{p(n-2)} = z + u_1`, ..., `v_{p(0)} = z + u_1 + ... + u_{n-1}` and certifies
+/// the resulting positive-orthant polynomial directly (all-nonnegative coefficients or SOS).
+fn prove_via_ordered_chain_diff(
+    problem: &Problem,
+    allow_sos: bool,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    let n = problem.variables.len();
+    if !(2..=4).contains(&n) {
+        return None;
+    }
+    let is_strict = matches!(problem.goal.op, RelOp::Gt | RelOp::Lt);
+    let mut base_builder = CertBuilder::new(limits);
+    base_builder.seed_assumptions(problem);
+
+    // Collect direct variable-difference assumptions `v_i - v_j >= 0` (or `> 0`) from `problem.assumptions`.
+    // Also detect scaled inequalities `v_k * v_j <= v_k * v_i` with `v_k > 0` (e.g. `b*c <= a*c` -> `a - b >= 0`!).
+    let mut edges: Vec<(usize, usize, usize, bool)> = Vec::new(); // (hi_idx, lo_idx, step_id, is_strict)
+    let mut derived_diff_steps: Vec<(usize, usize, usize, bool)> = Vec::new();
+    for (a_idx, a) in problem.assumptions.iter().enumerate() {
+        if !matches!(a.op, RelOp::Ge | RelOp::Gt | RelOp::Le | RelOp::Lt)
+            || a.lhs.has_radicals()
+            || a.rhs.has_radicals()
+            || !a.lhs.denominators().is_empty()
+            || !a.rhs.denominators().is_empty()
+        {
+            continue;
+        }
+        let (Ok(pl), Ok(pr)) = (
+            Poly::from_expr(&a.lhs, limits),
+            Poly::from_expr(&a.rhs, limits),
+        ) else {
+            continue;
+        };
+        let Ok(raw) = pl.sub(&pr, limits) else {
+            continue;
+        };
+        let diff = match a.op {
+            RelOp::Ge | RelOp::Gt => raw,
+            RelOp::Le | RelOp::Lt => raw.neg(),
+            _ => continue,
+        };
+        let st_strict = matches!(a.op, RelOp::Gt | RelOp::Lt);
+        if diff.degree() == 1 && diff.num_terms() == 2 {
+            let mut pos_v = None;
+            let mut neg_v = None;
+            for (m, c) in diff.terms() {
+                if m.degree() == 1
+                    && let Some(v) = m.powers().keys().next()
+                    && let Some(vi) = problem.variables.iter().position(|pv| pv == v)
+                {
+                    if c.is_one() {
+                        pos_v = Some(vi);
+                    } else if *c == -BigRational::one() {
+                        neg_v = Some(vi);
+                    }
+                }
+            }
+            if let (Some(hi), Some(lo)) = (pos_v, neg_v) {
+                edges.push((hi, lo, a_idx, st_strict));
+            }
+        } else if diff.degree() == 2 && diff.num_terms() == 2 {
+            // Check `v_k * (v_hi - v_lo) >= 0` with `v_k > 0` -> derive `v_hi - v_lo >= 0` via `DivPosFactor`!
+            for (vk_i, vk) in problem.variables.iter().enumerate() {
+                if let Some(vk_pos) = base_builder.prove_pos(&Expr::Var(vk.clone()))
+                    && let Some(q) =
+                        crate::constraint_homog::exact_poly_div(&diff, &Poly::var(vk), limits)
+                    && q.degree() == 1
+                    && q.num_terms() == 2
+                {
+                    let mut pos_v = None;
+                    let mut neg_v = None;
+                    for (m, c) in q.terms() {
+                        if m.degree() == 1
+                            && let Some(v) = m.powers().keys().next()
+                            && let Some(vi) = problem.variables.iter().position(|pv| pv == v)
+                        {
+                            if c.is_one() {
+                                pos_v = Some(vi);
+                            } else if *c == -BigRational::one() {
+                                neg_v = Some(vi);
+                            }
+                        }
+                    }
+                    if let (Some(hi), Some(lo)) = (pos_v, neg_v) {
+                        let _ = (vk_i, vk_pos);
+                        derived_diff_steps.push((hi, lo, a_idx, st_strict));
+                    }
+                }
+            }
+        }
+    }
+    if edges.is_empty() && derived_diff_steps.is_empty() {
+        return None;
+    }
+
+    // Search for a permutation `order[0] >= order[1] >= ... >= order[n-1]` whose adjacent pairs
+    // are all present in `edges` (or `derived_diff_steps`), and `order[n-1] >= 0`!
+    let mut all_pairs: Vec<(usize, usize)> = edges.iter().map(|e| (e.0, e.1)).collect();
+    for d in &derived_diff_steps {
+        all_pairs.push((d.0, d.1));
+    }
+    let mut perm: Vec<usize> = (0..n).collect();
+    let mut found_order: Option<Vec<usize>> = None;
+    // Generate all `n! <= 24` permutations.
+    fn next_perm(a: &mut [usize]) -> bool {
+        let n = a.len();
+        if n < 2 {
+            return false;
+        }
+        let mut i = n - 2;
+        while a[i] >= a[i + 1] {
+            if i == 0 {
+                return false;
+            }
+            i -= 1;
+        }
+        let mut j = n - 1;
+        while a[j] <= a[i] {
+            j -= 1;
+        }
+        a.swap(i, j);
+        a[(i + 1)..].reverse();
+        true
+    }
+    loop {
+        let min_v = &problem.variables[perm[n - 1]];
+        let min_ok = base_builder
+            .prove_nonneg(&Expr::Var(min_v.clone()))
+            .is_some();
+        let chain_ok = min_ok && (0..(n - 1)).all(|k| all_pairs.contains(&(perm[k], perm[k + 1])));
+        if chain_ok {
+            found_order = Some(perm.clone());
+            break;
+        }
+        if !next_perm(&mut perm) {
+            break;
+        }
+    }
+    let order = found_order?;
+
+    // Guard denominators and compute cleared target polynomial.
+    let mut builder = CertBuilder::new(limits);
+    builder.seed_assumptions(problem);
+    let mut g_bud = 8usize;
+    let mut gh =
+        |ob: &proof::DomainObligation| crate::sos::prove_domain_obligation(ob, &mut g_bud, limits);
+    if !crate::sos::guard_all_denominators_nested(
+        &mut builder,
+        problem,
+        &problem.goal.lhs,
+        &mut gh,
+        limits,
+    ) || !crate::sos::guard_all_denominators_nested(
+        &mut builder,
+        problem,
+        &problem.goal.rhs,
+        &mut gh,
+        limits,
+    ) {
+        return None;
+    }
+    let (nl, dl) = Poly::rational_from_expr(&problem.goal.lhs, limits).ok()?;
+    let (nr, dr) = Poly::rational_from_expr(&problem.goal.rhs, limits).ok()?;
+    let raw_diff = nl
+        .mul(&dr, limits)
+        .ok()?
+        .sub(&nr.mul(&dl, limits).ok()?, limits)
+        .ok()?;
+    let target_poly = match problem.goal.op {
+        RelOp::Ge | RelOp::Gt => raw_diff,
+        RelOp::Le | RelOp::Lt => raw_diff.neg(),
+        _ => return None,
+    };
+    if target_poly.is_zero() || target_poly.degree() > 14 {
+        return None;
+    }
+
+    // Build L0 steps for `z = v_{order[n-1]} >= 0` (or `> 0`) and `u_k = v_{order[k]} - v_{order[k+1]} >= 0` (`k = 0..n-1`)!
+    let mut diff_steps: Vec<(usize, bool)> = Vec::with_capacity(n); // [z_step, u_{n-2}, ..., u_0]
+    let min_v = &problem.variables[order[n - 1]];
+    let (z_step, z_strict) = if let Some(ps) = builder.prove_pos(&Expr::Var(min_v.clone())) {
+        (ps, true)
+    } else {
+        let ns = builder.prove_nonneg(&Expr::Var(min_v.clone()))?;
+        (ns, false)
+    };
+    diff_steps.push((z_step, z_strict));
+
+    // Also store inverse expressions `inv_map`: `__oz -> v_{order[n-1]}`, `__ou{k} -> v_{order[n-2-k]} - v_{order[n-1-k]}`.
+    let mut param_vars: Vec<String> = vec!["__oz".to_string()];
+    let mut inv_map: BTreeMap<String, Expr> = BTreeMap::new();
+    inv_map.insert("__oz".to_string(), Expr::Var(min_v.clone()));
+    let mut fwd_map: BTreeMap<String, Expr> = BTreeMap::new();
+    let mut cur_sum = Expr::Var("__oz".to_string());
+    fwd_map.insert(min_v.clone(), cur_sum.clone());
+
+    for step_idx in 0..(n - 1) {
+        let lo_i = order[n - 1 - step_idx];
+        let hi_i = order[n - 2 - step_idx];
+        let u_var = format!("__ou{step_idx}");
+        let hi_v = &problem.variables[hi_i];
+        let lo_v = &problem.variables[lo_i];
+        let diff_expr = Expr::mk_sub(Expr::Var(hi_v.clone()), Expr::Var(lo_v.clone()));
+        let (u_step, u_strict) = if let Some(&(_, _, a_idx, st_s)) =
+            edges.iter().find(|e| e.0 == hi_i && e.1 == lo_i)
+        {
+            let s = builder.push_step(L0Rule::Assume(a_idx));
+            let aligned = builder.push_step(L0Rule::PolyIdentity {
+                target: diff_expr.clone(),
+                base: Some(s),
+                ideal_terms: vec![],
+            });
+            (aligned, st_s)
+        } else if let Some(&(_, _, a_idx, st_s)) = derived_diff_steps
+            .iter()
+            .find(|d| d.0 == hi_i && d.1 == lo_i)
+        {
+            let a = &problem.assumptions[a_idx];
+            let pl = Poly::from_expr(&a.lhs, limits).ok()?;
+            let pr = Poly::from_expr(&a.rhs, limits).ok()?;
+            let raw = pl.sub(&pr, limits).ok()?;
+            let d_p = match a.op {
+                RelOp::Ge | RelOp::Gt => raw,
+                _ => raw.neg(),
+            };
+            let mut div_s = None;
+            for vk in &problem.variables {
+                if let Some(vk_pos) = builder.prove_pos(&Expr::Var(vk.clone()))
+                    && crate::constraint_homog::exact_poly_div(&d_p, &Poly::var(vk), limits)
+                        .and_then(|q| Poly::from_expr(&diff_expr, limits).ok().map(|dp| q == dp))
+                        .unwrap_or(false)
+                {
+                    let a_s = builder.push_step(L0Rule::Assume(a_idx));
+                    div_s = Some(builder.push_step(L0Rule::DivPosFactor {
+                        product_step: a_s,
+                        pos_factor_step: vk_pos,
+                        quotient: diff_expr.clone(),
+                    }));
+                    break;
+                }
+            }
+            (div_s?, st_s)
+        } else {
+            return None;
+        };
+        diff_steps.push((u_step, u_strict));
+        param_vars.push(u_var.clone());
+        inv_map.insert(u_var.clone(), diff_expr);
+        cur_sum = Expr::mk_add(cur_sum, Expr::Var(u_var));
+        fwd_map.insert(hi_v.clone(), cur_sum.clone());
+    }
+
+    let sub_poly = Poly::from_expr(&target_poly.to_expr().substitute(&fwd_map), limits).ok()?;
+    if sub_poly.is_zero() {
+        return None;
+    }
+
+    // Fast Path 1: All coefficients of `sub_poly` nonnegative -> direct L0 sum of products (0 SDP)!
+    if sub_poly.terms().values().all(|c| !c.is_negative()) {
+        let mut sum_s: Option<usize> = None;
+        let mut any_strict = false;
+        for (m, c) in sub_poly.terms() {
+            if c.is_zero() {
+                continue;
+            }
+            let mut t_s = builder.push_step(L0Rule::ConstPos(c.clone()));
+            let mut t_strict = true;
+            for (pi, pv) in param_vars.iter().enumerate() {
+                let e = m.powers().get(pv).copied().unwrap_or(0);
+                for _ in 0..e {
+                    if t_strict && diff_steps[pi].1 {
+                        t_s = builder.push_step(L0Rule::MulPos(t_s, diff_steps[pi].0));
+                    } else {
+                        t_s = builder.push_step(L0Rule::MulNonNeg(t_s, diff_steps[pi].0));
+                        t_strict = false;
+                    }
+                }
+            }
+            any_strict |= t_strict;
+            sum_s = Some(match sum_s {
+                None => t_s,
+                Some(prev) => builder.push_step(L0Rule::AddNonNeg(prev, t_s)),
+            });
+        }
+        if !is_strict || any_strict {
+            let concl = builder.push_step(L0Rule::PolyIdentity {
+                target: target_poly.to_expr(),
+                base: sum_s,
+                ideal_terms: vec![],
+            });
+            let cert = builder.finish(concl);
+            if verify_proof(problem, &cert, limits).is_ok() {
+                return Some(cert);
+            }
+        }
+    }
+
+    // Path 2: If `allow_sos`, solve `sub_poly >= 0` on `param_vars >= 0` via SOS and substitute back!
+    if allow_sos && !is_strict && sub_poly.degree() <= 8 {
+        let sub_assumps: Vec<Relation> = param_vars
+            .iter()
+            .enumerate()
+            .map(|(i, pv)| Relation {
+                lhs: Expr::Var(pv.clone()),
+                op: if diff_steps[i].1 {
+                    RelOp::Gt
+                } else {
+                    RelOp::Ge
+                },
+                rhs: Expr::int(0),
+            })
+            .collect();
+        let sub_prob = Problem {
+            variables: param_vars,
+            assumptions: sub_assumps,
+            goal: Relation {
+                lhs: sub_poly.to_expr(),
+                op: RelOp::Ge,
+                rhs: Expr::int(0),
+            },
+        };
+        let sc = crate::sos::prove_inequality_sos_no_homog(&sub_prob, 2, 8, n.max(3), limits)?;
+        if sc.case_split.is_none() && sc.homogenization.is_none() && sc.radical_lifts.is_empty() {
+            let mut remap = Vec::with_capacity(sc.steps.len());
+            for rule in &sc.steps {
+                let mapped = match rule {
+                    L0Rule::Assume(j) => diff_steps.get(*j)?.0,
+                    other => {
+                        let r = crate::subst::map_rule_exprs_pub(other, &inv_map, &remap)?;
+                        builder.push_step(r)
+                    }
+                };
+                remap.push(mapped);
+            }
+            let c_step = *remap.get(sc.conclusion)?;
+            let concl = builder.push_step(L0Rule::PolyIdentity {
+                target: target_poly.to_expr(),
+                base: Some(c_step),
+                ideal_terms: vec![],
+            });
+            let cert = builder.finish(concl);
+            if verify_proof(problem, &cert, limits).is_ok() {
+                return Some(cert);
+            }
+        }
     }
     None
 }

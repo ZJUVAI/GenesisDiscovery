@@ -364,12 +364,21 @@ Detailed logs are archived in [docs/HISTORY.md](docs/HISTORY.md).
   - Audited against `17` full-text arXiv e-prints + `61` live OEIS JSON API queries: `14` new `L2-Confirmed` (corpus-qualified pending paywalled/unreachable Chu–Zhang 2014, Wang–Li–Xu 2022, Li–Chu 2025/2026), bringing cumulative `L2-Confirmed` to **`19`** (`3` unqualified + `16` corpus-qualified; `6` conservative collapsed method-families).
   - Audited by GPT 6.3 Astra strict read-only review (`NO_HIGH_OR_MEDIUM_FINDINGS` for Prover Core Wave 2; all `9` Track B / doc findings `H1–H2`, `M1–M4`, `L1–L3` resolved and verified; `544` workspace release tests passing, `0` failed, zero C deps in `verify`, zero `benchmarks/` leaks in `discover`).
 
-### Phase III (Stages 12–13) — Autonomous Pure-Symbolic Loop & Final Acceptance (Next)
-- **Stage 12 (Next)**:
-  - **Track A (Prover Core Wave 3)**: Push from **`3,858 / 5,000`** to **`>= 4,000 / 5,000` proved (`>= 80.0%`, `+142` net)** with `0%` false proofs and `100%` offline replay by targeting the remaining `765` unknowns (`Suite 2` `409`, `Suite 6` `222`, `Suite 4` `72`, `Suite 5` `57`).
-  - **Track B (70%)**: Add **>= 6** genuinely new `L2-Confirmed` `EvidenceLevel::Proved` families (target **`>= 25` cumulative `L2-Confirmed`**) via irreducible higher-order/multi-shift/WZ/CMF mechanisms.
-- **Stage 13 (Planned)**:
-  - **Full Acceptance Audit**: Merge all pure-symbolic prover upgrades and leak-free `LemmaBank`
-    families, run the full frozen 5,000-item benchmark and offline `verify` replay to reach
-    **≥ 4,000 proved (≥ 80.0%)** with **0% false proofs**, and publish the consolidated L2
-    discovery registry report in `docs/`.
+### Stage 12 — Prover Core Wave 3 (`>= 4,000 / 5,000`) & Track B L2 Surge (`38` L2) (Done)
+**Deliverables.**
+- **Prover Core Upgrade Wave 3 ([PROVER_STAGE12_WAVE3.md](docs/PROVER_STAGE12_WAVE3.md))**:
+  - Upgraded `crates/prover/src/` (`sos/multipoint.rs`, `sos/search.rs`, `rad_env.rs`, `subst.rs`, `constraint_homog.rs`, `bound_rel.rs`, `search/theories.rs`) with exact `Q[t]` GCD irrational-root facial reduction, linear Farkas cone positivity, rational-radicand & constant-radical squaring, cyclic per-term radical envelopes, geometric-mean ratio parametrization, `NonNegSquareDiff` (`k = 3`), product-one arity `<= 6`, term-level constraint homogenization, prime-base exponential equality solver, deg-36 univariate reduction, and boundary-limit `bound`/`relation` polish.
+  - Full 5,000-item pure-symbolic benchmark (`--threads 32 --timeout 15`, **`4,390/4,390` (`100%`) offline replay**, **0 false proofs**, `19` timeouts): **`4,013` proved (`80.26%`, `+155` net over Wave 2 / `+493` over Stage 9)** (`3,680` `minimal_l0` + `13` `real_closed_field` + `320` `pcf`), `377` disproved (`7.54%`), **`4,390` solved (`87.80%`)**, `610` unknown (`12.20%`).
+- **Trusted Kernel Cap Bump & Parabolic Convergence ([deform_series.rs](crates/verify/src/deform_series.rs), [parametric.rs](crates/verify/src/pcf/parametric.rs), [cmf_pcf.rs](crates/verify/src/pcf/cmf_pcf.rs), zero C deps)**:
+  - Raised `MAX_POLY_TERMS` (`64 -> 160`), `MAX_NK_DEGREE` (`12 -> 18`), `MAX_GRID_DEGREE` (`32 -> 56`), and added pure-Rust `ParametricConvergenceCert::SeidelSternInverseSquare` with positive-tail `adj(U)` gauge preservation (`192/192` `verify` tests passing).
+- **Track B Stage 12 Discovery ([track_b_stage12.rs](crates/discover/src/bin/track_b_stage12.rs), [TRACK_B_STAGE12_DISCOVERIES.md](docs/TRACK_B_STAGE12_DISCOVERIES.md), `107.40 s`)**:
+  - `26` `EvidenceLevel::Proved` families (`10` Lane 12A + `9` Lane 12B + `7` Lane 12C), **`330/330` negative mutations rejected (`100%`, `0` accepted)**, `10/10` rejector self-tests.
+- **L2 Audit & Astra Review ([STAGE12_L2_AUDIT.md](docs/STAGE12_L2_AUDIT.md))**:
+  - Audited against `22` full-text arXiv e-prints + `113` live OEIS JSON API queries: **`3` new unqualified `L2-Confirmed`** (`12A-5`, `12A-9`, `12A-10`) + **`16` new corpus-qualified `L2-Confirmed`** (`12B-1..9`, `12C-1..7`) + **`7` downgraded to `Known`** (`12A-1..4` Cohen `CF 6.12.1`; `12A-6..8` Cohen `CF 6.10.42`).
+  - **Cumulative `L2-Confirmed` (Stages 8–12)**: **`38`** (`6` unqualified + `32` corpus-qualified; `8` collapsed method-families).
+  - Audited by GPT 6.3 Astra strict read-only review via local `codex` CLI (`0 High, 4 Medium, 2 Low`: `M1` kernel-profile split, `M2–M4` rejector/rate/report disclosures, `L1` Depth-2 message, `L2` test `panic!` removal resolved).
+
+### Stage 13 — Final Acceptance Audit & Consolidated L2 Discovery Registry (Next)
+- **Stage 13 (Next)**:
+  - Rebuild and run the consolidated pure-symbolic verification gate across the final codebase (`4,013 / 5,000` proved, `>= 80.0%`, `0%` false proofs, `100%` replay, zero C deps in `verify`, zero benchmark leakage).
+  - Publish the consolidated final L2 Discovery Registry report in `docs/` (`CONSOLIDATED_L2_REGISTRY.md`) indexing all `38` `L2-Confirmed` families (`6` unqualified + `32` corpus-qualified) and final benchmark scoreboard, then close `/goal`.

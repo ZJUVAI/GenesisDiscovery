@@ -102,13 +102,41 @@ pub(crate) fn solve_weighted_sos(
             } else {
                 8
             };
-            if (1..=4).contains(&vars.len()) && sos_deg <= facial_cap {
-                solve_weighted_sos_dynamic_facial(
+            if (2..=4).contains(&vars.len())
+                && sos_deg <= facial_cap
+                && let Some(res) = solve_weighted_sos_irrational_facial(
                     &norm_target,
                     sos_deg,
                     weights,
                     eq_constraints,
                     vars,
+                    true,
+                    limits,
+                )
+            {
+                return Some(res);
+            }
+            if (1..=4).contains(&vars.len())
+                && sos_deg <= facial_cap
+                && let Some(res) = solve_weighted_sos_dynamic_facial(
+                    &norm_target,
+                    sos_deg,
+                    weights,
+                    eq_constraints,
+                    vars,
+                    limits,
+                )
+            {
+                return Some(res);
+            }
+            if (2..=4).contains(&vars.len()) && sos_deg <= facial_cap {
+                solve_weighted_sos_irrational_facial(
+                    &norm_target,
+                    sos_deg,
+                    weights,
+                    eq_constraints,
+                    vars,
+                    false,
                     limits,
                 )
             } else {
@@ -180,13 +208,41 @@ pub(crate) fn solve_weighted_sos(
     } else {
         8
     };
-    if (1..=4).contains(&vars.len()) && sos_deg <= facial_cap {
-        return solve_weighted_sos_dynamic_facial(
+    if (2..=4).contains(&vars.len())
+        && sos_deg <= facial_cap
+        && let Some(res) = solve_weighted_sos_irrational_facial(
             target,
             sos_deg,
             weights,
             eq_constraints,
             vars,
+            true,
+            limits,
+        )
+    {
+        return Some(res);
+    }
+    if (1..=4).contains(&vars.len())
+        && sos_deg <= facial_cap
+        && let Some(res) = solve_weighted_sos_dynamic_facial(
+            target,
+            sos_deg,
+            weights,
+            eq_constraints,
+            vars,
+            limits,
+        )
+    {
+        return Some(res);
+    }
+    if (2..=4).contains(&vars.len()) && sos_deg <= facial_cap {
+        return solve_weighted_sos_irrational_facial(
+            target,
+            sos_deg,
+            weights,
+            eq_constraints,
+            vars,
+            false,
             limits,
         );
     }
@@ -261,6 +317,54 @@ fn solve_weighted_sos_unscaled(
                 vars,
                 pt_c,
                 &reduce_block,
+                limits,
+            )
+        {
+            return Some(res);
+        }
+    }
+
+    // Exact Facial Reduction at the origin `(0, ..., 0)` for non-homogeneous polynomials:
+    // Any weight block `wb` with `wb(0) > 0` must vanish at `0`, so drop the constant monomial `1`.
+    if target.is_homogeneous().is_none()
+        && eval_poly_at_const(target, &BigRational::zero()).is_zero()
+        && eq_constraints
+            .iter()
+            .all(|(p, _)| eval_poly_at_const(p, &BigRational::zero()).is_zero())
+    {
+        let mut all_nonneg = true;
+        let mut any_dropped = false;
+        let mut poly_bases: Vec<Vec<Poly>> = Vec::with_capacity(weights.len());
+        for wb in weights {
+            let val = eval_poly_at_const(&wb.poly, &BigRational::zero());
+            if val.is_negative() {
+                all_nonneg = false;
+                break;
+            }
+            let drop_const = val.is_positive();
+            let mut pb = Vec::with_capacity(wb.basis.len());
+            for m in &wb.basis {
+                if drop_const && m.degree() == 0 {
+                    any_dropped = true;
+                    continue;
+                }
+                pb.push(Poly::from_terms(BTreeMap::from([(
+                    m.clone(),
+                    BigRational::one(),
+                )])));
+            }
+            poly_bases.push(pb);
+        }
+        if all_nonneg
+            && any_dropped
+            && let Some(res) = multipoint::solve_weighted_sos_with_poly_bases(
+                target,
+                sos_deg,
+                weights,
+                &poly_bases,
+                eq_constraints,
+                vars,
+                false,
                 limits,
             )
         {
@@ -440,6 +544,18 @@ fn solve_weighted_sos_unscaled(
         ) {
             return Some(res);
         }
+    }
+    if let Some(res) = solve_weighted_sos_rref_nullspace_facial(
+        target,
+        sos_deg,
+        weights,
+        eq_constraints,
+        &block_offsets,
+        sol,
+        vars,
+        limits,
+    ) {
+        return Some(res);
     }
     crate::diagnostics::record(|e| e.exact_reconstruction_failure += 1);
     None

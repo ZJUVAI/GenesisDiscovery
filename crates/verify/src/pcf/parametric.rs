@@ -771,6 +771,18 @@ pub enum ParametricConvergenceCert {
     /// `b(n, p) * b(n - 1, p) - eps * a(n, p) >= 0` for all `n >= n0` and `p >= p_min`,
     /// with `eps > 0`.
     BauerMuirContraction { n0: i64, eps: BigRational },
+    /// Positive-term Seidel-Stern parabolic (`1/(n + p_weight * p)^2`) convergence:
+    /// `a(n, p) > 0`, `b(n, p) > 0`, and
+    /// `(n + p_weight * p)^2 * b(n, p) * b(n - 1, p) - eps * a(n, p) >= 0` for all `n >= n0`
+    /// and `p >= p_min` (with `eps > 0`, `p_weight >= 0`), plus exact non-vanishing prefix
+    /// continuants `Q_k(p) != 0` (`1 <= k < n0`) with matching sign on `(Q_{n0-1}(p), Q_{n0-2}(p))`
+    /// so `Q_{n0-1} + f_{n0} * Q_{n0-2} != 0`.
+    SeidelSternInverseSquare {
+        n0: i64,
+        eps: BigRational,
+        #[serde(default)]
+        p_weight: BigRational,
+    },
 }
 
 /// Proof certificate for a parametric PCF identity over all real `p >= p_min`.
@@ -965,6 +977,158 @@ fn check_positive_pair_convergence(
     Ok(())
 }
 
+fn uni_vec_add(a: &[BigRational], b: &[BigRational]) -> Vec<BigRational> {
+    let len = a.len().max(b.len());
+    let mut out = vec![BigRational::zero(); len];
+    for (i, c) in a.iter().enumerate() {
+        out[i] += c;
+    }
+    for (i, c) in b.iter().enumerate() {
+        out[i] += c;
+    }
+    trim_rat_vec(&mut out);
+    out
+}
+
+fn uni_vec_mul(a: &[BigRational], b: &[BigRational]) -> Vec<BigRational> {
+    if a.is_empty() || b.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![BigRational::zero(); a.len() + b.len() - 1];
+    for (i, ca) in a.iter().enumerate() {
+        if ca.is_zero() {
+            continue;
+        }
+        for (j, cb) in b.iter().enumerate() {
+            if !cb.is_zero() {
+                out[i + j] += ca * cb;
+            }
+        }
+    }
+    trim_rat_vec(&mut out);
+    out
+}
+
+fn uni_vec_neg(a: &[BigRational]) -> Vec<BigRational> {
+    let mut out: Vec<BigRational> = a.iter().map(|c| -c).collect();
+    trim_rat_vec(&mut out);
+    out
+}
+
+fn uni_vec_is_nonneg_from(coeffs: &[BigRational], p_min: &BigRational) -> bool {
+    let shifted = shift_uni_coeffs(coeffs, p_min);
+    shifted.iter().all(|c| !c.is_negative())
+}
+
+fn uni_vec_is_positive_from(coeffs: &[BigRational], p_min: &BigRational) -> bool {
+    let shifted = shift_uni_coeffs(coeffs, p_min);
+    shifted.first().is_some_and(Signed::is_positive) && shifted.iter().all(|c| !c.is_negative())
+}
+
+fn check_seidel_stern_inverse_square(
+    pcf: &ParametricPcf,
+    n0: i64,
+    eps: &BigRational,
+    p_weight: &BigRational,
+) -> Result<(), ParametricVerifyError> {
+    if !(2..=MAX_CONVERGENCE_START).contains(&n0) {
+        return Err(ParametricVerifyError::InvalidConvergence(format!(
+            "SeidelSternInverseSquare: n0 must be in 2..={MAX_CONVERGENCE_START}"
+        )));
+    }
+    if !eps.is_positive() {
+        return Err(ParametricVerifyError::InvalidConvergence(
+            "SeidelSternInverseSquare: eps must be strictly positive".to_string(),
+        ));
+    }
+    if p_weight.is_negative() {
+        return Err(ParametricVerifyError::InvalidConvergence(
+            "SeidelSternInverseSquare: p_weight must be non-negative".to_string(),
+        ));
+    }
+    let lin_weight = BivPoly::var_n().add(&BivPoly::var_p().scale(p_weight));
+    let weight_sq = lin_weight.mul(&lin_weight)?;
+    let pair_clear = (pcf.max_override_idx() + 2) as i64;
+    let poly_start = n0.max(pair_clear);
+
+    // Check override-affected terms inside the tail `n0..poly_start`.
+    for k in n0..poly_start {
+        let ku = k as usize;
+        let ak = pcf.eval_a_biv(ku)?;
+        let bk = pcf.eval_b_biv(ku)?;
+        let bk_prev = pcf.eval_b_biv(ku - 1)?;
+        if !ak.is_positive_from(0, &pcf.p_min)
+            || !bk.is_positive_from(0, &pcf.p_min)
+            || !bk_prev.is_positive_from(0, &pcf.p_min)
+        {
+            return Err(ParametricVerifyError::InvalidConvergence(format!(
+                "SeidelSternInverseSquare: a_{k}(p), b_{k}(p), and b_{}(p) must be positive for p >= p_min",
+                k - 1
+            )));
+        }
+        let wk_sq = weight_sq.eval_n_biv(k)?;
+        let margin = wk_sq.mul(&bk)?.mul(&bk_prev)?.sub(&ak.scale(eps));
+        if !margin.is_nonneg_from(0, &pcf.p_min) {
+            return Err(ParametricVerifyError::InvalidConvergence(format!(
+                "SeidelSternInverseSquare: (k + p_weight*p)^2*b_k*b_{{k-1}} >= eps*a_k failed at n = {k}"
+            )));
+        }
+    }
+
+    // Check polynomial tail `n >= poly_start`:
+    //   a(n, p) > 0, b(n, p) > 0, and (n + p_weight*p)^2 * b(n, p) * b(n - 1, p) - eps * a(n, p) >= 0.
+    if !pcf.a.is_positive_from(poly_start, &pcf.p_min) {
+        return Err(ParametricVerifyError::InvalidConvergence(format!(
+            "SeidelSternInverseSquare: a(n, p) is not certified positive for n >= {poly_start}, p >= p_min"
+        )));
+    }
+    if !pcf.b.is_positive_from(poly_start - 1, &pcf.p_min) {
+        return Err(ParametricVerifyError::InvalidConvergence(format!(
+            "SeidelSternInverseSquare: b(n, p) is not certified positive for n >= {}, p >= p_min",
+            poly_start - 1
+        )));
+    }
+    let b_prev = pcf.b.shift_n(-1)?;
+    let poly_margin = weight_sq.mul(&pcf.b)?.mul(&b_prev)?.sub(&pcf.a.scale(eps));
+    if !poly_margin.is_nonneg_from(poly_start, &pcf.p_min) {
+        return Err(ParametricVerifyError::InvalidConvergence(format!(
+            "SeidelSternInverseSquare: (n + p_weight*p)^2*b(n,p)*b(n-1,p) >= eps*a(n,p) failed for n >= {poly_start}, p >= p_min"
+        )));
+    }
+
+    // Certify exact prefix continuant denominators `Q_1(p), ..., Q_{n0 - 1}(p)` are strictly
+    // non-zero on `p >= p_min`, and `(Q_{n0 - 1}(p), Q_{n0 - 2}(p))` have matching sign so
+    // `Q_{n0 - 1}(p) + f_{n0}(p) * Q_{n0 - 2}(p) != 0` for the strictly positive tail `f_{n0} > 0`.
+    let mut q_prev: Vec<BigRational> = Vec::new(); // Q_{-1} = 0
+    let mut q_curr: Vec<BigRational> = vec![BigRational::one()]; // Q_0 = 1
+    for k in 1..(n0 as usize) {
+        let ak = pcf.a_at(k).coeffs;
+        let bk = pcf.b_at(k).coeffs;
+        let q_next = uni_vec_add(&uni_vec_mul(&bk, &q_curr), &uni_vec_mul(&ak, &q_prev));
+        let pos = uni_vec_is_positive_from(&q_next, &pcf.p_min);
+        let neg = uni_vec_is_positive_from(&uni_vec_neg(&q_next), &pcf.p_min);
+        if !pos && !neg {
+            return Err(ParametricVerifyError::InvalidConvergence(format!(
+                "SeidelSternInverseSquare: prefix continuant denominator Q_{k}(p) may vanish for p >= p_min"
+            )));
+        }
+        q_prev = q_curr;
+        q_curr = q_next;
+    }
+    let both_pos = uni_vec_is_positive_from(&q_curr, &pcf.p_min)
+        && uni_vec_is_nonneg_from(&q_prev, &pcf.p_min);
+    let both_neg = uni_vec_is_positive_from(&uni_vec_neg(&q_curr), &pcf.p_min)
+        && uni_vec_is_nonneg_from(&uni_vec_neg(&q_prev), &pcf.p_min);
+    if !both_pos && !both_neg {
+        return Err(ParametricVerifyError::InvalidConvergence(format!(
+            "SeidelSternInverseSquare: (Q_{}(p), Q_{}(p)) lack matching sign on p >= p_min",
+            n0 - 1,
+            n0 - 2
+        )));
+    }
+    Ok(())
+}
+
 /// Independently verifies a `ParametricConvergenceCert` for `pcf` over all `p >= pcf.p_min`.
 pub fn verify_parametric_convergence(
     pcf: &ParametricPcf,
@@ -1081,6 +1245,9 @@ pub fn verify_parametric_convergence(
                 "BauerMuirContraction",
             )
         }
+        ParametricConvergenceCert::SeidelSternInverseSquare { n0, eps, p_weight } => {
+            check_seidel_stern_inverse_square(pcf, *n0, eps, p_weight)
+        }
     }
 }
 
@@ -1120,7 +1287,8 @@ fn verify_bauer_muir_limit_preserved(
                 ))
             }
         }
-        ParametricConvergenceCert::BauerMuirContraction { n0, .. } => {
+        ParametricConvergenceCert::BauerMuirContraction { n0, .. }
+        | ParametricConvergenceCert::SeidelSternInverseSquare { n0, .. } => {
             if w.is_nonneg_from(*n0, p_min) {
                 Ok(())
             } else {
@@ -1136,15 +1304,42 @@ fn verify_bauer_muir_limit_preserved(
 fn verify_gauge_limit_preserved(
     pcf: &ParametricPcf,
     pcf_conv: &ParametricConvergenceCert,
+    source_conv: &ParametricConvergenceCert,
     u: &BivMat2,
     start_n: i64,
+    shift: i64,
 ) -> Result<(), ParametricVerifyError> {
     // When `U[0][1] == 0`, every convergent matches identically: `C_source(n + shift) == C_target(n)`.
     if u[0][1].is_zero() {
         return Ok(());
     }
+    let u00 = &u[0][0];
     let u01 = &u[0][1];
     let u11 = &u[1][1];
+
+    // Check inverse direction via adj(U) (since det(U) != 0 was already verified):
+    //   C_target(n) = ((-U[0][1])*P_src(n+shift-1) + U[0][0]*P_src(n+shift))
+    //                 / ((-U[0][1])*Q_src(n+shift-1) + U[0][0]*Q_src(n+shift)).
+    // On a positive-term source tail (`Q_src(m)` and `Q_src(m-1)` have the same strict sign),
+    // `(-U[0][1]) / U[0][0] >= 0` makes `C_target(n)` a convex combination of consecutive
+    // source convergents, preserving the limit unconditionally.
+    if let ParametricConvergenceCert::PositiveRatioBound { n0: src_n0, .. }
+    | ParametricConvergenceCert::BauerMuirContraction { n0: src_n0, .. }
+    | ParametricConvergenceCert::SeidelSternInverseSquare { n0: src_n0, .. } = source_conv
+    {
+        let tail_inv = start_n.max(*src_n0 - shift);
+        if u00.is_positive_from(tail_inv, &pcf.p_min)
+            && u01.neg().is_nonneg_from(tail_inv, &pcf.p_min)
+        {
+            return Ok(());
+        }
+        if u00.neg().is_positive_from(tail_inv, &pcf.p_min)
+            && u01.is_nonneg_from(tail_inv, &pcf.p_min)
+        {
+            return Ok(());
+        }
+    }
+
     if !u11.is_nonzero_from(start_n, &pcf.p_min) {
         return Err(ParametricVerifyError::InvalidMatrixGauge(
             "non-diagonal gauge requires U[1][1](n, p) != 0 for n >= start_n".to_string(),
@@ -1186,7 +1381,8 @@ fn verify_gauge_limit_preserved(
                 ))
             }
         }
-        ParametricConvergenceCert::BauerMuirContraction { n0, .. } => {
+        ParametricConvergenceCert::BauerMuirContraction { n0, .. }
+        | ParametricConvergenceCert::SeidelSternInverseSquare { n0, .. } => {
             let tail = start_n.max(*n0);
             if signed_u01.is_nonneg_from(tail, &pcf.p_min) {
                 Ok(())
@@ -1549,7 +1745,14 @@ fn verify_parametric_pcf_inner(
             }
 
             verify_parametric_convergence(pcf, convergence)?;
-            verify_gauge_limit_preserved(pcf, convergence, &u_mat, start_i)?;
+            verify_gauge_limit_preserved(
+                pcf,
+                convergence,
+                source_cert.convergence(),
+                &u_mat,
+                start_i,
+                *shift,
+            )?;
             Ok(())
         }
     }
@@ -2558,5 +2761,118 @@ mod tests {
             verify_parametric_pcf(&bad_euler, &euler_cert),
             Err(ParametricVerifyError::InvalidEulerIdentity(_))
         ));
+    }
+
+    #[test]
+    fn verifies_and_rejects_seidel_stern_inverse_square_parabolic_pcf()
+    -> Result<(), ParametricVerifyError> {
+        // Parabolic alternating Hurwitz-Lerch s = 2, q = 1: p^2 * sum_{k>=0} (-1)^k / (k + p)^2
+        // u(n, p) = -(n - 1 + p)^2, v(n, p) = (n + p)^2, a(n, p) = (n - 1 + p)^4, b(n, p) = 2n + 2p - 1.
+        let n_p = BivPoly::var_n();
+        let p_p = BivPoly::var_p();
+        let x = n_p.add(&p_p).sub(&BivPoly::one());
+        let y = n_p.add(&p_p);
+        let u = x.mul(&x)?.neg();
+        let v = y.mul(&y)?;
+        let a = x.mul(&x)?.mul(&x)?.mul(&x)?;
+        let b = y.add(&x);
+        let pcf = ParametricPcf {
+            param: "p".to_string(),
+            p_min: rat_from_i64(1),
+            b0: BivPoly::one(),
+            a1: None,
+            b1: None,
+            a2: None,
+            b2: None,
+            a_overrides: vec![(1, u.eval_n(1))],
+            b_overrides: vec![(1, v.eval_n(1))],
+            a,
+            b,
+        };
+        let conv = ParametricConvergenceCert::SeidelSternInverseSquare {
+            n0: 3,
+            eps: rat_from_i64(1),
+            p_weight: rat_from_i64(1),
+        };
+        let cert = ParametricPcfCert::EulerDirect {
+            c0: BivPoly::one(),
+            u,
+            v,
+            convergence: conv.clone(),
+        };
+        assert!(verify_parametric_pcf(&pcf, &cert).is_ok());
+
+        // Negative 1: eps = 0 must reject.
+        assert!(matches!(
+            verify_parametric_convergence(
+                &pcf,
+                &ParametricConvergenceCert::SeidelSternInverseSquare {
+                    n0: 3,
+                    eps: BigRational::zero(),
+                    p_weight: rat_from_i64(1),
+                }
+            ),
+            Err(ParametricVerifyError::InvalidConvergence(_))
+        ));
+
+        // Negative 2: p_weight < 0 must reject.
+        assert!(matches!(
+            verify_parametric_convergence(
+                &pcf,
+                &ParametricConvergenceCert::SeidelSternInverseSquare {
+                    n0: 3,
+                    eps: rat_from_i64(1),
+                    p_weight: rat_from_i64(-1),
+                }
+            ),
+            Err(ParametricVerifyError::InvalidConvergence(_))
+        ));
+
+        // Negative 3: eps = 5 exceeds asymptotic limit 4 = lc(b)^2 / lc(a), must reject.
+        assert!(matches!(
+            verify_parametric_convergence(
+                &pcf,
+                &ParametricConvergenceCert::SeidelSternInverseSquare {
+                    n0: 3,
+                    eps: rat_from_i64(5),
+                    p_weight: rat_from_i64(1),
+                }
+            ),
+            Err(ParametricVerifyError::InvalidConvergence(_))
+        ));
+
+        // Negative 4: Divergent positive-term PCF with deg(a) = 5 > 2*deg(b) + 2 = 4 must reject.
+        let mut div_pcf = pcf.clone();
+        div_pcf.a = div_pcf.a.mul(&n_p)?;
+        assert!(matches!(
+            verify_parametric_convergence(&div_pcf, &conv),
+            Err(ParametricVerifyError::InvalidConvergence(_))
+        ));
+
+        // Negative 5: Zero prefix continuant Q_1(p) = 0 at p = 1 must reject.
+        let mut pole_pcf = pcf.clone();
+        pole_pcf.b_overrides = vec![(1, UniPoly::from_i64(&[-1, 1]))]; // p - 1 vanishes at p = 1
+        assert!(matches!(
+            verify_parametric_convergence(&pole_pcf, &conv),
+            Err(ParametricVerifyError::InvalidConvergence(_))
+        ));
+
+        // Negative 6: Opposite-sign prefix continuants (Q_2 < 0, Q_1 > 0) must reject when n0 = 3.
+        let mut opp_pcf = pcf;
+        opp_pcf
+            .a_overrides
+            .push((2, UniPoly::from_i64(&[-100, -100, -100])));
+        assert!(matches!(
+            verify_parametric_convergence(
+                &opp_pcf,
+                &ParametricConvergenceCert::SeidelSternInverseSquare {
+                    n0: 3,
+                    eps: rat_from_i64(1),
+                    p_weight: rat_from_i64(1),
+                }
+            ),
+            Err(ParametricVerifyError::InvalidConvergence(_))
+        ));
+        Ok(())
     }
 }

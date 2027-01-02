@@ -216,6 +216,69 @@ pub(super) fn solve_weighted_sos_facial(
             return Some(res);
         }
     }
+    // Secondary RREF nullspace refinement on the `(pt_c,...,pt_c)`-reduced polynomial basis:
+    // handles simultaneous interior + boundary/asymmetric zeros (e.g. `(1,1,1)` + `(2,1/2,1/2)`).
+    let max_sol = if vars.len() <= 3 { 200 } else { 130 };
+    if sol.len() <= max_sol {
+        let mut poly_bases: Vec<Vec<Poly>> = Vec::with_capacity(weights.len());
+        let mut basis_ok = true;
+        for (bk, wb) in weights.iter().enumerate() {
+            let k = wb.basis.len();
+            if reduce_block[bk] && k >= 2 {
+                let last_m = &wb.basis[k - 1];
+                let Some(last_p) = monomial_to_poly(last_m, limits) else {
+                    basis_ok = false;
+                    break;
+                };
+                let last_deg = last_m.degree() as i32;
+                let mut pb = Vec::with_capacity(k - 1);
+                for mi in &wb.basis[..(k - 1)] {
+                    let Some(mp) = monomial_to_poly(mi, limits) else {
+                        basis_ok = false;
+                        break;
+                    };
+                    let sc = rat_pow_signed(pt_c, mi.degree() as i32 - last_deg);
+                    let Ok(diff) = mp.sub(&last_p.scale(&sc), limits) else {
+                        basis_ok = false;
+                        break;
+                    };
+                    pb.push(diff);
+                }
+                if !basis_ok {
+                    break;
+                }
+                poly_bases.push(pb);
+            } else {
+                let mut pb = Vec::with_capacity(k);
+                for mi in &wb.basis {
+                    let Some(mp) = monomial_to_poly(mi, limits) else {
+                        basis_ok = false;
+                        break;
+                    };
+                    pb.push(mp);
+                }
+                if !basis_ok {
+                    break;
+                }
+                poly_bases.push(pb);
+            }
+        }
+        if basis_ok
+            && let Some(res) = refine_poly_bases_via_rref(
+                target,
+                sos_deg,
+                weights,
+                &poly_bases,
+                eq_constraints,
+                &block_offsets,
+                sol,
+                vars,
+                limits,
+            )
+        {
+            return Some(res);
+        }
+    }
     crate::diagnostics::record(|e| e.exact_reconstruction_failure += 1);
     None
 }

@@ -1181,15 +1181,21 @@ fn verify_parametric_rate_cert(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_left_coboundary_limit_preserved(
     target: &ParametricPcf,
     conv: &ParametricConvergenceCert,
+    anchor_conv: &ParametricConvergenceCert,
+    mobius: &BivMat2,
     rate_cert: Option<&ParametricRateCert>,
     u_next: &BivMat2,
     start_n: i64,
+    stride: i64,
+    shift: i64,
 ) -> Result<(), CmfPcfVerifyError> {
     let u00 = &u_next[0][0];
     let u01 = &u_next[0][1];
+    let u11 = &u_next[1][1];
     // Row 0 gives (u00 * p_N + u01 * p_{N-1}) / (u00 * q_N + u01 * q_{N-1}).
     if u01.is_zero() {
         if !u00.is_nonzero_from(start_n, &target.p_min) {
@@ -1199,6 +1205,31 @@ fn verify_left_coboundary_limit_preserved(
         }
         return Ok(());
     }
+
+    // Inverse direction via adj(U(n+1)) (det(U) != 0 was already verified):
+    // when Mobius H(p) is affine (`gamma = mobius[1][0] == 0`) and the anchor has a positive-term
+    // tail (`q_old(M)` and `q_old(M-1)` share the same strict sign), Row 0 of `adj(U(n+1))` is
+    // `[U[1][1](n+1), -U[0][1](n+1)]`, so `(-U[0][1](n+1)) / U[1][1](n+1) >= 0` makes `C_new(n)`
+    // an exact convex combination of `H(C_old(M))` and `H(C_old(M - 1))`, preserving the limit.
+    if mobius[1][0].is_zero()
+        && let ParametricConvergenceCert::PositiveRatioBound { n0: anc_n0, .. }
+        | ParametricConvergenceCert::BauerMuirContraction { n0: anc_n0, .. }
+        | ParametricConvergenceCert::SeidelSternInverseSquare { n0: anc_n0, .. } = anchor_conv
+    {
+        let min_n_for_anchor = (*anc_n0 - shift + stride - 1).div_euclid(stride);
+        let tail_inv = start_n.max(min_n_for_anchor);
+        if u11.is_positive_from(tail_inv, &target.p_min)
+            && u01.neg().is_nonneg_from(tail_inv, &target.p_min)
+        {
+            return Ok(());
+        }
+        if u11.neg().is_positive_from(tail_inv, &target.p_min)
+            && u01.is_nonneg_from(tail_inv, &target.p_min)
+        {
+            return Ok(());
+        }
+    }
+
     if !u00.is_nonzero_from(start_n, &target.p_min) {
         return Err(CmfPcfVerifyError::InvalidParametricCoboundary(
             "non-diagonal coboundary requires U[0][0](n+1, p) != 0 on the tail".to_string(),
@@ -1248,7 +1279,8 @@ fn verify_left_coboundary_limit_preserved(
             }
         }
         ParametricConvergenceCert::PositiveRatioBound { n0, .. }
-        | ParametricConvergenceCert::BauerMuirContraction { n0, .. } => {
+        | ParametricConvergenceCert::BauerMuirContraction { n0, .. }
+        | ParametricConvergenceCert::SeidelSternInverseSquare { n0, .. } => {
             let tail = start_n.max(*n0);
             if signed_u01.is_nonneg_from(tail, &target.p_min) {
                 Ok(())
@@ -1280,6 +1312,7 @@ fn verify_mobius_pole_free(
         anchor_conv,
         ParametricConvergenceCert::PositiveRatioBound { .. }
             | ParametricConvergenceCert::BauerMuirContraction { .. }
+            | ParametricConvergenceCert::SeidelSternInverseSquare { .. }
     ) {
         let a1 = anchor.eval_a_biv(1)?;
         let b1 = anchor.eval_b_biv(1)?;
@@ -1512,7 +1545,8 @@ pub fn verify_coboundary_parametric_pcf(
     let conv_n0 = match &cert.target_convergence {
         ParametricConvergenceCert::WorpitzkyPringsheim { n0, .. }
         | ParametricConvergenceCert::PositiveRatioBound { n0, .. }
-        | ParametricConvergenceCert::BauerMuirContraction { n0, .. } => *n0 as usize,
+        | ParametricConvergenceCert::BauerMuirContraction { n0, .. }
+        | ParametricConvergenceCert::SeidelSternInverseSquare { n0, .. } => *n0 as usize,
     };
     let prefix_end = cert.n0.max(conv_n0);
     verify_parametric_prefix_denominators(&cert.target, prefix_end)?;
@@ -1527,9 +1561,13 @@ pub fn verify_coboundary_parametric_pcf(
     verify_left_coboundary_limit_preserved(
         &cert.target,
         &cert.target_convergence,
+        cert.anchor_cert.convergence(),
+        &mobius,
         cert.rate_cert.as_ref(),
         &u_next,
         n0_i,
+        stride_i,
+        cert.shift,
     )?;
 
     // Check if U is unimodular over Q(n, p) (det(U) == +/- u_denom^2) and non-Bauer-Muir.

@@ -57,7 +57,10 @@ impl SdpBackend for Clarabel {
             crate::diagnostics::record(|e| e.numerical_failure += 1);
             return None;
         };
-        solver.solve();
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| solver.solve())).is_err() {
+            crate::diagnostics::record(|e| e.numerical_failure += 1);
+            return None;
+        }
         if !matches!(
             solver.solution.status,
             SolverStatus::Solved | SolverStatus::AlmostSolved

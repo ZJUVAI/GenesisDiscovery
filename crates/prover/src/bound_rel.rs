@@ -1120,6 +1120,108 @@ fn attainment_grid(p: &Problem) -> Option<BTreeMap<String, BigRational>> {
     None
 }
 
+/// Generate near-boundary 1-var and 2-var degenerate limit seeds (`c -> 0`, `a = b, c -> 0`,
+/// `a + b = 1, c -> 0`) and evaluate `problem.goal.lhs` at feasible limit points so `solve_bound`
+/// discovers unattained sharp boundary extrema (e.g., `ineqmath_train_44` at `a + b = 1, c -> 0`).
+fn degenerate_boundary_limit_values(problem: &Problem) -> Vec<f64> {
+    let n = problem.variables.len();
+    if !(2..=6).contains(&n) {
+        return Vec::new();
+    }
+    let eps = 1e-8f64;
+    let mut pts: Vec<Vec<f64>> = Vec::new();
+
+    // 1-var corner limits: `x_i = s`, others `= eps`.
+    let rem_1 = ((n - 1) as f64) * eps;
+    for i in 0..n {
+        for s in [1.0 - rem_1, 1.0, 2.0, 3.0, n as f64] {
+            if s > 0.0 {
+                let mut v = vec![eps; n];
+                v[i] = s;
+                pts.push(v);
+            }
+        }
+    }
+
+    // 2-var pair-equal edge limits: `x_i = x_j = s`, others `= eps`.
+    // Include exact surface-projected `s = sqrt(k + eps^2) - eps` for `ab + bc + ca = k` (`k in {1, 3}`).
+    let rem_2 = ((n - 2) as f64) * eps;
+    let pair_scales = [
+        0.5 * (1.0 - rem_2),
+        (1.0 + eps * eps).sqrt() - eps,
+        (3.0 + eps * eps).sqrt() - eps,
+        1.0,
+        1.5 - 0.5 * rem_2,
+        std::f64::consts::FRAC_1_SQRT_2,
+        1.5_f64.sqrt(),
+        0.5 * (n as f64 - rem_2),
+    ];
+    for i in 0..n {
+        for j in (i + 1)..n {
+            for &s in &pair_scales {
+                if s > 0.0 {
+                    let mut v = vec![eps; n];
+                    v[i] = s;
+                    v[j] = s;
+                    pts.push(v);
+                }
+            }
+        }
+    }
+
+    // Asymmetric 2-var edge limits (`a + b = 1, c -> 0` and `(1, 2, eps)` for `n <= 4`).
+    if n <= 4 {
+        for i in 0..n {
+            for j in 0..n {
+                if i == j {
+                    continue;
+                }
+                for t in [0.25, 1.0 / 3.0, 0.75, 0.8] {
+                    let s2 = 1.0 - t - rem_2;
+                    if s2 > 0.0 {
+                        let mut v = vec![eps; n];
+                        v[i] = t;
+                        v[j] = s2;
+                        pts.push(v);
+                    }
+                }
+                let mut v12 = vec![eps; n];
+                v12[i] = 1.0;
+                v12[j] = 2.0;
+                pts.push(v12);
+            }
+        }
+    }
+
+    let mut out: Vec<f64> = Vec::new();
+    for raw in pts {
+        let env: BTreeMap<String, f64> = problem.variables.iter().cloned().zip(raw).collect();
+        let feasible = problem.assumptions.iter().all(|a| {
+            let (Some(lv), Some(rv)) = (a.lhs.eval_f64(&env), a.rhs.eval_f64(&env)) else {
+                return false;
+            };
+            if !lv.is_finite() || !rv.is_finite() {
+                return false;
+            }
+            match a.op {
+                RelOp::Eq => (lv - rv).abs() < 1e-10 * (1.0 + lv.abs() + rv.abs()),
+                RelOp::Ge => lv >= rv - 1e-10,
+                RelOp::Gt => lv > rv,
+                RelOp::Le => lv <= rv + 1e-10,
+                RelOp::Lt => lv < rv,
+                RelOp::Ne => (lv - rv).abs() > 1e-10,
+            }
+        });
+        if feasible
+            && let Some(val) = problem.goal.lhs.eval_f64(&env)
+            && val.is_finite()
+        {
+            out.push(val);
+        }
+    }
+    out
+}
+
 /// Solve a `bound` discovery problem where `goal` has unknown symbol `C` on the RHS
 /// (e.g., `a/(b+c) + b/(c+a) + c/(a+b) >= C`).
 pub fn solve_bound(
@@ -1247,8 +1349,29 @@ pub fn solve_bound(
         }
     }
 
-    // Also run multi-start numerical optimizer once to discover tight rational or algebraic irrational constants!
-    let num_opt = numerical_opt_bound(problem, is_ge);
+    // Also run multi-start numerical optimizer + 1-var/2-var degenerate boundary limit seeds
+    // (`c -> 0`, `a = b, c -> 0`, `a + b = 1, c -> 0`) to discover tight rational or algebraic constants!
+    let mut num_opt = numerical_opt_bound(problem, is_ge);
+    for bval in degenerate_boundary_limit_values(problem) {
+        let snapped = snap_algebraic_constants(bval);
+        if !snapped.is_empty() {
+            num_opt = Some(match num_opt {
+                None => bval,
+                Some(prev) => {
+                    if is_ge {
+                        prev.min(bval)
+                    } else {
+                        prev.max(bval)
+                    }
+                }
+            });
+            for expr_c in snapped {
+                if let Some(cf) = expr_c.eval_f64(&BTreeMap::new()) {
+                    push_candidate(&mut candidates, expr_c, cf, None);
+                }
+            }
+        }
+    }
     if let Some(opt_v) = num_opt {
         for expr_c in snap_algebraic_constants(opt_v) {
             if let Some(cf) = expr_c.eval_f64(&BTreeMap::new()) {
@@ -1477,7 +1600,24 @@ pub fn propose_bound_candidates(problem: &Problem) -> Vec<String> {
         }
     }
 
-    let num_opt = numerical_opt_bound(problem, is_ge);
+    let mut num_opt = numerical_opt_bound(problem, is_ge);
+    for bval in degenerate_boundary_limit_values(problem) {
+        num_opt = Some(match num_opt {
+            None => bval,
+            Some(prev) => {
+                if is_ge {
+                    prev.min(bval)
+                } else {
+                    prev.max(bval)
+                }
+            }
+        });
+        for expr_c in snap_algebraic_constants(bval) {
+            if let Some(cf) = expr_c.eval_f64(&BTreeMap::new()) {
+                push_cand(&mut candidates, expr_c, cf, false);
+            }
+        }
+    }
     if let Some(opt_v) = num_opt {
         for expr_c in snap_algebraic_constants(opt_v) {
             if let Some(cf) = expr_c.eval_f64(&BTreeMap::new()) {
@@ -1533,7 +1673,7 @@ fn has_near_equality_point(problem: &Problem) -> bool {
     // Check `min (lhs - rhs)` when `lhs >= rhs` is proved, or `max (lhs - rhs)` when `lhs <= rhs` is proved.
     let is_ge = matches!(problem.goal.op, RelOp::Ge | RelOp::Gt);
     if let Some(opt_diff) = numerical_opt_bound_with_min(&diff_prob, is_ge, 1e-4)
-        && opt_diff.abs() < 1e-5
+        && opt_diff.abs() < 1e-6
     {
         return true;
     }
@@ -1655,9 +1795,11 @@ pub fn solve_relation(
             checked_proof(strategy, &ge_prob, config)?
         };
         let gt_prob = make_prob(RelOp::Gt);
-        if let Some(gt_cert) =
-            crate::rad_lower::prove_strict_2var_sqrt_amgm(&gt_prob, expr::PolyLimits::default())
-            && verify::verify_proof(&gt_prob, &gt_cert, expr::PolyLimits::default()).is_ok()
+        let lim = expr::PolyLimits::default();
+        if let Some(gt_cert) = crate::rad_lower::prove_strict_2var_sqrt_amgm(&gt_prob, lim)
+            .or_else(|| crate::rad_env::prove_via_radical_squaring(&gt_prob, lim))
+            .or_else(|| crate::rad_env::prove_via_cyclic_radical_term_envelope(&gt_prob, lim))
+            && verify::verify_proof(&gt_prob, &gt_cert, lim).is_ok()
         {
             return Some(RelationOutcome {
                 relation: Some(">".to_string()),
@@ -1672,7 +1814,26 @@ pub fn solve_relation(
                 let _sg = crate::search::DeadlineGuard::enter_duration(
                     std::time::Duration::from_millis(strict_ms),
                 );
-                checked_proof(strategy, &gt_prob, config)
+                crate::subst::prove_via_geom_mean_ratio_param(&gt_prob, strategy, config, lim)
+                    .or_else(|| {
+                        crate::subst::prove_via_sqrt_var_subst(&gt_prob, strategy, config, lim)
+                    })
+                    .or_else(|| {
+                        crate::subst::prove_via_prod_one_param(
+                            &gt_prob,
+                            config.max_multiplier_degree,
+                            config.max_sos_degree,
+                            config.max_sos_vars,
+                            lim,
+                        )
+                    })
+                    .or_else(|| {
+                        crate::constraint_homog::prove_via_expr_eq_homog(
+                            &gt_prob, strategy, config, lim,
+                        )
+                    })
+                    .filter(|c| verify::verify_proof(&gt_prob, c, lim).is_ok())
+                    .or_else(|| checked_proof(strategy, &gt_prob, config))
             };
             if let Some(gt_cert) = gt_opt {
                 return Some(RelationOutcome {
@@ -1704,9 +1865,11 @@ pub fn solve_relation(
             checked_proof(strategy, &le_prob, config)?
         };
         let lt_prob = make_prob(RelOp::Lt);
-        if let Some(lt_cert) =
-            crate::rad_lower::prove_strict_2var_sqrt_amgm(&lt_prob, expr::PolyLimits::default())
-            && verify::verify_proof(&lt_prob, &lt_cert, expr::PolyLimits::default()).is_ok()
+        let lim = expr::PolyLimits::default();
+        if let Some(lt_cert) = crate::rad_lower::prove_strict_2var_sqrt_amgm(&lt_prob, lim)
+            .or_else(|| crate::rad_env::prove_via_radical_squaring(&lt_prob, lim))
+            .or_else(|| crate::rad_env::prove_via_cyclic_radical_term_envelope(&lt_prob, lim))
+            && verify::verify_proof(&lt_prob, &lt_cert, lim).is_ok()
         {
             return Some(RelationOutcome {
                 relation: Some("<".to_string()),
@@ -1721,7 +1884,26 @@ pub fn solve_relation(
                 let _sg = crate::search::DeadlineGuard::enter_duration(
                     std::time::Duration::from_millis(strict_ms),
                 );
-                checked_proof(strategy, &lt_prob, config)
+                crate::subst::prove_via_geom_mean_ratio_param(&lt_prob, strategy, config, lim)
+                    .or_else(|| {
+                        crate::subst::prove_via_sqrt_var_subst(&lt_prob, strategy, config, lim)
+                    })
+                    .or_else(|| {
+                        crate::subst::prove_via_prod_one_param(
+                            &lt_prob,
+                            config.max_multiplier_degree,
+                            config.max_sos_degree,
+                            config.max_sos_vars,
+                            lim,
+                        )
+                    })
+                    .or_else(|| {
+                        crate::constraint_homog::prove_via_expr_eq_homog(
+                            &lt_prob, strategy, config, lim,
+                        )
+                    })
+                    .filter(|c| verify::verify_proof(&lt_prob, c, lim).is_ok())
+                    .or_else(|| checked_proof(strategy, &lt_prob, config))
             };
             if let Some(lt_cert) = lt_opt {
                 return Some(RelationOutcome {
@@ -1919,6 +2101,18 @@ pub fn prove_via_box_affine_reduction(
         .cloned()
         .collect();
     if affine_vars.is_empty() || affine_vars.len() > 3 {
+        if boxes.len() == problem.variables.len() && (2..=3).contains(&problem.variables.len()) {
+            return prove_via_mobius_bernstein_box(
+                problem,
+                &boxes,
+                &target,
+                &raw_target,
+                stripped_pos,
+                is_strict,
+                builder,
+                limits,
+            );
+        }
         return None;
     }
 
@@ -2079,6 +2273,491 @@ pub fn prove_via_box_affine_reduction(
     let cert = builder.finish(concl);
     if verify_proof(problem, &cert, limits).is_ok() {
         return Some(cert);
+    }
+    None
+}
+
+/// Pure-L0 Multivariate Bernstein / Möbius Box Reduction for nonlinear box-bounded inequalities
+/// (`L_i <= v_i <= U_i` for all `i`, e.g., Ky Fan `0 < a, b, c <= 1/2`):
+/// Transforms `target(v)` via `v_i = (L_i * u_i + U_i) / (1 + u_i)` (`u_i >= 0`), giving the exact
+/// Bernstein identity `(prod (U_i - L_i)^{d_i}) * target(v) == sum c_m * prod (U_i - v_i)^{e_i} * (v_i - L_i)^{d_i - e_i}`.
+/// When all Bernstein coefficients `c_m >= 0`, certifies directly in pure L0 (zero SDP); otherwise
+/// solves `Q(u) >= 0` on `u_i >= 0` via Buffalo Way / SOS and homogenizes back onto `(U_i - v_i, v_i - L_i)`.
+#[allow(clippy::too_many_arguments)]
+fn prove_via_mobius_bernstein_box(
+    problem: &Problem,
+    boxes: &BTreeMap<String, (BigRational, usize, BigRational, usize)>,
+    target: &Poly,
+    raw_target: &Poly,
+    stripped_pos: Option<usize>,
+    is_strict: bool,
+    mut builder: CertBuilder,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    if is_strict || target.is_zero() || target.degree() > 10 {
+        return None;
+    }
+    let vars = &problem.variables;
+    let n = vars.len();
+    let d_vec: Vec<u32> = vars.iter().map(|v| max_var_degree(target, v)).collect();
+    if d_vec.iter().all(|&d| d == 0) || d_vec.iter().sum::<u32>() > 10 {
+        return None;
+    }
+    let u_vars: Vec<String> = (0..n).map(|i| format!("__bu{i}")).collect();
+
+    // Compute `Q(u) = prod_i (1 + u_i)^{d_i} * target((L_i * u_i + U_i) / (1 + u_i))`.
+    let mut q_poly = Poly::zero();
+    for (m, c) in target.terms() {
+        let mut term = Poly::constant(c.clone());
+        for i in 0..n {
+            let (lo, _, hi, _) = boxes.get(&vars[i])?;
+            let ei = m.powers().get(&vars[i]).copied().unwrap_or(0);
+            let di = d_vec[i];
+            if ei > 0 {
+                let lin = Poly::var(&u_vars[i])
+                    .scale(lo)
+                    .add(&Poly::constant(hi.clone()), limits)
+                    .ok()?;
+                term = term.mul(&lin.pow(ei, limits).ok()?, limits).ok()?;
+            }
+            if di > ei {
+                let one_plus_u = Poly::var(&u_vars[i]).add(&Poly::one(), limits).ok()?;
+                term = term
+                    .mul(&one_plus_u.pow(di - ei, limits).ok()?, limits)
+                    .ok()?;
+            }
+        }
+        q_poly = q_poly.add(&term, limits).ok()?;
+    }
+    if q_poly.is_zero() {
+        return None;
+    }
+
+    // Scale factor `S = prod_i (U_i - L_i)^{d_i} > 0`.
+    let mut scale_s = BigRational::one();
+    for i in 0..n {
+        let (lo, _, hi, _) = boxes.get(&vars[i])?;
+        let diff = hi - lo;
+        if !diff.is_positive() {
+            return None;
+        }
+        for _ in 0..d_vec[i] {
+            scale_s = &scale_s * &diff;
+        }
+    }
+
+    // Precompute L0 steps for `(v_i - L_i) >= 0` and `(U_i - v_i) >= 0`.
+    let mut lo_steps: Vec<usize> = Vec::with_capacity(n);
+    let mut hi_steps: Vec<usize> = Vec::with_capacity(n);
+    for v in vars {
+        let (_, lo_idx, _, hi_idx) = boxes.get(v)?;
+        lo_steps.push(builder.push_step(L0Rule::Assume(*lo_idx)));
+        hi_steps.push(builder.push_step(L0Rule::Assume(*hi_idx)));
+    }
+
+    // Fast Path 1: All Bernstein coefficients nonnegative -> direct pure-L0 sum of products (0 SDP)!
+    if q_poly.terms().values().all(|c| !c.is_negative()) {
+        let mut sum_step: Option<usize> = None;
+        for (m, c) in q_poly.terms() {
+            if c.is_zero() {
+                continue;
+            }
+            let mut t_step = builder.push_step(L0Rule::ConstPos(c.clone()));
+            for i in 0..n {
+                let ei = m.powers().get(&u_vars[i]).copied().unwrap_or(0);
+                let di = d_vec[i];
+                for _ in 0..ei {
+                    t_step = builder.push_step(L0Rule::MulNonNeg(t_step, hi_steps[i]));
+                }
+                for _ in 0..(di - ei) {
+                    t_step = builder.push_step(L0Rule::MulNonNeg(t_step, lo_steps[i]));
+                }
+            }
+            sum_step = Some(match sum_step {
+                None => t_step,
+                Some(prev) => builder.push_step(L0Rule::AddNonNeg(prev, t_step)),
+            });
+        }
+        let s_raw = sum_step?;
+        let inv_s = builder.push_step(L0Rule::ConstPos(scale_s.recip()));
+        let scaled = builder.push_step(L0Rule::MulNonNeg(inv_s, s_raw));
+        let mut concl = builder.push_step(L0Rule::PolyIdentity {
+            target: target.to_expr(),
+            base: Some(scaled),
+            ideal_terms: vec![],
+        });
+        if let Some(pos_s) = stripped_pos {
+            let mul_s = builder.push_step(L0Rule::MulNonNeg(concl, pos_s));
+            concl = builder.push_step(L0Rule::PolyIdentity {
+                target: raw_target.to_expr(),
+                base: Some(mul_s),
+                ideal_terms: vec![],
+            });
+        }
+        let cert = builder.finish(concl);
+        if verify_proof(problem, &cert, limits).is_ok() {
+            return Some(cert);
+        }
+        return None;
+    }
+
+    // Path 2: Shift `v_i = U_i - sv_i` (`0 <= sv_i <= U_i - L_i`) and solve via Buffalo Way /
+    // Symmetry SOS / SOS on the positive orthant `sv_i >= 0, (U_i - L_i) - sv_i > 0`!
+    let is_plain = |c: &ProofCert| {
+        c.homogenization.is_none() && c.radical_lifts.is_empty() && c.case_split.is_none()
+    };
+    let mut shifted_vars = Vec::with_capacity(n);
+    let mut fwd_s = BTreeMap::new();
+    let mut inv_s = BTreeMap::new();
+    let mut s_assumps = Vec::with_capacity(2 * n);
+    for (i, v) in vars.iter().enumerate() {
+        let (lo, _, hi, _) = boxes.get(v)?;
+        let sv = format!("__bs{i}");
+        // `v = U - sv` (`0 <= sv < U - L`).
+        let diff = hi - lo;
+        fwd_s.insert(
+            v.clone(),
+            Expr::mk_sub(Expr::Num(hi.clone()), Expr::Var(sv.clone())),
+        );
+        inv_s.insert(
+            sv.clone(),
+            Expr::mk_sub(Expr::Num(hi.clone()), Expr::Var(v.clone())),
+        );
+        s_assumps.push(Relation {
+            lhs: Expr::Var(sv.clone()),
+            op: RelOp::Ge,
+            rhs: Expr::int(0),
+        });
+        s_assumps.push(Relation {
+            lhs: Expr::mk_sub(Expr::Num(diff), Expr::Var(sv.clone())),
+            op: RelOp::Gt,
+            rhs: Expr::int(0),
+        });
+        shifted_vars.push(sv);
+    }
+    let shifted_target = Poly::from_expr(&target.to_expr().substitute(&fwd_s), limits).ok()?;
+    let s_prob = Problem {
+        variables: shifted_vars,
+        assumptions: s_assumps,
+        goal: Relation {
+            lhs: shifted_target.to_expr(),
+            op: RelOp::Ge,
+            rhs: Expr::int(0),
+        },
+    };
+    let s_cert = crate::buffalo::prove_via_buffalo_way(&s_prob, false, limits)
+        .filter(is_plain)
+        .or_else(|| crate::sparse_sos::prove_via_symmetry_sos(&s_prob, limits).filter(is_plain))
+        .or_else(|| {
+            crate::sos::prove_inequality_sos_no_homog(&s_prob, 2, 8, n.max(3), limits)
+                .filter(is_plain)
+        })?;
+    let mut remap: Vec<usize> = Vec::with_capacity(s_cert.steps.len());
+    for rule in &s_cert.steps {
+        let mapped = match rule {
+            L0Rule::Assume(j) => {
+                let var_i = j / 2;
+                if j % 2 == 0 {
+                    hi_steps[var_i]
+                } else {
+                    lo_steps[var_i]
+                }
+            }
+            other => {
+                let r = crate::subst::map_rule_exprs_pub(other, &inv_s, &remap)?;
+                builder.push_step(r)
+            }
+        };
+        remap.push(mapped);
+    }
+    let mut concl = *remap.get(s_cert.conclusion)?;
+    concl = builder.push_step(L0Rule::PolyIdentity {
+        target: target.to_expr(),
+        base: Some(concl),
+        ideal_terms: vec![],
+    });
+    if let Some(pos_s) = stripped_pos {
+        let mul_s = builder.push_step(L0Rule::MulNonNeg(concl, pos_s));
+        concl = builder.push_step(L0Rule::PolyIdentity {
+            target: raw_target.to_expr(),
+            base: Some(mul_s),
+            ideal_terms: vec![],
+        });
+    }
+    let cert = builder.finish(concl);
+    if verify_proof(problem, &cert, limits).is_ok() {
+        return Some(cert);
+    }
+    None
+}
+
+/// Pure-L0 Weighted Cauchy-Schwarz Lagrange SOS (`n <= 16`) & Nonnegative-Slack Even-Power AM-GM:
+/// 1. Weighted Cauchy-Schwarz: `(sum c_k a_k b_k)^2 <= (sum c_k a_k^2) * (sum c_k b_k^2)`
+///    via exact Lagrange SOS `sum_{i<j} c_i*c_j * (a_i*b_j - a_j*b_i)^2 >= 0` (e.g. `res_trace_cs_sym_3x3`).
+/// 2. Nonnegative-Slack Even-Power AM-GM: `(sum_{i in I} a_i v_i^2 + sum_{j in J} b_j w_j^2)^k >= k^k * prod (a_i v_i^2)`
+///    for `|I| in 2..=4` (e.g. `res_trace_det_psd_3x3`).
+pub fn prove_via_weighted_cs_or_slack_amgm_l0(
+    problem: &Problem,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    if crate::search::deadline_exceeded() || !matches!(problem.goal.op, RelOp::Ge | RelOp::Le) {
+        return None;
+    }
+    if problem.goal.lhs.has_radicals()
+        || problem.goal.rhs.has_radicals()
+        || problem.goal.lhs.has_transcendental()
+        || problem.goal.rhs.has_transcendental()
+        || !problem.goal.lhs.denominators().is_empty()
+        || !problem.goal.rhs.denominators().is_empty()
+    {
+        return None;
+    }
+    let (ge_side, le_side) = match problem.goal.op {
+        RelOp::Ge => (&problem.goal.lhs, &problem.goal.rhs),
+        RelOp::Le => (&problem.goal.rhs, &problem.goal.lhs),
+        _ => return None,
+    };
+
+    // Pattern 1: Weighted Cauchy-Schwarz `(sum c_k a_k^2)*(sum c_k b_k^2) >= (sum c_k a_k b_k)^2`.
+    if let (Expr::Mul(s1, s2), Expr::Pow(inner, exp)) = (ge_side, le_side)
+        && matches!(exp.as_ref(), Expr::Num(r) if *r == BigRational::from_integer(BigInt::from(2)))
+        && let (Ok(p1), Ok(p2), Ok(p_in)) = (
+            Poly::from_expr(s1, limits),
+            Poly::from_expr(s2, limits),
+            Poly::from_expr(inner, limits),
+        )
+        && p1.degree() == 2
+        && p2.degree() == 2
+        && p_in.degree() == 2
+        && (2..=16).contains(&p_in.num_terms())
+        && p1.num_terms() == p_in.num_terms()
+        && p2.num_terms() == p_in.num_terms()
+    {
+        // Extract `(c_k, a_k, b_k)` from `p_in`: each term is `c_k * a_k * b_k` where `a_k^2` is in `p1`
+        // with coefficient `c_k` (or `|c_k|`) and `b_k^2` is in `p2` with the same coefficient!
+        let mut triples: Vec<(BigRational, String, String)> = Vec::with_capacity(p_in.num_terms());
+        let mut ok = true;
+        for (m, c) in p_in.terms() {
+            let mut vars_m: Vec<(String, u32)> =
+                m.powers().iter().map(|(v, &e)| (v.clone(), e)).collect();
+            let (va, vb) = if vars_m.len() == 2 && vars_m[0].1 == 1 && vars_m[1].1 == 1 {
+                let v0 = vars_m.remove(0).0;
+                let v1 = vars_m.remove(0).0;
+                let m0 = expr::Monomial::from_powers([(v0.clone(), 2u32)].into_iter().collect());
+                let m1 = expr::Monomial::from_powers([(v1.clone(), 2u32)].into_iter().collect());
+                if p1.terms().contains_key(&m0) && p2.terms().contains_key(&m1) {
+                    (v0, v1)
+                } else if p1.terms().contains_key(&m1) && p2.terms().contains_key(&m0) {
+                    (v1, v0)
+                } else {
+                    ok = false;
+                    break;
+                }
+            } else {
+                ok = false;
+                break;
+            };
+            let w = c.abs();
+            let ma = expr::Monomial::from_powers([(va.clone(), 2u32)].into_iter().collect());
+            let mb = expr::Monomial::from_powers([(vb.clone(), 2u32)].into_iter().collect());
+            if p1.terms().get(&ma) != Some(&w) || p2.terms().get(&mb) != Some(&w) {
+                ok = false;
+                break;
+            }
+            // Account for sign of `c`: `c_k * a_k * b_k` -> keep sign on `a_k` via `(sign*a_k)`.
+            if !c.is_positive() {
+                ok = false;
+                break;
+            }
+            triples.push((w, va, vb));
+        }
+        if ok && triples.len() >= 2 {
+            let mut builder = CertBuilder::new(limits);
+            builder.seed_assumptions(problem);
+            let mut sum_step: Option<usize> = None;
+            for i in 0..triples.len() {
+                for j in (i + 1)..triples.len() {
+                    let (wi, ai, bi) = &triples[i];
+                    let (wj, aj, bj) = &triples[j];
+                    let w_ij = wi * wj;
+                    let diff_e = Expr::mk_sub(
+                        Expr::mk_mul(Expr::Var(ai.clone()), Expr::Var(bj.clone())),
+                        Expr::mk_mul(Expr::Var(aj.clone()), Expr::Var(bi.clone())),
+                    );
+                    let sq_s = builder.push_step(L0Rule::SquareNonNeg(diff_e));
+                    let c_s = builder.push_step(L0Rule::ConstPos(w_ij));
+                    let t_s = builder.push_step(L0Rule::MulNonNeg(c_s, sq_s));
+                    sum_step = Some(match sum_step {
+                        None => t_s,
+                        Some(prev) => builder.push_step(L0Rule::AddNonNeg(prev, t_s)),
+                    });
+                }
+            }
+            if let Some(s_step) = sum_step {
+                let raw_diff = Poly::from_expr(ge_side, limits)
+                    .ok()?
+                    .sub(&Poly::from_expr(le_side, limits).ok()?, limits)
+                    .ok()?;
+                let concl = builder.push_step(L0Rule::PolyIdentity {
+                    target: raw_diff.to_expr(),
+                    base: Some(s_step),
+                    ideal_terms: vec![],
+                });
+                let cert = builder.finish(concl);
+                if verify_proof(problem, &cert, limits).is_ok() {
+                    return Some(cert);
+                }
+            }
+        }
+    }
+
+    // Pattern 2: Nonnegative-Slack Even-Power AM-GM
+    // `(sum_{i in I} a_i v_i^2 + sum_{j in J} b_j w_j^2)^k >= c * prod_{i in I} v_i^2` (`|I| = k in 2..=4`).
+    if let Expr::Pow(sum_base, exp) = ge_side
+        && let Expr::Num(er) = exp.as_ref()
+        && er.is_integer()
+        && let Some(k) = er.to_integer().to_u32()
+        && (2..=4).contains(&k)
+        && let (Ok(sb_p), Ok(le_p)) = (
+            Poly::from_expr(sum_base, limits),
+            Poly::from_expr(le_side, limits),
+        )
+        && le_p.num_terms() == 1
+        && sb_p.degree() == 2
+        && sb_p.num_terms() > (k as usize)
+        && sb_p.num_terms() <= 16
+    {
+        let (le_m, le_c) = le_p.terms().iter().next()?;
+        if le_c.is_positive()
+            && le_m.powers().len() == (k as usize)
+            && le_m.powers().values().all(|&e| e == 2)
+        {
+            let active_vars: std::collections::BTreeSet<String> =
+                le_m.powers().keys().cloned().collect();
+            let mut active_poly = Poly::zero();
+            let mut slack_terms: Vec<(BigRational, String)> = Vec::new();
+            let mut active_coeff_prod = BigRational::one();
+            let mut all_sq = true;
+            for (m, c) in sb_p.terms() {
+                if !c.is_positive() || m.powers().len() != 1 {
+                    all_sq = false;
+                    break;
+                }
+                let (v, &e) = m.powers().iter().next()?;
+                if e != 2 {
+                    all_sq = false;
+                    break;
+                }
+                if active_vars.contains(v) {
+                    active_coeff_prod = &active_coeff_prod * c;
+                    active_poly = active_poly
+                        .add(&Poly::var(v).pow(2, limits).ok()?.scale(c), limits)
+                        .ok()?;
+                } else {
+                    slack_terms.push((c.clone(), v.clone()));
+                }
+            }
+            let kk = BigRational::from_integer(BigInt::from(k).pow(k));
+            let expected_c = &kk * &active_coeff_prod;
+            if all_sq && !slack_terms.is_empty() && le_c <= &expected_c {
+                // Build subproblem on the `k` active variables only: `active_poly^k >= le_p`!
+                let sub_vars: Vec<String> = active_vars.into_iter().collect();
+                let sub_prob = Problem {
+                    variables: sub_vars,
+                    assumptions: vec![],
+                    goal: Relation {
+                        lhs: Expr::mk_pow(active_poly.to_expr(), Expr::int(k as i64)),
+                        op: RelOp::Ge,
+                        rhs: le_p.to_expr(),
+                    },
+                };
+                let sub_cert = crate::sos::prove_inequality_sos_no_homog(
+                    &sub_prob,
+                    0,
+                    2 * k,
+                    (k as usize).max(3),
+                    limits,
+                )?;
+                if sub_cert.case_split.is_none()
+                    && sub_cert.homogenization.is_none()
+                    && sub_cert.radical_lifts.is_empty()
+                {
+                    let mut builder = CertBuilder::new(limits);
+                    builder.seed_assumptions(problem);
+                    // Splice `sub_cert` (no `Assume` steps since `sub_prob.assumptions` is empty!).
+                    let mut ok_splice = true;
+                    let off = builder.steps.len();
+                    for r in &sub_cert.steps {
+                        if matches!(r, L0Rule::Assume(_)) {
+                            ok_splice = false;
+                            break;
+                        }
+                        builder.push_step(shift_rule(r, off));
+                    }
+                    if ok_splice {
+                        let base_amgm = sub_cert.conclusion + off;
+                        // Build `S_active >= 0` and `S_slack >= 0`.
+                        let mut a_nn: Option<usize> = None;
+                        for (m, c) in active_poly.terms() {
+                            let v = m.powers().keys().next()?;
+                            let sq = builder.push_step(L0Rule::SquareNonNeg(Expr::Var(v.clone())));
+                            let cs = builder.push_step(L0Rule::ConstPos(c.clone()));
+                            let ts = builder.push_step(L0Rule::MulNonNeg(cs, sq));
+                            a_nn = Some(match a_nn {
+                                None => ts,
+                                Some(prev) => builder.push_step(L0Rule::AddNonNeg(prev, ts)),
+                            });
+                        }
+                        let a_step = builder.push_step(L0Rule::PolyIdentity {
+                            target: active_poly.to_expr(),
+                            base: a_nn,
+                            ideal_terms: vec![],
+                        });
+                        let mut s_nn: Option<usize> = None;
+                        for (c, v) in &slack_terms {
+                            let sq = builder.push_step(L0Rule::SquareNonNeg(Expr::Var(v.clone())));
+                            let cs = builder.push_step(L0Rule::ConstPos(c.clone()));
+                            let ts = builder.push_step(L0Rule::MulNonNeg(cs, sq));
+                            s_nn = Some(match s_nn {
+                                None => ts,
+                                Some(prev) => builder.push_step(L0Rule::AddNonNeg(prev, ts)),
+                            });
+                        }
+                        let s_step = s_nn?;
+                        // `(A + S)^k - A^k = sum_{j=1}^k C(k, j) * A^{k-j} * S^j >= 0`.
+                        let mut binom_sum: Option<usize> = None;
+                        let mut binom = 1i64;
+                        for j in 1..=k {
+                            binom = binom * ((k - j + 1) as i64) / (j as i64);
+                            let mut term = builder.push_step(L0Rule::ConstPos(
+                                BigRational::from_integer(BigInt::from(binom)),
+                            ));
+                            for _ in 0..(k - j) {
+                                term = builder.push_step(L0Rule::MulNonNeg(term, a_step));
+                            }
+                            for _ in 0..j {
+                                term = builder.push_step(L0Rule::MulNonNeg(term, s_step));
+                            }
+                            binom_sum = Some(match binom_sum {
+                                None => term,
+                                Some(prev) => builder.push_step(L0Rule::AddNonNeg(prev, term)),
+                            });
+                        }
+                        let diff_step = builder.push_step(L0Rule::AddNonNeg(base_amgm, binom_sum?));
+                        let target_p = sb_p.pow(k, limits).ok()?.sub(&le_p, limits).ok()?;
+                        let concl = builder.push_step(L0Rule::PolyIdentity {
+                            target: target_p.to_expr(),
+                            base: Some(diff_step),
+                            ideal_terms: vec![],
+                        });
+                        let cert = builder.finish(concl);
+                        if verify_proof(problem, &cert, limits).is_ok() {
+                            return Some(cert);
+                        }
+                    }
+                }
+            }
+        }
     }
     None
 }

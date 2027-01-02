@@ -155,6 +155,58 @@ pub(super) fn build_weight_blocks(
         .iter()
         .filter(|(p, _)| p.degree() == 1 && p.num_terms() == 1)
         .collect();
+    // Triple products `g_i * g_j * g_k >= 0` for 2-var bounded simplex/box domains (e.g. `x>=0, y>=0, 1-x-y>=0`)
+    // and 3-generator linear cones (`base_nonneg.len() == 3`, all deg 1, when not covered by `single_var_nonneg`).
+    if (all_vars.len() == 2 && (3..=4).contains(&base_nonneg.len()))
+        || (base_nonneg.len() == 3 && single_var_nonneg.len() < 3)
+    {
+        for i in 0..base_nonneg.len() {
+            for j in (i + 1)..base_nonneg.len() {
+                for k in (j + 1)..base_nonneg.len() {
+                    let Ok(p01) = base_nonneg[i].0.mul(&base_nonneg[j].0, limits) else {
+                        continue;
+                    };
+                    let Ok(p012) = p01.mul(&base_nonneg[k].0, limits) else {
+                        continue;
+                    };
+                    let gd = p012.degree();
+                    if gd > sos_deg {
+                        continue;
+                    }
+                    let rem = sos_deg - gd;
+                    if is_homog && !rem.is_multiple_of(2) {
+                        continue;
+                    }
+                    let half = rem / 2;
+                    let min_d = if is_homog { half } else { 0 };
+                    let basis = gen_monomials(all_vars, min_d, half);
+                    if !basis.is_empty() {
+                        let s01 = base_step_len + local_steps.len();
+                        let strict_01 = base_strict.contains(&base_nonneg[i].1)
+                            && base_strict.contains(&base_nonneg[j].1);
+                        if strict_01 {
+                            local_steps.push(L0Rule::MulPos(base_nonneg[i].1, base_nonneg[j].1));
+                            strict_set.insert(s01);
+                        } else {
+                            local_steps.push(L0Rule::MulNonNeg(base_nonneg[i].1, base_nonneg[j].1));
+                        }
+                        let s012 = base_step_len + local_steps.len();
+                        if strict_01 && base_strict.contains(&base_nonneg[k].1) {
+                            local_steps.push(L0Rule::MulPos(s01, base_nonneg[k].1));
+                            strict_set.insert(s012);
+                        } else {
+                            local_steps.push(L0Rule::MulNonNeg(s01, base_nonneg[k].1));
+                        }
+                        weights.push(WeightBlock {
+                            poly: p012,
+                            step_id: Some(s012),
+                            basis,
+                        });
+                    }
+                }
+            }
+        }
+    }
     if single_var_nonneg.len() == 3
         && let Ok(p01) = single_var_nonneg[0].0.mul(&single_var_nonneg[1].0, limits)
         && let Ok(p012) = p01.mul(&single_var_nonneg[2].0, limits)

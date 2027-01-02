@@ -63,13 +63,19 @@ mod facial;
 use facial::{eval_poly_at_const, solve_weighted_sos_facial};
 
 mod multipoint;
-use multipoint::{solve_weighted_sos_dynamic_facial, solve_weighted_sos_multipoint_facial};
+use multipoint::{
+    refine_poly_bases_via_rref, solve_weighted_sos_dynamic_facial,
+    solve_weighted_sos_irrational_facial, solve_weighted_sos_multipoint_facial,
+    solve_weighted_sos_rref_nullspace_facial,
+};
 
 mod certificate;
 pub(crate) use certificate::emit_sos_steps;
 
 mod search;
-pub(crate) use search::prove_domain_obligation;
+pub(crate) use search::{
+    guard_all_denominators_nested, prove_domain_obligation, try_prove_linear_farkas_in_builder,
+};
 pub use search::{
     prove_inequality_sos, prove_inequality_sos_no_homog, prove_via_conic_product_lp,
     prove_via_sparse_newton_sos,

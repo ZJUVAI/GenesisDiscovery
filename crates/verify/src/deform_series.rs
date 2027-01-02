@@ -30,11 +30,11 @@ use thiserror::Error;
 /// Maximum truncation order `M` or `N` in `Q[s, t] / (s^(M + 1), t^(N + 1))`.
 pub const MAX_SERIES_ORDER: usize = 4;
 /// Maximum number of `(n, k)` monomial terms in one [`NkBivPoly`].
-pub const MAX_POLY_TERMS: usize = 64;
+pub const MAX_POLY_TERMS: usize = 160;
 /// Maximum degree in `n` or `k` for one [`NkBivPoly`].
-pub const MAX_NK_DEGREE: usize = 12;
+pub const MAX_NK_DEGREE: usize = 18;
 /// Maximum grid degree allowed for cleared polynomial checks.
-pub const MAX_GRID_DEGREE: usize = 32;
+pub const MAX_GRID_DEGREE: usize = 56;
 /// Maximum rising-factorial factors in one [`DeformedHarmonicGoal`].
 pub const MAX_RISING_FACTORS: usize = 12;
 const MAX_CERT_BITS: u64 = 8192;
@@ -5297,6 +5297,103 @@ mod tests {
         assert!(matches!(
             verify_shift_deformed_two_index_sum(&trunc_bypass),
             Err(DeformSeriesError::InvalidTailMajorant(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_stage12_resource_caps_exactly() -> Result<(), Box<dyn std::error::Error>> {
+        // 1. NkBivPoly accepts deg = 18 and 160 terms; rejects deg = 19 and 161 terms.
+        let one = BivSeries::constant(1, 1, rat(1, 1))?;
+        let ok_deg = NkBivPoly {
+            max_s: 1,
+            max_t: 1,
+            terms: vec![NkTerm {
+                deg_n: MAX_NK_DEGREE,
+                deg_k: MAX_NK_DEGREE,
+                coeff: one.clone(),
+            }],
+        };
+        ok_deg.validate()?;
+
+        let bad_deg = NkBivPoly {
+            max_s: 1,
+            max_t: 1,
+            terms: vec![NkTerm {
+                deg_n: MAX_NK_DEGREE + 1,
+                deg_k: 0,
+                coeff: one.clone(),
+            }],
+        };
+        assert!(matches!(
+            bad_deg.validate(),
+            Err(DeformSeriesError::InvalidPoly(_))
+        ));
+
+        let mut terms_ok = Vec::with_capacity(MAX_POLY_TERMS);
+        for idx in 0..MAX_POLY_TERMS {
+            terms_ok.push(NkTerm {
+                deg_n: idx / (MAX_NK_DEGREE + 1),
+                deg_k: idx % (MAX_NK_DEGREE + 1),
+                coeff: one.clone(),
+            });
+        }
+        let ok_count = NkBivPoly {
+            max_s: 1,
+            max_t: 1,
+            terms: terms_ok.clone(),
+        };
+        ok_count.validate()?;
+
+        let mut terms_bad = terms_ok;
+        terms_bad.push(NkTerm {
+            deg_n: MAX_POLY_TERMS / (MAX_NK_DEGREE + 1),
+            deg_k: MAX_POLY_TERMS % (MAX_NK_DEGREE + 1),
+            coeff: one,
+        });
+        let bad_count = NkBivPoly {
+            max_s: 1,
+            max_t: 1,
+            terms: terms_bad,
+        };
+        assert!(matches!(
+            bad_count.validate(),
+            Err(DeformSeriesError::InvalidPoly(_))
+        ));
+
+        // 2. NtScalarPoly and TScalarPoly enforce the same MAX_NK_DEGREE = 18 / MAX_POLY_TERMS = 160 caps.
+        let mut nt_terms = Vec::with_capacity(MAX_POLY_TERMS);
+        for idx in 0..MAX_POLY_TERMS {
+            nt_terms.push(NtScalarTerm {
+                deg_n: idx / (MAX_NK_DEGREE + 1),
+                deg_t: idx % (MAX_NK_DEGREE + 1),
+                coeff: rat(1, 1),
+            });
+        }
+        NtScalarPoly {
+            terms: nt_terms.clone(),
+        }
+        .validate()?;
+        nt_terms.push(NtScalarTerm {
+            deg_n: MAX_NK_DEGREE + 1,
+            deg_t: 0,
+            coeff: rat(1, 1),
+        });
+        assert!(matches!(
+            NtScalarPoly { terms: nt_terms }.validate(),
+            Err(DeformSeriesError::InvalidPoly(_))
+        ));
+
+        let t_ok = TScalarPoly {
+            coeffs: vec![rat(1, 1); MAX_NK_DEGREE + 1],
+        };
+        t_ok.validate()?;
+        let t_bad = TScalarPoly {
+            coeffs: vec![rat(1, 1); MAX_NK_DEGREE + 2],
+        };
+        assert!(matches!(
+            t_bad.validate(),
+            Err(DeformSeriesError::InvalidPoly(_))
         ));
         Ok(())
     }

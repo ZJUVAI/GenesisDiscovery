@@ -180,8 +180,8 @@ pub(crate) fn schedule(
             .chain([&problem.goal])
             .any(|r| r.lhs.has_abs() || r.rhs.has_abs());
     if direct {
-        actions.push(Action::Named("prove_equality_cert"));
         actions.push(Action::Named("theories::prove_algebraic_equality"));
+        actions.push(Action::Named("prove_equality_cert"));
     }
     if !equality {
         if !minimal {
@@ -205,8 +205,8 @@ pub(crate) fn schedule(
         } else {
             actions.push(Action::Named(SPLIT_ABS.name));
             if equality {
-                actions.push(Action::Named("prove_equality_cert"));
                 actions.push(Action::Named("theories::prove_algebraic_equality"));
+                actions.push(Action::Named("prove_equality_cert"));
             }
         }
     }

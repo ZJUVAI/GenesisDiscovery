@@ -3,7 +3,7 @@
 //! 2. Vacuous-branch closure (`Gt(P)` + `Ge(-P)` => `Gt(0)` => `DivPosFactor` Ex Falso).
 //! 3. Fallback WLOG / sign splitting for 2-variable and 3-variable inequalities.
 
-use crate::sos::prove_inequality_sos;
+use crate::sos::prove_inequality_sos_no_homog;
 use crate::strategy::{ProverConfig, SolveOutcome, Strategy};
 use expr::{Expr, Poly, PolyLimits, RelOp, Relation};
 use num_bigint::BigInt;
@@ -12,6 +12,7 @@ use proof::CertBuilder;
 use verify::{CaseSplitCert, L0Rule, Problem, ProofCert, RadicalLift, verify_proof};
 
 const MAX_ABS_SPLIT_DEPTH: usize = 4;
+const MAX_LINEAR_ABS_SPLIT_DEPTH: usize = 6;
 
 fn problem_has_abs(problem: &Problem) -> bool {
     problem.goal.lhs.has_abs()
@@ -194,8 +195,9 @@ pub(crate) fn prove_vacuous_branch(problem: &Problem, limits: PolyLimits) -> Opt
     None
 }
 
-/// Automatically eliminate `abs(E)` by splitting on the innermost polynomial argument `E`
-/// (`E >= 0` vs `-E >= 0`), up to `MAX_ABS_SPLIT_DEPTH`.
+/// Automatically eliminate `abs(E)` by splitting on the innermost polynomial (or rational,
+/// at shallow depth) argument `E` (`E >= 0` vs `-E >= 0`), up to `MAX_ABS_SPLIT_DEPTH`
+/// (or `MAX_LINEAR_ABS_SPLIT_DEPTH = 6` when all `abs` arguments and the goal are purely linear).
 pub fn prove_via_abs_split(
     problem: &Problem,
     strategy: &dyn Strategy,
@@ -203,11 +205,11 @@ pub fn prove_via_abs_split(
     limits: PolyLimits,
     depth: usize,
 ) -> Option<ProofCert> {
-    if depth >= MAX_ABS_SPLIT_DEPTH || !problem_has_abs(problem) {
+    if !problem_has_abs(problem) {
         return None;
     }
 
-    // Collect innermost polynomial `abs(arg)` arguments from goal and assumptions.
+    // Collect innermost `abs(arg)` arguments from goal and assumptions.
     let mut args = problem.goal.lhs.abs_args();
     args.extend(problem.goal.rhs.abs_args());
     for a in &problem.assumptions {
@@ -215,12 +217,49 @@ pub fn prove_via_abs_split(
         args.extend(a.rhs.abs_args());
     }
 
-    let split_expr = args.into_iter().find(|arg| {
-        !arg.has_abs()
-            && !arg.has_transcendental()
-            && arg.denominators().is_empty()
-            && Poly::from_expr(arg, limits).is_ok()
-    })?;
+    let all_linear_abs = !args.is_empty()
+        && !problem.goal.lhs.has_radicals()
+        && !problem.goal.rhs.has_radicals()
+        && problem.goal.lhs.denominators().is_empty()
+        && problem.goal.rhs.denominators().is_empty()
+        && args.iter().all(|arg| {
+            !arg.has_abs()
+                && !arg.has_transcendental()
+                && arg.denominators().is_empty()
+                && Poly::from_expr(arg, limits)
+                    .map(|p| p.degree() <= 1)
+                    .unwrap_or(false)
+        });
+    let max_depth = if all_linear_abs {
+        MAX_LINEAR_ABS_SPLIT_DEPTH
+    } else {
+        MAX_ABS_SPLIT_DEPTH
+    };
+    if depth >= max_depth {
+        return None;
+    }
+
+    let split_expr = args
+        .iter()
+        .find(|arg| {
+            !arg.has_abs()
+                && !arg.has_transcendental()
+                && arg.denominators().is_empty()
+                && Poly::from_expr(arg, limits).is_ok()
+        })
+        .or_else(|| {
+            if depth < 2 {
+                args.iter().find(|arg| {
+                    !arg.has_abs()
+                        && !arg.has_transcendental()
+                        && !arg.has_radicals()
+                        && Poly::rational_from_expr(arg, limits).is_ok()
+                })
+            } else {
+                None
+            }
+        })?
+        .clone();
 
     let (nonneg_prob, nonpos_prob) = make_split_branches(problem, &split_expr);
 
@@ -229,6 +268,11 @@ pub fn prove_via_abs_split(
             prove_via_abs_split(branch, strategy, config, limits, depth + 1)
         } else if let Some(vac) = prove_vacuous_branch(branch, limits) {
             Some(vac)
+        } else if all_linear_abs
+            && let Some(c) =
+                prove_inequality_sos_no_homog(branch, 1, 2, branch.variables.len(), limits)
+        {
+            Some(c)
         } else if let SolveOutcome::Proved(cert) = strategy.solve(branch, config) {
             Some(cert)
         } else {
@@ -265,7 +309,7 @@ fn solve_leaf_sos(
     if let Some(vac) = prove_vacuous_branch(problem, limits) {
         return Some(vac);
     }
-    prove_inequality_sos(
+    prove_inequality_sos_no_homog(
         problem,
         config.max_multiplier_degree.min(2),
         config.max_sos_degree.min(6),
@@ -474,7 +518,7 @@ pub fn prove_via_pigeonhole_one(
                 }],
                 goal: problem.goal.clone(),
             };
-            if let Some(cert) = prove_inequality_sos(
+            if let Some(cert) = prove_inequality_sos_no_homog(
                 &p_min,
                 config.max_multiplier_degree,
                 config.max_sos_degree.max(6),
@@ -492,7 +536,7 @@ pub fn prove_via_pigeonhole_one(
                 op: RelOp::Ge,
                 rhs: Expr::int(0),
             });
-            let cert = prove_inequality_sos(
+            let cert = prove_inequality_sos_no_homog(
                 &p,
                 config.max_multiplier_degree,
                 config.max_sos_degree.max(6),

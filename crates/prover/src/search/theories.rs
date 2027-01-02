@@ -92,7 +92,9 @@ pub static THEORIES: &[ArithmeticTheory] = &[
         tactics: &[
             tactic!(rad_env::prove_via_radical_squaring, direct),
             tactic!(subst::prove_via_ravi_triangle_subst, recursive),
+            tactic!(subst::prove_via_sqrt_var_subst, recursive),
             tactic!(subst::prove_via_cuberoot_subst, recursive),
+            tactic!(subst::prove_via_geom_mean_ratio_param, recursive),
             tactic!(holder::prove_recip_radical_via_holder, recursive),
             tactic!(holder::prove_recip_cuberoot_via_holder, recursive),
             tactic!(holder::prove_recip_radical_upper_via_cauchy, recursive),
@@ -162,6 +164,19 @@ pub static THEORIES: &[ArithmeticTheory] = &[
     ArithmeticTheory {
         name: "sos",
         tactics: &[
+            tactic!(rad_env::prove_via_assumption_sqrt_lift, direct),
+            tactic!(constraint_homog::prove_via_linear_param_cauchy_l0, direct),
+            tactic!(
+                constraint_homog::prove_via_fast_highdeg_homog_or_elim,
+                recursive
+            ),
+            tactic!(constraint_homog::prove_via_4factor_holder_l0, direct),
+            tactic!(
+                crate::bound_rel::prove_via_weighted_cs_or_slack_amgm_l0,
+                direct
+            ),
+            tactic!(constraint_homog::prove_via_3factor_holder_l0, direct),
+            tactic!(constraint_homog::prove_via_even_power_sum_bound_l0, direct),
             tactic!(crate::bound_rel::prove_via_box_affine_reduction, configured),
             tactic!(sos::prove_via_conic_product_lp, direct),
             tactic!(sos::prove_via_sparse_newton_sos, direct),
@@ -175,11 +190,15 @@ pub static THEORIES: &[ArithmeticTheory] = &[
     ArithmeticTheory {
         name: "order_and_substitution",
         tactics: &[
+            tactic!(constraint_homog::prove_via_separable_tangent_l0, direct),
+            tactic!(constraint_homog::prove_via_factor_product_l0, recursive),
             tactic!(subst::prove_via_odd_orthant_split, degree),
             tactic!(buffalo::prove_via_buffalo_way, true),
             tactic!(casesplit::prove_via_pigeonhole_one, configured),
             tactic!(subst::prove_via_prod_one_recip, degree),
             tactic!(subst::prove_via_prod_one_param, degree),
+            tactic!(subst::prove_via_mobius_sum_one_param, recursive),
+            tactic!(subst::prove_via_single_var_elim, recursive),
             tactic!(casesplit::prove_via_wlog_split, configured),
             tactic!(crate::sign_search::prove_sign_tree, configured),
         ],
@@ -187,6 +206,14 @@ pub static THEORIES: &[ArithmeticTheory] = &[
     ArithmeticTheory {
         name: "composition",
         tactics: &[
+            tactic!(rad_env::prove_via_3sqrt_squaring, direct),
+            tactic!(rad_env::prove_via_2v2_sqrt_sum_diff, direct),
+            tactic!(
+                rad_env::prove_via_constraint_factored_sqrt_cauchy,
+                recursive
+            ),
+            tactic!(rad_env::prove_via_amgm_sqrt_linearize, recursive),
+            tactic!(rad_env::prove_via_cyclic_radical_term_envelope, direct),
             tactic!(rad_env::prove_via_rational_sqrt_envelope, recursive),
             tactic!(multistep::prove_multistep, recursive),
         ],
@@ -201,6 +228,7 @@ pub static THEORIES: &[ArithmeticTheory] = &[
             tactic!(constraint_homog::prove_via_ineq_homog, recursive),
             tactic!(constraint_homog::prove_via_expr_eq_homog, recursive),
             tactic!(constraint_homog::prove_via_rat_eq_homog, recursive),
+            tactic!(constraint_homog::prove_via_deg3_cube_homog, recursive),
             tactic!(constraint_homog::prove_via_linear_eq_elim, recursive),
             tactic!(
                 constraint_homog::prove_via_real_prod_one_sq_amgm,
@@ -321,9 +349,381 @@ fn monom_to_poly_eq(m: &Monomial, limits: PolyLimits) -> Option<Poly> {
     Some(p)
 }
 
-/// Bounded polynomial ideal-membership solver (`deg <= max_deg`):
-/// searches for polynomials `H_i` with `deg(H_i * E_i) <= d_cap` (`d_cap <= max_deg`)
-/// such that `sum_i H_i * E_i == target`, returning `Vec<(H_i.to_expr(), step_id_i)>`.
+/// Exact univariate polynomial division with remainder in `Q[x]`, returning `(q, r)` with `a = q*b + r`.
+fn uni_div_rem(a: &Poly, b: &Poly, var: &str, limits: PolyLimits) -> Option<(Poly, Poly)> {
+    if b.is_zero() {
+        return None;
+    }
+    let db = b.degree();
+    let mut b_lead = BigRational::zero();
+    for (m, c) in b.terms() {
+        if m.powers().get(var).copied().unwrap_or(0) == db {
+            b_lead = c.clone();
+            break;
+        }
+    }
+    if b_lead.is_zero() {
+        return None;
+    }
+    let mut rem = a.clone();
+    let mut quot = Poly::zero();
+    for _ in 0..48 {
+        if rem.is_zero() || rem.degree() < db {
+            break;
+        }
+        let dr = rem.degree();
+        let mut r_lead = BigRational::zero();
+        for (m, c) in rem.terms() {
+            if m.powers().get(var).copied().unwrap_or(0) == dr {
+                r_lead = c.clone();
+                break;
+            }
+        }
+        if r_lead.is_zero() {
+            break;
+        }
+        let coeff = r_lead / &b_lead;
+        if coeff.numer().bits() > 512 || coeff.denom().bits() > 512 {
+            return None;
+        }
+        let shift = dr - db;
+        let term = if shift == 0 {
+            Poly::constant(coeff)
+        } else {
+            Poly::var(var).pow(shift, limits).ok()?.scale(&coeff)
+        };
+        quot = quot.add(&term, limits).ok()?;
+        rem = rem.sub(&term.mul(b, limits).ok()?, limits).ok()?;
+    }
+    if !rem.is_zero() && rem.degree() >= db {
+        return None;
+    }
+    Some((quot, rem))
+}
+
+/// 1-variable exact extended Euclidean ideal-membership up to degree 36:
+/// computes `g(x) = gcd(E_0, ..., E_{k-1}) = sum_i u_i(x) * E_i(x)` and checks `g | target`.
+fn solve_univariate_euclid_deg36(
+    eq_polys: &[(Poly, usize)],
+    target: &Poly,
+    var: &str,
+    limits: PolyLimits,
+) -> Option<Vec<(Expr, usize)>> {
+    if target.degree() > 36 {
+        return None;
+    }
+    let k = eq_polys.len();
+    let mut g_poly: Option<(Poly, Vec<Poly>)> = None;
+    for (gi, (ep, _)) in eq_polys.iter().enumerate() {
+        if ep.is_zero() || ep.degree() > 36 {
+            continue;
+        }
+        let mut vec_i = vec![Poly::zero(); k];
+        vec_i[gi] = Poly::one();
+        match g_poly {
+            None => g_poly = Some((ep.clone(), vec_i)),
+            Some((mut a, mut u)) => {
+                let mut b = ep.clone();
+                let mut v = vec_i;
+                let mut iters = 0usize;
+                while !b.is_zero() {
+                    iters += 1;
+                    if iters > 48 {
+                        return None;
+                    }
+                    let (q, r) = uni_div_rem(&a, &b, var, limits)?;
+                    let mut next_v = Vec::with_capacity(k);
+                    for idx in 0..k {
+                        let qv = q.mul(&v[idx], limits).ok()?;
+                        next_v.push(u[idx].sub(&qv, limits).ok()?);
+                    }
+                    a = b;
+                    u = v;
+                    b = r;
+                    v = next_v;
+                }
+                g_poly = Some((a, u));
+            }
+        }
+    }
+    let (g, u_vec) = g_poly?;
+    let (q, r) = uni_div_rem(target, &g, var, limits)?;
+    if !r.is_zero() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for (gi, ui) in u_vec.into_iter().enumerate() {
+        if !ui.is_zero() {
+            let hi = q.mul(&ui, limits).ok()?;
+            if !hi.is_zero() {
+                out.push((hi.to_expr(), eq_polys[gi].1));
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Leading term `(monomial, coeff)` under graded reverse-lexicographic order on `(v0, v1)`.
+fn leading_term_2var(p: &Poly, v0: &str, v1: &str) -> Option<(Monomial, BigRational)> {
+    let mut best: Option<(u32, u32, Monomial, BigRational)> = None;
+    for (m, c) in p.terms() {
+        let e0 = m.powers().get(v0).copied().unwrap_or(0);
+        let e1 = m.powers().get(v1).copied().unwrap_or(0);
+        let deg = e0 + e1;
+        // Grevlex: higher total degree first, then higher e0 (i.e. lower e1).
+        let key = (deg, e0);
+        if best
+            .as_ref()
+            .is_none_or(|(bd, be0, _, _)| key > (*bd, *be0))
+        {
+            best = Some((deg, e0, m.clone(), c.clone()));
+        }
+    }
+    best.map(|(_, _, m, c)| (m, c))
+}
+
+/// 2-variable bounded Gröbner reduction with exact cofactor tracking up to degree 36.
+fn solve_bivariate_groebner_deg36(
+    eq_polys: &[(Poly, usize)],
+    target: &Poly,
+    v0: &str,
+    v1: &str,
+    limits: PolyLimits,
+) -> Option<Vec<(Expr, usize)>> {
+    if target.degree() > 36 || eq_polys.is_empty() || eq_polys.len() > 10 {
+        return None;
+    }
+    let _g = crate::search::DeadlineGuard::enter_duration(std::time::Duration::from_millis(350));
+    let k = eq_polys.len();
+
+    let bits_ok = |p: &Poly| -> bool {
+        p.num_terms() <= 180
+            && p.terms()
+                .values()
+                .all(|c| c.numer().bits() <= 512 && c.denom().bits() <= 512)
+    };
+
+    let reduce_with_cofactors =
+        |p: &Poly, basis: &[(Poly, Vec<Poly>)], limits: PolyLimits| -> Option<(Poly, Vec<Poly>)> {
+            let mut cur = p.clone();
+            let mut cofs = vec![Poly::zero(); k];
+            for _ in 0..96 {
+                if cur.is_zero() || crate::search::deadline_exceeded() {
+                    break;
+                }
+                let (lm_c, lc_c) = leading_term_2var(&cur, v0, v1)?;
+                let mut reduced = false;
+                for (bp, bcofs) in basis {
+                    let Some((lm_b, lc_b)) = leading_term_2var(bp, v0, v1) else {
+                        continue;
+                    };
+                    if let Some(div_m) = {
+                        let mut out = BTreeMap::new();
+                        let mut ok_d = true;
+                        for (v, &eb) in lm_b.powers() {
+                            let ec = lm_c.powers().get(v).copied().unwrap_or(0);
+                            if ec < eb {
+                                ok_d = false;
+                                break;
+                            }
+                        }
+                        if ok_d {
+                            for (v, &ec) in lm_c.powers() {
+                                let eb = lm_b.powers().get(v).copied().unwrap_or(0);
+                                if ec > eb {
+                                    out.insert(v.clone(), ec - eb);
+                                }
+                            }
+                            Some(Monomial::from_powers(out))
+                        } else {
+                            None
+                        }
+                    } {
+                        let ratio = &lc_c / &lc_b;
+                        let mult = monom_to_poly_eq(&div_m, limits)?.scale(&ratio);
+                        let next_cur = cur.sub(&mult.mul(bp, limits).ok()?, limits).ok()?;
+                        if !bits_ok(&next_cur) || next_cur.degree() > 36 {
+                            continue;
+                        }
+                        let mut next_cofs = Vec::with_capacity(k);
+                        let mut cof_ok = true;
+                        for idx in 0..k {
+                            let Ok(added) = mult
+                                .mul(&bcofs[idx], limits)
+                                .and_then(|x| cofs[idx].add(&x, limits))
+                            else {
+                                cof_ok = false;
+                                break;
+                            };
+                            if !bits_ok(&added) {
+                                cof_ok = false;
+                                break;
+                            }
+                            next_cofs.push(added);
+                        }
+                        if !cof_ok {
+                            continue;
+                        }
+                        cur = next_cur;
+                        cofs = next_cofs;
+                        reduced = true;
+                        break;
+                    }
+                }
+                if !reduced {
+                    break;
+                }
+            }
+            Some((cur, cofs))
+        };
+
+    let mut basis: Vec<(Poly, Vec<Poly>)> = Vec::new();
+    for (gi, (ep, _)) in eq_polys.iter().enumerate() {
+        if ep.is_zero() || ep.degree() > 36 {
+            continue;
+        }
+        let mut cofs = vec![Poly::zero(); k];
+        cofs[gi] = Poly::one();
+        basis.push((ep.clone(), cofs));
+    }
+    if basis.is_empty() {
+        return None;
+    }
+
+    // Quick direct reduction before building S-polynomials.
+    if let Some((rem, cofs)) = reduce_with_cofactors(target, &basis, limits)
+        && rem.is_zero()
+    {
+        return Some(
+            cofs.into_iter()
+                .enumerate()
+                .filter(|(_, h)| !h.is_zero())
+                .map(|(gi, h)| (h.to_expr(), eq_polys[gi].1))
+                .collect(),
+        );
+    }
+
+    // Bounded S-polynomial completion (`<= 32` basis elements, `deg <= 36`).
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for i in 0..basis.len() {
+        for j in (i + 1)..basis.len() {
+            pairs.push((i, j));
+        }
+    }
+    let mut p_idx = 0usize;
+    while p_idx < pairs.len() && basis.len() < 32 {
+        if crate::search::deadline_exceeded() {
+            break;
+        }
+        let (i, j) = pairs[p_idx];
+        p_idx += 1;
+        let (Some((lm_i, lc_i)), Some((lm_j, lc_j))) = (
+            leading_term_2var(&basis[i].0, v0, v1),
+            leading_term_2var(&basis[j].0, v0, v1),
+        ) else {
+            continue;
+        };
+        let e0_i = lm_i.powers().get(v0).copied().unwrap_or(0);
+        let e1_i = lm_i.powers().get(v1).copied().unwrap_or(0);
+        let e0_j = lm_j.powers().get(v0).copied().unwrap_or(0);
+        let e1_j = lm_j.powers().get(v1).copied().unwrap_or(0);
+        // Buchberger's first criterion: coprime leading monomials produce redundant S-poly.
+        if e0_i.min(e0_j) == 0 && e1_i.min(e1_j) == 0 {
+            continue;
+        }
+        let l0 = e0_i.max(e0_j);
+        let l1 = e1_i.max(e1_j);
+        if l0 + l1 > 20 {
+            continue;
+        }
+        let (Ok(mi_p), Ok(mj_p)) = (
+            Poly::var(v0).pow(l0 - e0_i, limits).and_then(|a| {
+                Poly::var(v1)
+                    .pow(l1 - e1_i, limits)
+                    .and_then(|b| a.mul(&b, limits))
+            }),
+            Poly::var(v0).pow(l0 - e0_j, limits).and_then(|a| {
+                Poly::var(v1)
+                    .pow(l1 - e1_j, limits)
+                    .and_then(|b| a.mul(&b, limits))
+            }),
+        ) else {
+            continue;
+        };
+        let si_mult = mi_p.scale(&lc_i.recip());
+        let sj_mult = mj_p.scale(&lc_j.recip());
+        let Ok(s_poly) = si_mult.mul(&basis[i].0, limits).and_then(|a| {
+            sj_mult
+                .mul(&basis[j].0, limits)
+                .and_then(|b| a.sub(&b, limits))
+        }) else {
+            continue;
+        };
+        if s_poly.is_zero() || s_poly.degree() > 24 || !bits_ok(&s_poly) {
+            continue;
+        }
+        let mut s_cofs = Vec::with_capacity(k);
+        let mut ok_c = true;
+        for idx in 0..k {
+            let Ok(c_idx) = si_mult.mul(&basis[i].1[idx], limits).and_then(|a| {
+                sj_mult
+                    .mul(&basis[j].1[idx], limits)
+                    .and_then(|b| a.sub(&b, limits))
+            }) else {
+                ok_c = false;
+                break;
+            };
+            if !bits_ok(&c_idx) {
+                ok_c = false;
+                break;
+            }
+            s_cofs.push(c_idx);
+        }
+        if !ok_c {
+            continue;
+        }
+        let Some((rem, red_cofs)) = reduce_with_cofactors(&s_poly, &basis, limits) else {
+            continue;
+        };
+        if rem.is_zero() || rem.degree() > 24 || !bits_ok(&rem) {
+            continue;
+        }
+        let mut final_cofs = Vec::with_capacity(k);
+        for idx in 0..k {
+            let Ok(fc) = s_cofs[idx].sub(&red_cofs[idx], limits) else {
+                ok_c = false;
+                break;
+            };
+            final_cofs.push(fc);
+        }
+        if !ok_c {
+            continue;
+        }
+        let new_idx = basis.len();
+        basis.push((rem, final_cofs));
+        for prev in 0..new_idx {
+            pairs.push((prev, new_idx));
+        }
+        if let Some((t_rem, t_cofs)) = reduce_with_cofactors(target, &basis, limits)
+            && t_rem.is_zero()
+        {
+            return Some(
+                t_cofs
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, h)| !h.is_zero())
+                    .map(|(gi, h)| (h.to_expr(), eq_polys[gi].1))
+                    .collect(),
+            );
+        }
+    }
+    None
+}
+
+/// Bounded polynomial ideal-membership solver (`deg <= max_deg`, with 1/2-var Euclidean/Gröbner
+/// reduction up to degree 36):
+/// searches for polynomials `H_i` such that `sum_i H_i * E_i == target`, returning
+/// `Vec<(H_i.to_expr(), step_id_i)>`.
 fn solve_poly_ideal_membership(
     eq_polys: &[(Poly, usize)],
     target: &Poly,
@@ -336,11 +736,11 @@ fn solve_poly_ideal_membership(
     if eq_polys.is_empty() {
         return None;
     }
-    // Fast exact polynomial division up to degree 30 (handles high-degree univariate
+    // Fast exact polynomial division up to degree 36 (handles high-degree univariate
     // cube-root equalities like `r^(1/3) + 1/r^(1/3) = 3 |- r^3 + 1/r^3 = 5778`, deg 18!).
     for (ep, es) in eq_polys {
         if !ep.is_zero()
-            && target.degree() <= 30
+            && target.degree() <= 36
             && let Some(q) = crate::constraint_homog::exact_poly_div(target, ep, limits)
         {
             return Some(vec![(q.to_expr(), *es)]);
@@ -361,6 +761,26 @@ fn solve_poly_ideal_membership(
         }
     }
     let active_vars: Vec<String> = var_set.into_iter().collect();
+
+    // 1-var exact extended Euclidean GCD up to degree 36 (`< 0.2 ms`).
+    if active_vars.len() == 1
+        && let Some(res) = solve_univariate_euclid_deg36(eq_polys, target, &active_vars[0], limits)
+    {
+        return Some(res);
+    }
+    // 2-var bounded Gröbner reduction immediately when `target` exceeds the linear-system cap (`deg > 8`).
+    if active_vars.len() == 2
+        && target.degree() > 8
+        && let Some(res) = solve_bivariate_groebner_deg36(
+            eq_polys,
+            target,
+            &active_vars[0],
+            &active_vars[1],
+            limits,
+        )
+    {
+        return Some(res);
+    }
     let min_cap = target
         .degree()
         .max(eq_polys.iter().map(|(p, _)| p.degree()).min().unwrap_or(0));
@@ -448,31 +868,135 @@ fn solve_poly_ideal_membership(
             return Some(ideal_terms);
         }
     }
+    // Fallback: 2-var bounded Gröbner reduction for low-degree targets needing higher-degree S-polynomials.
+    if active_vars.len() == 2
+        && target.degree() <= 8
+        && let Some(res) = solve_bivariate_groebner_deg36(
+            eq_polys,
+            target,
+            &active_vars[0],
+            &active_vars[1],
+            limits,
+        )
+    {
+        return Some(res);
+    }
     None
 }
 
-/// Extract exact integer base-exponent representation `c = base^k` for small positive integers.
-fn factor_prime_power(n: i64) -> Option<(i64, i64)> {
-    if n < 2 {
+/// Factor a positive integer `n >= 1` (`n <= 1_000_000`) into its exact prime exponent vector
+/// `BTreeMap<prime, exponent>` (e.g. `12 -> {2: 2, 3: 1}`, `1000 -> {2: 3, 5: 3}`, `1 -> {}`).
+fn factor_prime_vec(mut n: i64) -> Option<BTreeMap<i64, i64>> {
+    if !(1..=1_000_000).contains(&n) {
         return None;
     }
-    for base in 2..=100i64 {
-        let mut acc = base;
-        let mut k = 1i64;
-        while acc < n {
-            acc = acc.checked_mul(base)?;
-            k += 1;
+    let mut out = BTreeMap::new();
+    let mut p = 2i64;
+    while p * p <= n {
+        if n % p == 0 {
+            let mut k = 0i64;
+            while n % p == 0 {
+                n /= p;
+                k += 1;
+            }
+            out.insert(p, k);
         }
-        if acc == n {
-            return Some((base, k));
-        }
+        p += if p == 2 { 1 } else { 2 };
     }
-    None
+    if n > 1 {
+        out.insert(n, 1);
+    }
+    Some(out)
 }
 
-/// Try proving a constant-base exponential equality (`10^x * 100^(2*x) = 1000^5`, etc.)
-/// by checking whether constant-base exponent equations fix variable values and yield a
-/// kernel-verified certificate.
+/// Factor a positive rational `r = num / den > 0` into a signed prime exponent vector
+/// (`num` contributes `+k`, `den` contributes `-k`).
+fn factor_rational_prime_vec(r: &BigRational) -> Option<BTreeMap<i64, i64>> {
+    if !r.is_positive() {
+        return None;
+    }
+    let num = r.numer().to_i64()?;
+    let den = r.denom().to_i64()?;
+    let mut vec = factor_prime_vec(num)?;
+    for (p, k) in factor_prime_vec(den)? {
+        let entry = vec.entry(p).or_insert(0);
+        *entry -= k;
+        if *entry == 0 {
+            vec.remove(&p);
+        }
+    }
+    Some(vec)
+}
+
+/// Add or subtract two prime-exponent polynomial vectors `a ± b`.
+fn combine_prime_poly_vecs(
+    mut a: BTreeMap<i64, Poly>,
+    b: BTreeMap<i64, Poly>,
+    sub: bool,
+    limits: PolyLimits,
+) -> Option<BTreeMap<i64, Poly>> {
+    for (p, bp) in b {
+        let entry = a.entry(p).or_insert_with(Poly::zero);
+        *entry = if sub {
+            entry.sub(&bp, limits).ok()?
+        } else {
+            entry.add(&bp, limits).ok()?
+        };
+        if entry.is_zero() {
+            a.remove(&p);
+        }
+    }
+    Some(a)
+}
+
+/// Extract prime-base exponent vector `prod_p p^{E_p(vars)}` for products/quotients/powers of
+/// positive rational bases and bound exponential variables (e.g. `p = 2^m`, `12^(m*n)`,
+/// `(11^(1/4))^(3*x - 3)`).
+fn extract_exp_prime_vec(
+    e: &Expr,
+    var_vecs: &BTreeMap<String, BTreeMap<i64, Poly>>,
+    limits: PolyLimits,
+) -> Option<BTreeMap<i64, Poly>> {
+    match e {
+        Expr::Num(r) => {
+            let pv = factor_rational_prime_vec(r)?;
+            Some(
+                pv.into_iter()
+                    .map(|(p, k)| (p, Poly::constant(BigRational::from_integer(k.into()))))
+                    .collect(),
+            )
+        }
+        Expr::Var(v) => var_vecs.get(v).cloned(),
+        Expr::Pow(base, exp) => {
+            let bv = extract_exp_prime_vec(base, var_vecs, limits)?;
+            let ep = Poly::from_expr(exp, limits).ok()?;
+            let mut out = BTreeMap::new();
+            for (p, bp) in bv {
+                let prod = bp.mul(&ep, limits).ok()?;
+                if !prod.is_zero() {
+                    out.insert(p, prod);
+                }
+            }
+            Some(out)
+        }
+        Expr::Mul(a, b) => {
+            let va = extract_exp_prime_vec(a, var_vecs, limits)?;
+            let vb = extract_exp_prime_vec(b, var_vecs, limits)?;
+            combine_prime_poly_vecs(va, vb, false, limits)
+        }
+        Expr::Div(a, b) => {
+            let va = extract_exp_prime_vec(a, var_vecs, limits)?;
+            let vb = extract_exp_prime_vec(b, var_vecs, limits)?;
+            combine_prime_poly_vecs(va, vb, true, limits)
+        }
+        _ => None,
+    }
+}
+
+/// Try proving a prime-base exponential equality (`10^x * 100^(2*x) = 1000^5`,
+/// `p = 2^m, q = 3^n |- p^(2*n) * q^m = 12^(m*n)`, etc.) by factoring positive rational bases
+/// into prime exponent vectors and checking whether the resulting kernel-verified `fixed_power_goal`
+/// yields an accepted L0 certificate.
 fn try_const_base_exp_equality(problem: &Problem, limits: PolyLimits) -> Option<ProofCert> {
     let has_sym_pow = problem.assumptions.iter().chain([&problem.goal]).any(|r| {
         fn check(e: &Expr) -> bool {
@@ -491,49 +1015,32 @@ fn try_const_base_exp_equality(problem: &Problem, limits: PolyLimits) -> Option<
     if !has_sym_pow {
         return None;
     }
-    // Extract `(common_base, exponent_poly)` for products/quotients of `c^e`.
-    fn extract_exp_form(e: &Expr, limits: PolyLimits) -> Option<(i64, Poly)> {
-        match e {
-            Expr::Num(r) if r.is_integer() && r.is_positive() => {
-                let n = r.numer().to_i64()?;
-                let (b, k) = factor_prime_power(n)?;
-                Some((b, Poly::constant(BigRational::from_integer(k.into()))))
-            }
-            Expr::Pow(base, exp) => {
-                let br = base.eval_rational(&BTreeMap::new()).ok()?;
-                if !br.is_integer() || !br.is_positive() {
-                    return None;
+
+    // Collect variable exponential bindings `v = prod_p p^{E_p}` from equality assumptions.
+    let mut var_vecs: BTreeMap<String, BTreeMap<i64, Poly>> = BTreeMap::new();
+    for _ in 0..4 {
+        let before = var_vecs.len();
+        for a in problem.assumptions.iter().filter(|a| a.op == RelOp::Eq) {
+            for (l, r) in [(&a.lhs, &a.rhs), (&a.rhs, &a.lhs)] {
+                if let Expr::Var(v) = l
+                    && !var_vecs.contains_key(v)
+                    && let Some(pv) = extract_exp_prime_vec(r, &var_vecs, limits)
+                {
+                    var_vecs.insert(v.clone(), pv);
                 }
-                let bn = br.numer().to_i64()?;
-                let (b, k) = factor_prime_power(bn)?;
-                let ep = Poly::from_expr(exp, limits).ok()?;
-                Some((b, ep.scale(&BigRational::from_integer(k.into()))))
             }
-            Expr::Mul(a, b) => {
-                let (b1, e1) = extract_exp_form(a, limits)?;
-                let (b2, e2) = extract_exp_form(b, limits)?;
-                if b1 != b2 {
-                    return None;
-                }
-                Some((b1, e1.add(&e2, limits).ok()?))
-            }
-            Expr::Div(a, b) => {
-                let (b1, e1) = extract_exp_form(a, limits)?;
-                let (b2, e2) = extract_exp_form(b, limits)?;
-                if b1 != b2 {
-                    return None;
-                }
-                Some((b1, e1.sub(&e2, limits).ok()?))
-            }
-            _ => None,
+        }
+        if var_vecs.len() == before {
+            break;
         }
     }
-    // Check if the goal itself is `b^E1 = b^E2` with `E1 == E2` identically or modulo assumptions!
-    if let (Some((b1, e1)), Some((b2, e2))) = (
-        extract_exp_form(&problem.goal.lhs, limits),
-        extract_exp_form(&problem.goal.rhs, limits),
-    ) && b1 == b2
-        && e1 == e2
+
+    // Check if the goal itself reduces to matching prime-exponent vectors `E_p(lhs) == E_p(rhs)`
+    // and replays via `fixed_power_goal` + `problem.check_proof`.
+    if let (Some(vl), Some(vr)) = (
+        extract_exp_prime_vec(&problem.goal.lhs, &var_vecs, limits),
+        extract_exp_prime_vec(&problem.goal.rhs, &var_vecs, limits),
+    ) && vl == vr
         && let Some(reduced) = problem.fixed_power_goal()
         && let Some(cert) = prove_equality_cert(&reduced, limits)
         && problem.check_proof(&cert, limits).is_ok()
@@ -564,6 +1071,30 @@ pub(super) fn prove_algebraic_equality(problem: &Problem, limits: PolyLimits) ->
 
     if let Some(cert) = try_const_base_exp_equality(problem, limits) {
         return Some(cert);
+    }
+    // Fast bailout on variable-exponent equalities (unsupported by L0 verifier after constant-base check).
+    let has_var_exp = |e: &Expr| -> bool {
+        fn walk(ex: &Expr) -> bool {
+            match ex {
+                Expr::Pow(a, b) => !b.free_vars().is_empty() || walk(a) || walk(b),
+                Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) => {
+                    walk(a) || walk(b)
+                }
+                Expr::Neg(a) => walk(a),
+                Expr::Call(_, args) => args.iter().any(walk),
+                _ => false,
+            }
+        }
+        walk(e)
+    };
+    if has_var_exp(&problem.goal.lhs)
+        || has_var_exp(&problem.goal.rhs)
+        || problem
+            .assumptions
+            .iter()
+            .any(|a| has_var_exp(&a.lhs) || has_var_exp(&a.rhs))
+    {
+        return None;
     }
 
     let _guard =
@@ -817,6 +1348,121 @@ pub(super) fn prove_algebraic_equality(problem: &Problem, limits: PolyLimits) ->
         return None;
     }
 
+    // Pure-L0 Positive-Sum Square Equality (`A + B > 0, A^2 - B^2 == 0 (mod eqs) |- A = B`):
+    // proves radical identities like `A = B` via `DivPosFactor` on `(A + B)*(A - B) = 0`!
+    if let (Ok(a_p), Ok(b_p)) = (gn1.mul(&gd2, limits), gn2.mul(&gd1, limits))
+        && let Ok(ab_sum) = a_p.add(&b_p, limits)
+        && let Some(sum_pos) = builder.prove_pos(&ab_sum.to_expr())
+        && let Ok(sq_diff) = a_p
+            .pow(2, limits)
+            .and_then(|a2| b_p.pow(2, limits).and_then(|b2| a2.sub(&b2, limits)))
+        && let Some(ideal_sq) = solve_poly_ideal_membership(&eq_polys, &sq_diff, 8, limits)
+    {
+        let sq_zero = builder.push_step(L0Rule::PolyIdentity {
+            target: sq_diff.to_expr(),
+            base: None,
+            ideal_terms: ideal_sq,
+        });
+        let ab_eq = builder.push_step(L0Rule::DivPosFactor {
+            product_step: sq_zero,
+            pos_factor_step: sum_pos,
+            quotient: a_p.sub(&b_p, limits).ok()?.to_expr(),
+        });
+        let concl = builder.push_step(L0Rule::PolyIdentity {
+            target: target.to_expr(),
+            base: Some(ab_eq),
+            ideal_terms: vec![],
+        });
+        let cert = builder.finish(concl);
+        if problem.check_proof(&cert, limits).is_ok() {
+            return Some(cert);
+        }
+    }
+
+    // Binomial monomial elimination (`c1*m1 + c2*m2 = 0` and `d1*m3 + d2*m4 = 0` sharing a
+    // monomial factor like `b^3` in `27*a^2*b^3 - 32 = 0` and `4*a - 27*b^3 = 0` -> `108*a^3 - 864 = 0`!).
+    {
+        let cur_n = eq_polys.len();
+        'binom_outer: for i in 0..cur_n {
+            if eq_polys[i].0.num_terms() != 2 {
+                continue;
+            }
+            for j in (i + 1)..cur_n {
+                if eq_polys.len() >= 18 {
+                    break 'binom_outer;
+                }
+                if eq_polys[j].0.num_terms() != 2 {
+                    continue;
+                }
+                let (p1, s1) = eq_polys[i].clone();
+                let (p2, s2) = eq_polys[j].clone();
+                let t1: Vec<(expr::Monomial, BigRational)> = p1
+                    .terms()
+                    .iter()
+                    .map(|(m, c)| (m.clone(), c.clone()))
+                    .collect();
+                let t2: Vec<(expr::Monomial, BigRational)> = p2
+                    .terms()
+                    .iter()
+                    .map(|(m, c)| (m.clone(), c.clone()))
+                    .collect();
+                for (m1, c1) in &t1 {
+                    for (m2, c2) in &t2 {
+                        // Check if `m2` divides `m1` (with `m2 != 1`, `m1 != m2`) or vice versa.
+                        let (big_m, big_c, big_p, big_s, sm_m, sm_c, sm_p, sm_s) = if m2.degree()
+                            > 0
+                            && m2
+                                .powers()
+                                .iter()
+                                .all(|(v, &e)| m1.powers().get(v).copied().unwrap_or(0) >= e)
+                        {
+                            (m1, c1, &p1, s1, m2, c2, &p2, s2)
+                        } else if m1.degree() > 0
+                            && m1
+                                .powers()
+                                .iter()
+                                .all(|(v, &e)| m2.powers().get(v).copied().unwrap_or(0) >= e)
+                        {
+                            (m2, c2, &p2, s2, m1, c1, &p1, s1)
+                        } else {
+                            continue;
+                        };
+                        let mut q_p = Poly::constant(-big_c / sm_c);
+                        let mut ok_q = true;
+                        for (v, &e) in big_m.powers() {
+                            let se = sm_m.powers().get(v).copied().unwrap_or(0);
+                            if e > se {
+                                if let Ok(vp) = Poly::var(v).pow(e - se, limits)
+                                    && let Ok(nq) = q_p.mul(&vp, limits)
+                                {
+                                    q_p = nq;
+                                } else {
+                                    ok_q = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !ok_q {
+                            continue;
+                        }
+                        if let Ok(comb) = big_p.add(&q_p.mul(sm_p, limits).ok()?, limits)
+                            && !comb.is_zero()
+                            && comb.degree() <= 6
+                            && !eq_polys.iter().any(|(ep, _)| *ep == comb)
+                        {
+                            let new_s = builder.push_step(L0Rule::PolyIdentity {
+                                target: comb.to_expr(),
+                                base: None,
+                                ideal_terms: vec![(Expr::int(1), big_s), (q_p.to_expr(), sm_s)],
+                            });
+                            eq_polys.push((comb, new_s));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Derive additional equalities via `DivPosFactor` on strictly positive linear assumptions
     // (`E_i - E_j = P * Q` with `P > 0`, e.g. `c - a > 0`) and pure-power roots (`u^3 = c^3 => u = c`).
     let pos_lin: Vec<(Poly, usize)> = builder
@@ -828,7 +1474,22 @@ pub(super) fn prove_algebraic_equality(problem: &Problem, limits: PolyLimits) ->
     for _round in 0..2 {
         let mut added = false;
         let cur_len = eq_polys.len();
-        // 1. Pairwise elimination of a shared linear variable (e.g. `b = a^2+4a+6`, `b = 1/2 a^2+a+6` -> `1/2 a^2 + 3a = 0`).
+        // 1. Pairwise elimination of a shared linear variable (with arbitrary rational coefficients,
+        //    e.g. `b - a^2 - 4a - 6 = 0` and `2*b - a^2 - 2a - 12 = 0` -> `2*p1 - p2 = -a^2 - 6a = 0`)
+        //    plus `p1 ± p2` for positive-factor cancellation!
+        let lin_var_coeff = |p: &Poly, var: &str| -> Option<BigRational> {
+            let mut coeff: Option<BigRational> = None;
+            for (m, c) in p.terms() {
+                let e = m.powers().get(var).copied().unwrap_or(0);
+                if e > 1 || (e == 1 && m.degree() > 1) {
+                    return None;
+                }
+                if e == 1 {
+                    coeff = Some(c.clone());
+                }
+            }
+            coeff
+        };
         for i in 0..cur_len {
             for j in (i + 1)..cur_len {
                 if eq_polys.len() >= 18 {
@@ -836,12 +1497,25 @@ pub(super) fn prove_algebraic_equality(problem: &Problem, limits: PolyLimits) ->
                 }
                 let (p1, s1) = eq_polys[i].clone();
                 let (p2, s2) = eq_polys[j].clone();
-                for sign in [-1i64, 1i64] {
-                    let comb_opt = if sign == -1 {
-                        p1.sub(&p2, limits).ok()
-                    } else {
-                        p1.add(&p2, limits).ok()
-                    };
+                let mut pairs_c: Vec<(BigRational, BigRational)> = vec![
+                    (BigRational::one(), -BigRational::one()),
+                    (BigRational::one(), BigRational::one()),
+                ];
+                let vars1 = p1.to_expr().free_vars();
+                let vars2 = p2.to_expr().free_vars();
+                for v in vars1.intersection(&vars2) {
+                    if let (Some(c1), Some(c2)) = (lin_var_coeff(&p1, v), lin_var_coeff(&p2, v))
+                        && !c1.is_zero()
+                        && !c2.is_zero()
+                    {
+                        let pair = (c2, -c1);
+                        if !pairs_c.contains(&pair) {
+                            pairs_c.push(pair);
+                        }
+                    }
+                }
+                for (a_c, b_c) in pairs_c {
+                    let comb_opt = p1.scale(&a_c).add(&p2.scale(&b_c), limits).ok();
                     let Some(comb) = comb_opt else {
                         continue;
                     };
@@ -857,7 +1531,10 @@ pub(super) fn prove_algebraic_equality(problem: &Problem, limits: PolyLimits) ->
                             let prod_s = builder.push_step(L0Rule::PolyIdentity {
                                 target: comb.to_expr(),
                                 base: None,
-                                ideal_terms: vec![(Expr::int(1), s1), (Expr::int(sign), s2)],
+                                ideal_terms: vec![
+                                    (Expr::Num(a_c.clone()), s1),
+                                    (Expr::Num(b_c.clone()), s2),
+                                ],
                             });
                             let q_s = builder.push_step(L0Rule::DivPosFactor {
                                 product_step: prod_s,
@@ -868,17 +1545,16 @@ pub(super) fn prove_algebraic_equality(problem: &Problem, limits: PolyLimits) ->
                             added = true;
                         }
                     }
-                    if comb.to_expr().free_vars().len()
-                        < p1.to_expr()
-                            .free_vars()
-                            .len()
-                            .max(p2.to_expr().free_vars().len())
+                    if comb.to_expr().free_vars().len() < vars1.len().max(vars2.len())
                         && seen_eq.insert(comb.clone())
                     {
                         let comb_s = builder.push_step(L0Rule::PolyIdentity {
                             target: comb.to_expr(),
                             base: None,
-                            ideal_terms: vec![(Expr::int(1), s1), (Expr::int(sign), s2)],
+                            ideal_terms: vec![
+                                (Expr::Num(a_c.clone()), s1),
+                                (Expr::Num(b_c.clone()), s2),
+                            ],
                         });
                         eq_polys.push((comb, comb_s));
                         added = true;
@@ -886,17 +1562,45 @@ pub(super) fn prove_algebraic_equality(problem: &Problem, limits: PolyLimits) ->
                 }
             }
         }
-        // 2. For lifted degree-3 radical variables `u`, check if `u^3 - c^3 = 0` for small integer `c in 1..=12`,
-        //    and cancel `(u + c/2)^2 + 3*c^2/4 > 0` via `DivPosFactor` to derive `u - c = 0`!
-        let lifted_cbrts: Vec<String> = builder
+        // 2. For lifted degree-3 radical variables (and problem variables when a degree >= 3
+        //    equation is present, e.g. `a^2*b^3 = 32/27, a/b^3 = 27/4`), check if `u^3 - c^3 = 0`
+        //    for small positive rationals `c`, and cancel `(u + c/2)^2 + 3*c^2/4 > 0` via `DivPosFactor`!
+        let mut cube_vars: Vec<String> = builder
             .radical_lifts
             .iter()
             .filter(|rl| rl.degree == 3)
             .map(|rl| rl.var.clone())
             .collect();
-        for u in lifted_cbrts {
-            for c_int in 1..=12i64 {
-                let c_rat = BigRational::from_integer(BigInt::from(c_int));
+        let has_high_deg_eq = eq_polys.iter().any(|(p, _)| p.degree() >= 3);
+        if has_high_deg_eq && problem.variables.len() <= 3 {
+            for v in &problem.variables {
+                if !cube_vars.contains(v) {
+                    cube_vars.push(v.clone());
+                }
+            }
+        }
+        let mut c_cands: Vec<BigRational> = Vec::new();
+        for c_int in 1..=12i64 {
+            c_cands.push(BigRational::from_integer(BigInt::from(c_int)));
+        }
+        if has_high_deg_eq {
+            for q in 2..=3i64 {
+                for p in 1..=8i64 {
+                    let r = BigRational::new(BigInt::from(p), BigInt::from(q));
+                    if !c_cands.contains(&r) {
+                        c_cands.push(r);
+                    }
+                }
+            }
+        }
+        for u in cube_vars {
+            if crate::search::deadline_exceeded() {
+                break;
+            }
+            for c_rat in &c_cands {
+                if crate::search::deadline_exceeded() {
+                    break;
+                }
                 let u_minus_c = Poly::var(&u)
                     .sub(&Poly::constant(c_rat.clone()), limits)
                     .ok();
@@ -908,11 +1612,17 @@ pub(super) fn prove_algebraic_equality(problem: &Problem, limits: PolyLimits) ->
                 }
                 let Ok(u3_minus_c3) = Poly::var(&u)
                     .pow(3, limits)
-                    .and_then(|u3| u3.sub(&Poly::constant(&c_rat * &c_rat * &c_rat), limits))
+                    .and_then(|u3| u3.sub(&Poly::constant(c_rat * c_rat * c_rat), limits))
                 else {
                     continue;
                 };
-                if let Some(ideal) = solve_poly_ideal_membership(&eq_polys, &u3_minus_c3, 4, limits)
+                let deg_cap = if has_high_deg_eq && problem.variables.len() <= 2 {
+                    6
+                } else {
+                    4
+                };
+                if let Some(ideal) =
+                    solve_poly_ideal_membership(&eq_polys, &u3_minus_c3, deg_cap, limits)
                 {
                     let prod_s = builder.push_step(L0Rule::PolyIdentity {
                         target: u3_minus_c3.to_expr(),
@@ -920,21 +1630,21 @@ pub(super) fn prove_algebraic_equality(problem: &Problem, limits: PolyLimits) ->
                         ideal_terms: ideal,
                     });
                     // `u^2 + c*u + c^2 = (u + c/2)^2 + 3*c^2/4 > 0`.
-                    let half_c = &c_rat / BigRational::from_integer(2.into());
+                    let half_c = c_rat / BigRational::from_integer(2.into());
                     let sq_part = builder.push_step(L0Rule::SquareNonNeg(Expr::mk_add(
                         Expr::Var(u.clone()),
                         Expr::Num(half_c),
                     )));
                     let rem_pos = builder.push_step(L0Rule::ConstPos(
-                        BigRational::new(3.into(), 4.into()) * &c_rat * &c_rat,
+                        BigRational::new(3.into(), 4.into()) * c_rat * c_rat,
                     ));
                     let q_sum = builder.push_step(L0Rule::AddNonNeg(sq_part, rem_pos));
                     let q_poly = Poly::var(&u)
                         .pow(2, limits)
                         .ok()?
-                        .add(&Poly::var(&u).scale(&c_rat), limits)
+                        .add(&Poly::var(&u).scale(c_rat), limits)
                         .ok()?
-                        .add(&Poly::constant(&c_rat * &c_rat), limits)
+                        .add(&Poly::constant(c_rat * c_rat), limits)
                         .ok()?;
                     let q_pos = builder.push_step(L0Rule::PolyIdentity {
                         target: q_poly.to_expr(),
@@ -959,8 +1669,35 @@ pub(super) fn prove_algebraic_equality(problem: &Problem, limits: PolyLimits) ->
         }
     }
 
-    // 1. Direct bounded polynomial ideal membership (`deg <= 8`).
-    if let Some(ideal_terms) = solve_poly_ideal_membership(&eq_polys, &target, 8, limits) {
+    // Helper: try ideal membership first on the target-variable-only subset of `eq_polys`
+    // (dropping already-eliminated variables like `b, d` in `minif2f_mathd_algebra_421`),
+    // then on the full `eq_polys`.
+    let try_ideal_with_subset = |tgt: &Poly, deg_cap: u32| -> Option<Vec<(Expr, usize)>> {
+        let tgt_vars: BTreeSet<String> = tgt
+            .terms()
+            .keys()
+            .flat_map(|m| m.powers().keys().cloned())
+            .collect();
+        let sub_eqs: Vec<(Poly, usize)> = eq_polys
+            .iter()
+            .filter(|(p, _)| {
+                p.terms()
+                    .keys()
+                    .all(|m| m.powers().keys().all(|v| tgt_vars.contains(v)))
+            })
+            .cloned()
+            .collect();
+        if !sub_eqs.is_empty()
+            && sub_eqs.len() < eq_polys.len()
+            && let Some(res) = solve_poly_ideal_membership(&sub_eqs, tgt, deg_cap, limits)
+        {
+            return Some(res);
+        }
+        solve_poly_ideal_membership(&eq_polys, tgt, deg_cap, limits)
+    };
+
+    // 1. Direct bounded polynomial ideal membership (`deg <= 8`, 1/2-var up to deg 36).
+    if let Some(ideal_terms) = try_ideal_with_subset(&target, 8) {
         let concl = builder.push_step(L0Rule::PolyIdentity {
             target: target.to_expr(),
             base: None,
@@ -1042,7 +1779,7 @@ pub(super) fn prove_algebraic_equality(problem: &Problem, limits: PolyLimits) ->
         if boosted.degree() > 8 {
             continue;
         }
-        if let Some(ideal_terms) = solve_poly_ideal_membership(&eq_polys, &boosted, 8, limits) {
+        if let Some(ideal_terms) = try_ideal_with_subset(&boosted, 8) {
             let prod_s = builder.push_step(L0Rule::PolyIdentity {
                 target: boosted.to_expr(),
                 base: None,

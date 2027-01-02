@@ -200,8 +200,8 @@ pub(super) fn exact_linear_repair_residual(
     }
 
     let mut cols: Vec<(ColKind, Poly)> = Vec::new();
-    const MAX_COLS: usize = 512;
-    const MAX_ROWS: usize = 120;
+    const MAX_COLS: usize = 768;
+    const MAX_ROWS: usize = 200;
 
     // Priority 1: Free equality multiplier columns (zero PSD risk!).
     'eq_loop: for (ei, ((eq_p, _), basis)) in eq_constraints.iter().zip(eq_bases).enumerate() {

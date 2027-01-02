@@ -1944,6 +1944,7 @@ fn generate_candidates(limits: PolyLimits) -> Vec<Candidate> {
 
     generate_2var_candidates(&mut out, limits);
     generate_stage8_candidates(&mut out, limits);
+    generate_stage13_homog_quad_rad_candidates(&mut out, limits);
 
     out
 }
@@ -2991,6 +2992,116 @@ fn generate_stage8_candidates(out: &mut Vec<Candidate>, limits: PolyLimits) {
         bound: E::mk_div(sqrt3, xpypz),
         priority: 0,
     });
+}
+
+fn gcd_i64(mut a: i64, mut b: i64) -> i64 {
+    a = a.abs();
+    b = b.abs();
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn quad_abc_xy(a: i64, b: i64, c: i64) -> E {
+    let x2 = pow_var("x", 2);
+    let y2 = pow_var("y", 2);
+    let xy = E::mk_mul(E::var("x"), E::var("y"));
+    let ax2 = scale_term(a, x2);
+    let cy2 = scale_term(c, y2);
+    if b == 0 {
+        E::mk_add(ax2, cy2)
+    } else if b > 0 {
+        E::mk_add(E::mk_add(ax2, scale_term(b, xy)), cy2)
+    } else {
+        E::mk_add(E::mk_sub(ax2, scale_term(-b, xy)), cy2)
+    }
+}
+
+/// Family 20 (Stage 13): General 2-variable homogeneous rational-tangent radical lemmas for
+/// `sqrt(a*x^2 + b*x*y + c*y^2)` and `1/sqrt(a*x^2 + b*x*y + c*y^2)` across small coprime
+/// integer triples `(a, b, c)` with `a + b + c = r^2` (`r in {2, 3}`) and `4*a*c != b^2`.
+///
+/// With `L(x, y) = ((2a + b)*x + (b + 2c)*y) / (2*r)`:
+/// - `Q - L^2 = ((4*a*c - b^2) / (4*r^2)) * (x - y)^2`, giving an exact linear tangent bound.
+/// - `(Q + L^2)^2 - 4*L^2*Q = (Q - L^2)^2 >= 0`, giving a sharp degree-4 rational AM-GM bound
+///   `sqrt(Q) <= (Q + L^2) / (2*L)` and `1/sqrt(Q) >= 2*L / (Q + L^2)` for all `x, y > 0`.
+fn generate_stage13_homog_quad_rad_candidates(out: &mut Vec<Candidate>, limits: PolyLimits) {
+    for r in [2i64, 3] {
+        let r2 = r * r;
+        for a in 1..=4i64 {
+            for c in 1..=4i64 {
+                let b = r2 - a - c;
+                if !(0..=6).contains(&b) {
+                    continue;
+                }
+                if gcd_i64(gcd_i64(a, b), c) != 1 {
+                    continue;
+                }
+                let disc = 4 * a * c - b * b;
+                if disc == 0 {
+                    continue;
+                }
+                let q_expr = quad_abc_xy(a, b, c);
+                let pat = E::Call("sqrt".into(), vec![q_expr.clone()]);
+                let recip = E::mk_div(E::int(1), pat.clone());
+                let lin_num = lin_xy(2 * a + b, b + 2 * c);
+                let lin_tan =
+                    poly_expr_canonical(&E::mk_div(lin_num.clone(), E::int(2 * r)), limits);
+                let recip_tan =
+                    canonical_rat_expr(&E::mk_div(E::int(2 * r), lin_num.clone()), limits);
+
+                let (lin_op, recip_lin_op) = if disc > 0 {
+                    (RelOp::Ge, RelOp::Le)
+                } else {
+                    (RelOp::Le, RelOp::Ge)
+                };
+                out.push(Candidate {
+                    family: "homog_quad_rad_tan",
+                    slot_key: format!("tan_{a}_{b}_{c}"),
+                    pattern: pat.clone(),
+                    op: lin_op,
+                    bound: lin_tan.clone(),
+                    priority: 0,
+                });
+                out.push(Candidate {
+                    family: "homog_quad_rad_tan",
+                    slot_key: format!("tan_{a}_{b}_{c}_recip"),
+                    pattern: recip.clone(),
+                    op: recip_lin_op,
+                    bound: recip_tan,
+                    priority: 0,
+                });
+
+                // Universal 2nd-order rational AM-GM companion:
+                // sqrt(Q) <= (Q + L^2) / (2*L) and 1/sqrt(Q) >= 2*L / (Q + L^2)
+                let l_sq = E::mk_pow(lin_tan.clone(), E::int(2));
+                let q_plus_l2 = E::mk_add(q_expr, l_sq);
+                let two_l = E::mk_mul(E::int(2), lin_tan);
+                let rat_upper =
+                    canonical_rat_expr(&E::mk_div(q_plus_l2.clone(), two_l.clone()), limits);
+                let rat_recip_lower = canonical_rat_expr(&E::mk_div(two_l, q_plus_l2), limits);
+                out.push(Candidate {
+                    family: "homog_quad_rad_tan",
+                    slot_key: format!("amgm_{a}_{b}_{c}"),
+                    pattern: pat,
+                    op: RelOp::Le,
+                    bound: rat_upper,
+                    priority: if disc > 0 { 0 } else { 1 },
+                });
+                out.push(Candidate {
+                    family: "homog_quad_rad_tan",
+                    slot_key: format!("amgm_{a}_{b}_{c}_recip"),
+                    pattern: recip,
+                    op: RelOp::Ge,
+                    bound: rat_recip_lower,
+                    priority: if disc > 0 { 0 } else { 1 },
+                });
+            }
+        }
+    }
 }
 
 struct ProvedLemma {

@@ -67,6 +67,7 @@ Detailed logs are archived in [docs/HISTORY.md](docs/HISTORY.md).
 | **V7 · Ramanujan PCF & Series** | Rust PCF discovery + bounded series search (127.7B combinations, 18 targets). | $\ge 90\%$ PCF recovery at $\ge 100\times$ speedup on fixed suites. Series search found 1,359 numerical matches reducing to 155 rows across 17 constants. |
 | **V8 · Formula Families** | General formula inference and offline replay on the 155-row catalog. | Inferred two classical logarithm laws; **42/155** catalog rows passed offline replay. |
 | **V9 · Series Proofs & Studies** | Offline proof expansion, dependency registry, and parametric series studies. | Raised catalog verification to **154/155** (only **Row 138** remains `numeric`) and independently replayed all 1,204 duplicate/linear dependencies (**1,357/1,359** proved, all 1,204 mutations rejected). Studies 542–543 produced squared/linear denominator series families (novelty open). |
+| **V10 · Pure-Symbolic Dual-Track (Stages 8–13)** | Track B pure-Rust verifiers + L2 arXiv/OEIS discovery loop & Track A Prover Core Waves 1–3 on the 5,000-item benchmark. | **4,013 / 5,000 proved (80.26%, +484 vs V6 / +493 vs Stage 9)**, **377 disproved**, **0 false proofs**, **4,390/4,390 (100%)** fresh-binary offline replay (`3,680` `minimal_l0` + `13` `real_closed_field` + `320` `pcf`). Proved Row 138 (`Known` via `2610.16844`). Audited **38 independent `L2-Confirmed` families** (`6` unqualified + `32` corpus-qualified; `8` collapsed method-families) against `27` full-text arXiv e-prints & `226+` live OEIS queries. |
 
 ---
 
@@ -85,13 +86,13 @@ Detailed logs are archived in [docs/HISTORY.md](docs/HISTORY.md).
 
 ### Long-Term Pure-Symbolic Acceptance Criteria (Stages 8–13)
 
-| Criterion | Stage 7 Baseline | Final Target |
-|---|---|---|
-| **Soundness (Hard Gate)** | 0% false proofs, 0 C deps in `verify`, 0 `benchmarks/` refs in `discover` | **0% false proofs**, 100% offline replay, 100% negative mutation rejection, 0 leakage |
-| **Independent L2 Discoveries** | 0 confirmed L2 (L1 web-checked candidates only) | **≥ 25 independent L2 results** (deduplicated; verified against full-text arXiv PDFs + OEIS; internal audit reports, no paper drafts) |
-| **5,000-Item Benchmark** | 3,529 proved (70.6%), 377 disproved | **≥ 4,000 proved (≥ 80.0%, net ≥ +471 proved)** in pure-symbolic mode |
-| **Lemma Feedback Gain** | `local_hits = 0` on Suites 4–6 | **Net positive solve gain** on Suites 4–6 driven by real `local_hits > 0` (0 leakage) |
-| **Anti-Stagnation Rule** | None | Any sub-direction with 0 L2 results or 0 solve gain across 2 consecutive stages is pruned or replaced by an engine upgrade |
+| Criterion | Stage 7 Baseline | Final Target | Stage 13 Verified Result |
+|---|---|---|---|
+| **Soundness (Hard Gate)** | 0% false proofs, 0 C deps in `verify`, 0 `benchmarks/` refs in `discover` | **0% false proofs**, 100% offline replay, 100% negative mutation rejection, 0 leakage | **MET** — **0% false proofs**, **4,390/4,390 (100%)** fresh-binary offline replay (`+1,867/1,867` `LemmaBank` arm), **100%** negative mutation rejection, **0 C deps** in `verify`, **0 `benchmarks/` refs** in `discover`. |
+| **Independent L2 Discoveries** | 0 confirmed L2 (L1 web-checked candidates only) | **≥ 25 independent L2 results** (deduplicated; verified against full-text arXiv PDFs + OEIS; internal audit reports, no paper drafts) | **MET (`+13`)** — **38 `L2-Confirmed` independent families** (`6` unqualified + `32` corpus-qualified; `8` collapsed method-families) across `27` full-text arXiv e-prints & `226+` live OEIS queries ([CONSOLIDATED_L2_REGISTRY.md](docs/CONSOLIDATED_L2_REGISTRY.md)). |
+| **5,000-Item Benchmark** | 3,529 proved (70.6%), 377 disproved | **≥ 4,000 proved (≥ 80.0%, net ≥ +471 proved)** in pure-symbolic mode | **MET (`+13`)** — **4,013 / 5,000 proved (80.26%, `+484` vs Stage 7 / `+493` vs Stage 9)**, `377` disproved, `610` unknown, `17` timeouts (`--threads 32 --timeout 15`). |
+| **Lemma Feedback Gain** | `local_hits = 0` on Suites 4–6 | **Net positive solve gain** on Suites 4–6 driven by real `local_hits > 0` (0 leakage) | **NOT MET post-Wave-3** — `local_hits = 0`, **`0` net delta** (`1,865` vs `1,865` proved; `1,867` vs `1,867` total solved incl. `2` disproofs; `0` regressions, `hits = 6`, `local_attempts = 95`, `local_term_hits = 402` from `2,141` leak-free lemmas; Stage 8 hit `567_neq_P63` is now solved directly by Wave 3 in `823 ms`; superseded under Anti-Stagnation Rule). |
+| **Anti-Stagnation Rule** | None | Any sub-direction with 0 L2 results or 0 solve gain across 2 consecutive stages is pruned or replaced by an engine upgrade | **MET** — Pruned/replaced reducible CMF/contraction search (`0` L2 in Stages 9–10 -> `+33` L2 in Stages 11–12) and single-step local rewrites (`-1` net in Stage 8 -> `+493` proved via Prover Core Waves 1–3). |
 
 **Novelty levels**:
 - **L1 (Candidate)**: Pure-Rust verified + web search found no exact match.
@@ -111,10 +112,10 @@ Detailed logs are archived in [docs/HISTORY.md](docs/HISTORY.md).
 | **Stage 7** | **Done** | Track A | Multi-phase ($K \ge 3$) `sharp_param` verifier & 6 $K=3/K=4$ sharp theorems (8,110 L0 steps). |
 | **Stage 8** | **Done** | 70% B / 30% A | L2 full-text/OEIS audit (`5` `L2-Confirmed` across `21` arXiv sources + `35` OEIS queries), Row 138 `proved` (`ShiftDeformedTwoIndexSumCert`, `known` via `2610.16844`), & `LocalIndex` upgrade (`local_hits = 1`, `-1` net on Suites 4–6; 0 false proofs). |
 | **Stage 9** | **Done** | 70% B / 30% A | Pure-Rust `creative_telescoping` verifier (`19/19`), `pslq` LLL (`7/7`), `291` `HypergeomTransformCert` + `1,200` `TransformedSeriesCert` (`proved`), `81` `9C` + `36` `9D` PSLQ (`numeric`), `4` $K=3$ `sharp_stage9` theorems, & 5,000-item baseline (`3,520` proved, `1,103` `unknown`); `0` new L2 (cumulative `5`). |
-| **Stage 10** | **Next** | 70% B / 30% A | Pure-Rust Conservative Matrix Field (CMF) + coboundary PCF & irrationality-measure verifier + first Prover Core Upgrade wave. |
-| **Stage 11** | Planned | 30% B / 70% A | Major pure-symbolic prover upgrade targeting the 1,094 `unknown` items (radical elimination, symmetry SOS, parametric shifts) → ≥ 3,800 proved (76%+). |
-| **Stage 12** | Planned | 70% B / 30% A | End-to-end automated pure-symbolic discovery loop (PSLQ + CMF + WZ + hypergeometric) → cumulative ≥ 25 independent L2 results. |
-| **Stage 13** | Planned | Both | Final pure-symbolic prover + lemma-bank integration & full 5,000-item replay → ≥ 4,000 proved (≥ 80%), 0 false proofs. |
+| **Stage 10** | **Done** | 70% B / 30% A | Pure-Rust CMF/coboundary/irrationality verifiers (`480/480` mut. rejected), `80` families (`0` new L2, `67` `Known-Equivalent` + `13` `Known`), & Prover Core Wave 1 (`3,685` proved, `+165` vs Stage 9, `100%` replay). |
+| **Stage 11** | **Done** | 30% B / 70% A | Prover Core Wave 2 (`3,858` proved, `77.16%`, `+173` vs Wave 1, `100%` replay) & `14` new corpus-qualified `L2-Confirmed` families (`11B-1..5`, `11C-1..9`, `204/204` mut. rejected; cumulative `19` L2). |
+| **Stage 12** | **Done** | 70% B / 30% A | Prover Core Wave 3 (`4,013` proved, `80.26%`, `+155` vs Wave 2), kernel cap bump + parabolic `SeidelSternInverseSquare`, & `19` new `L2-Confirmed` families (`3` unqual. `12A-5,9,10` + `16` qual. `12B-1..9, 12C-1..7`; `330/330` mut.; cumulative `38` L2). |
+| **Stage 13** | **Done** | Both | Fresh-binary 5,000-item final acceptance (`4,013` proved, `377` disproved, `0` false proofs, `4,390/4,390` offline replay), post-Wave-3 `LemmaBank` ablation (`2,141` lemmas, `local_hits = 0`, `0` delta), `CONSOLIDATED_L2_REGISTRY.md` (`38` L2), & `STAGE13_FINAL_ACCEPTANCE.md`. |
 
 ### Stage 0 — Scope Cleanup & Plan Reset (Done)
 - Removed graph theory (`star`, `planar`, `isolated`, `sign_mix`, `seven`, `six`, `polygon`,
@@ -378,7 +379,13 @@ Detailed logs are archived in [docs/HISTORY.md](docs/HISTORY.md).
   - **Cumulative `L2-Confirmed` (Stages 8–12)**: **`38`** (`6` unqualified + `32` corpus-qualified; `8` collapsed method-families).
   - Audited by GPT 6.3 Astra strict read-only review via local `codex` CLI (`0 High, 4 Medium, 2 Low`: `M1` kernel-profile split, `M2–M4` rejector/rate/report disclosures, `L1` Depth-2 message, `L2` test `panic!` removal resolved).
 
-### Stage 13 — Final Acceptance Audit & Consolidated L2 Discovery Registry (Next)
-- **Stage 13 (Next)**:
-  - Rebuild and run the consolidated pure-symbolic verification gate across the final codebase (`4,013 / 5,000` proved, `>= 80.0%`, `0%` false proofs, `100%` replay, zero C deps in `verify`, zero benchmark leakage).
-  - Publish the consolidated final L2 Discovery Registry report in `docs/` (`CONSOLIDATED_L2_REGISTRY.md`) indexing all `38` `L2-Confirmed` families (`6` unqualified + `32` corpus-qualified) and final benchmark scoreboard, then close `/goal`.
+### Stage 13 — Final Acceptance Audit & Consolidated L2 Discovery Registry (Done)
+**Deliverables.**
+- **Fresh-binary 5,000-item final acceptance & 100% standalone offline replay ([STAGE13_FINAL_ACCEPTANCE.md](docs/STAGE13_FINAL_ACCEPTANCE.md))**:
+  - Rebuilt `target/release/bench` cleanly (`2027-01-02 15:02:16 +0800`, postdating all `crates/verify/` and `crates/prover/` edits) and ran all 7 suites (`--threads 32 --timeout 15`, `OPENBLAS_NUM_THREADS=1`, `OMP_NUM_THREADS=1`) into `results/stage13_final/`: **`4,013 / 5,000` proved (`80.26%`, `+484` vs Stage 7 / `+493` vs Stage 9)** (`3,680` `minimal_l0` + `13` `real_closed_field` + `320` `pcf`), **`377` disproved (`7.54%`)** (`297` `exact_counterexample` + `80` `pcf`), `610` unknown (`12.20%`), **`0` false proofs**, `17` timeouts, and **`4,390 / 4,390` (`100.0%`) standalone offline replay**.
+  - Verified zero C deps in `crates/verify/` (`cargo tree -p verify --offline`), zero `benchmarks/` references in `crates/discover/`, `cargo fmt --all -- --check`, and `cargo clippy --workspace --all-targets --offline -- -D warnings`.
+- **Leak-free `local_lemma_export` batch & post-Wave-3 `LemmaBank` ablation ([local_lemma_export.rs](crates/discover/src/bin/local_lemma_export.rs))**:
+  - Added Family 20 (`homog_quad_rad_tan`, `64` flat pure-L0 homogeneous rational-tangent & AM-GM radical lemmas across `16` small coprime `(a,b,c)` triples) and exported `2,141` independently verified lemmas (`results/stage13_final/local_lemmas.jsonl`, `100%` `LemmaBank::load_files` reload).
+  - Equal-budget Suites 4–6 ablation (`--threads 32 --timeout 15`, `1,867 / 1,867` [`100%`] offline replay, **0 false proofs**): Suite 4 `746 / 746`, Suite 5 `746 / 746`, Suite 6 `373 / 373` (`hits = 6`, `local_attempts = 95`, `local_term_hits = 402` [`327` arity-2], **`local_hits = 0`**, net delta `0`, `0` regressions; Stage 8 hit `567_neq_P63` is now solved directly by Wave 3 in `823 ms`). Recorded honestly as not met post-Wave-3 and superseded under the Anti-Stagnation Rule.
+- **Consolidated Master L2 Discovery Registry ([CONSOLIDATED_L2_REGISTRY.md](docs/CONSOLIDATED_L2_REGISTRY.md))**:
+  - Indexed all **`38` `L2-Confirmed` independent families** across Stages 8–12 (`6` unqualified: `6C-1/4A`, `6C-2/4B-1`, `6C-3/4B-4`, `12A-5`, `12A-9`, `12A-10`; `32` corpus-qualified: `FC-MS`, `6A-2/6A-3`, `11B-1..5`, `11C-1..9`, `12B-1..9`, `12C-1..7`; `8` conservative collapsed method-families), plus Track A `L1-Only` sharp parametric theorems (`A1–A3`, `5B1`, `5C2`, `7C1`, `7C2`, `9T1–9T4`), Track B Stage 9 `numeric` leads, and all `Known` / `Known-Equivalent` downgrades (`0` credit).

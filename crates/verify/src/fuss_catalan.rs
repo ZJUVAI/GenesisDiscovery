@@ -44,6 +44,19 @@
 //! `[0, u0]` to `[0, z0]` with `B_p(z)^j = (1 - u)^(-j)`. Exact polynomial division at
 //! `u = 0`, exact formal differentiation of `Q(u) + c_log * ln(1 - u)`, and exact
 //! endpoint evaluation close the identity in `Q[u]` and `Q`.
+//!
+//! Likewise, [`ExactNonUnitBinomialSeriesLiftCert`] verified by
+//! [`verify_exact_nonunit_binomial_series_lift`] carries [`crate::EvidenceLevel::Proved`]
+//! for coprime `P > Q >= 1` (`P <= 32`) and iterated denominator powers `1 <= power <= 7`
+//! on the strictly monotone small branch `u0 in Q cap (0, Q / P)` with
+//! `z0 = u0^Q * (1 - u0)^(P - Q)` and `w0 = z0^(1 / Q) = u0 * (1 - u0)^((P - Q) / Q)`.
+//! It certifies the **full generalized Raney infinite series** summing over **all**
+//! integers `m >= 0` (where only the residue class `m = Q * n` equals `C(P * n, Q * n) * z0^n`,
+//! and no residue-class projection is verified). Every polynomial ODE lift step `s = 1..=power`,
+//! exact divisibility by `u` at `u = 0`, cancellation of intermediate logarithm residues
+//! `C_2 = ... = C_{power - 1} = 0`, endpoint evaluation `u0 * V_power(u0)`, and a mandatory
+//! `<= 10^(-20)` exact dyadic interval check (enforcing `<= 10^(-tol)` width on both LHS and RHS
+//! intervals before overlap) are verified independently.
 
 use crate::EvidenceLevel;
 use num_bigint::BigInt;
@@ -73,16 +86,36 @@ pub const MAX_BINOMIAL_P: usize = 25;
 pub const MAX_BINOMIAL_J: usize = 64;
 /// Maximum weighted terms in [`ExactBinomialSeriesLiftCert`].
 pub const MAX_BINOMIAL_TERMS: usize = 32;
+/// Maximum supported numerator multiplier `P` in [`ExactNonUnitBinomialSeriesLiftCert`].
+pub const MAX_NONUNIT_P: usize = 32;
+/// Maximum supported denominator power in [`ExactNonUnitBinomialSeriesLiftCert`].
+pub const MAX_NONUNIT_POWER: usize = 7;
+/// Maximum supported shift `d` in [`ExactNonUnitBinomialSeriesLiftCert`].
+pub const MAX_NONUNIT_SHIFT: usize = 32;
+/// Maximum weighted shift terms in [`ExactNonUnitBinomialSeriesLiftCert`].
+pub const MAX_NONUNIT_TERMS: usize = 16;
+/// Mandatory minimum decimal interval precision (`10^(-20)`) for [`ExactNonUnitBinomialSeriesLiftCert`].
+pub const MIN_NONUNIT_INTERVAL_TOL: u32 = 20;
 
 const MAX_CERT_BITS: u64 = 8192;
 const MAX_INTERVAL_LOG10_TOL: u32 = 64;
 const MAX_INTERVAL_ITERS: u32 = 4096;
 const MAX_INTERVAL_R_BITS: u64 = 24;
 const MAX_INTERVAL_ACCUM_BITS: u64 = 65_536;
+const MAX_NONUNIT_INTERVAL_BITS: u32 = 2048;
 // Trusted rule note (`verify::fuss_catalan` profile):
-// The all-orders Lagrange inversion identity B_p(z)^j = (1 - u)^(-j) under z = u(1 - u)^(p - 1)
-// is a trusted axiom of this profile; the finite n = 0..5 check below is a sanity guard.
+// 1. For unit-denominator lifts (`ExactBinomialSeriesLiftCert`), the all-orders Lagrange
+//    inversion identity B_p(z)^j = (1 - u)^(-j) under z = u * (1 - u)^(p - 1) on 0 < u < 1 / p
+//    is a trusted axiom of this profile; the finite n = 0..5 check below is a sanity guard.
+// 2. For non-unit lifts (`ExactNonUnitBinomialSeriesLiftCert`), the all-orders generalized
+//    Raney / Lagrange-Burmann series-branch identity
+//      Q / (Q - P * u) = sum_{m >= 0} C(P * m / Q, m) * w(u)^m
+//    under w(u) = u * (1 - u)^((P - Q) / Q) (z(u) = w(u)^Q = u^Q * (1 - u)^(P - Q)) on
+//    0 < u < Q / P is a trusted axiom of this profile; the finite m = 0..=8 Taylor check
+//    (Q - P * u) * sum_{m = 0}^{8} C(P * m / Q, m) * w(u)^m == Q (mod u^9) in Q[u] and the
+//    mandatory 10^(-20) exact BigRational interval check are sanity guards.
 const HYPERGEOM_RATIO_CHECK_N: usize = 5;
+const NONUNIT_TAYLOR_CHECK_M: usize = 8;
 
 /// Error returned when a Fuss-Catalan or multi-shift lift certificate is invalid.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -241,6 +274,92 @@ pub struct ExactBinomialSeriesLiftResult {
     pub max_power: usize,
     /// Whether the optional exact rational interval sanity check was executed.
     pub interval_checked: bool,
+}
+
+/// One weighted shift term `(shift, weight)` in an [`ExactNonUnitBinomialSeriesLiftCert`],
+/// representing `weight * sum_{m >= 0} C(P * m / Q, m) * w^(m + Q * shift) / (m + Q * shift)^power`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NonUnitShiftTerm {
+    pub shift: usize,
+    pub weight: BigRational,
+}
+
+/// Exact polynomial ODE step witness `(V_s(u), C_s)` at lift order `s` (`1 <= s <= power`),
+/// representing `K_s(u) = u * V_s(u) + C_s * ln(1 - u)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NonUnitLiftStepWitness {
+    /// Exact rational coefficients of `V_s(u) = sum_k poly[k] * u^k` in `Q[u]`.
+    pub poly: Vec<BigRational>,
+    /// Exact logarithm residue `C_s` multiplying `ln(1 - u)` (`0` for all `s < power`).
+    pub log_coeff: BigRational,
+}
+
+/// End-to-end exact non-unit iterated binomial series lift certificate for coprime `P > Q >= 1`
+/// (`P <= 32`) and denominator power `1 <= power <= 7` on the strictly monotone small branch
+/// `u0 in Q cap (0, Q / P)` with `z0 = u0^Q * (1 - u0)^(P - Q)` and
+/// `w0 = z0^(1 / Q) = u0 * (1 - u0)^((P - Q) / Q)`.
+///
+/// Certifies the **full generalized Raney infinite-series identity** summing over **all**
+/// integers `m >= 0`:
+///
+/// `sum_{m >= 0} C(P * m / Q, m) * sum_i weight_i * w0^(m + Q * shift_i) / (m + Q * shift_i)^power
+///   = claimed_rational + claimed_log_coeff * ln(1 - u0)`,
+///
+/// where `claimed_rational = u0 * V_power(u0)` and `claimed_log_coeff = C_power`.
+/// Note: this is the full generalized Raney sum over all `m >= 0`, NOT the integer-indexed
+/// residue-class subseries `sum_{n >= 0} C(P * n, Q * n) * z0^n / ...`. Only terms in the
+/// residue class `m = Q * n` carry the integer binomial coefficients `C(P * n, Q * n) * z0^n`;
+/// no residue-class projection is performed or verified.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExactNonUnitBinomialSeriesLiftCert {
+    pub p: usize,
+    pub q: usize,
+    pub power: usize,
+    pub u0: BigRational,
+    pub z0: BigRational,
+    pub terms: Vec<NonUnitShiftTerm>,
+    /// Step witnesses for lift orders `s = 1, 2, ..., power` (length `power`).
+    pub steps: Vec<NonUnitLiftStepWitness>,
+    /// Claimed exact rational value `u0 * V_power(u0)`.
+    pub claimed_rational: BigRational,
+    /// Claimed exact coefficient `C_power` of `ln(1 - u0)`.
+    pub claimed_log_coeff: BigRational,
+    /// Exact `BigRational` interval check precision (`10^(-tol)`).
+    /// Mandatory: `None` runs at `tol = 20`; `Some(tol)` requires `20 <= tol <= 64`.
+    #[serde(default)]
+    pub interval_check_log10_tol: Option<u32>,
+}
+
+/// Verified verdict returned by [`verify_exact_nonunit_binomial_series_lift`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExactNonUnitBinomialSeriesLiftResult {
+    /// Formal evidence level (always [`EvidenceLevel::Proved`] on success).
+    pub evidence: EvidenceLevel,
+    /// Verified coprime numerator multiplier `P`.
+    pub p: usize,
+    /// Verified coprime denominator multiplier `Q`.
+    pub q: usize,
+    /// Verified iterated denominator power `1 <= power <= 7`.
+    pub power: usize,
+    /// Verified branch parameter `u0` in `(0, Q / P)`.
+    pub u0: BigRational,
+    /// Verified evaluation point `z0 = u0^Q * (1 - u0)^(P - Q)`.
+    pub z0: BigRational,
+    /// Exact contraction ratio `rho = z0 * P^P / (Q^Q * (P - Q)^(P - Q))` in `(0, 1)`.
+    pub contraction_ratio: BigRational,
+    /// Verified exact rational part `u0 * V_power(u0)`.
+    pub rational_part: BigRational,
+    /// Verified exact coefficient `C_power` of `ln(1 - u0)`.
+    pub log_coeff: BigRational,
+    /// True when `log_coeff == 0` (the series evaluates to a pure rational number).
+    pub is_pure_rational: bool,
+    /// Maximum shift `max_i shift_i`.
+    pub max_shift: usize,
+    /// Executed mandatory exact `BigRational` interval precision `tol >= 20`.
+    pub interval_log10_tol: u32,
 }
 
 fn int(v: usize) -> BigRational {
@@ -1449,6 +1568,731 @@ pub fn check_exact_binomial_series_interval(
     run_exact_binomial_interval_check(cert, &result.contraction_ratio, log10_tol)
 }
 
+fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+/// Compute the exact generalized binomial coefficient `C(alpha, k) = prod_{i = 0}^{k - 1} (alpha - i) / k!`
+/// in `BigRational`.
+fn generalized_binomial_rat(alpha: &BigRational, k: usize) -> BigRational {
+    let mut acc = BigRational::one();
+    for i in 0..k {
+        acc *= alpha - int(i);
+        acc /= int(i + 1);
+    }
+    acc
+}
+
+/// Compute the exact generalized Raney / Fuss-Catalan coefficient `c_m(P, Q) = C(P * m / Q, m)`
+/// for coprime `P > Q >= 1`. At `m = Q * n`, this equals the exact integer `C(P * n, Q * n)`.
+pub fn generalized_raney_coeff(
+    p: usize,
+    q: usize,
+    m: usize,
+) -> Result<BigRational, FussCatalanError> {
+    if !(1..=MAX_NONUNIT_P).contains(&p) || q == 0 || q >= p || gcd_usize(p, q) != 1 {
+        return Err(FussCatalanError::InvalidParameters(format!(
+            "(P, Q) = ({p}, {q}) must satisfy 1 <= Q < P <= {MAX_NONUNIT_P} and gcd(P, Q) == 1"
+        )));
+    }
+    let Some(pm) = p.checked_mul(m) else {
+        return Err(FussCatalanError::InvalidParameters(
+            "overflow computing P * m".into(),
+        ));
+    };
+    let alpha = BigRational::new(BigInt::from(pm), BigInt::from(q));
+    Ok(generalized_binomial_rat(&alpha, m))
+}
+
+/// Exact `Q`-stride step multiplier `c_{m + Q}(P, Q) / c_m(P, Q)` satisfying
+/// `(c_{m + Q} / c_m) * (Q^Q * (P - Q)^(P - Q) / P^P) <= 1` unconditionally for all `m >= 0`.
+fn nonunit_q_stride_coeff_ratio(
+    p: usize,
+    q: usize,
+    m: usize,
+) -> Result<BigRational, FussCatalanError> {
+    let r = p - q;
+    let mut numer = BigInt::one();
+    for j in 1..=p {
+        let Some(term) = p
+            .checked_mul(m)
+            .and_then(|v| v.checked_add(q.checked_mul(j)?))
+        else {
+            return Err(FussCatalanError::IntervalCheckFailed(
+                "overflow in non-unit Q-stride ratio numerator".into(),
+            ));
+        };
+        numer *= BigInt::from(term);
+    }
+    let mut denom = BigInt::one();
+    for j in 1..=q {
+        let Some(term) = q
+            .checked_mul(m)
+            .and_then(|v| v.checked_add(q.checked_mul(j)?))
+        else {
+            return Err(FussCatalanError::IntervalCheckFailed(
+                "overflow in non-unit Q-stride ratio denominator".into(),
+            ));
+        };
+        denom *= BigInt::from(term);
+    }
+    for j in 1..=r {
+        let Some(term) = r
+            .checked_mul(m)
+            .and_then(|v| v.checked_add(q.checked_mul(j)?))
+        else {
+            return Err(FussCatalanError::IntervalCheckFailed(
+                "overflow in non-unit Q-stride ratio denominator".into(),
+            ));
+        };
+        denom *= BigInt::from(term);
+    }
+    Ok(BigRational::new(numer, denom))
+}
+
+fn poly_eval_horner(poly: &[BigRational], x: &BigRational) -> BigRational {
+    let mut acc = BigRational::zero();
+    for coeff in poly.iter().rev() {
+        acc = &acc * x + coeff;
+    }
+    acc
+}
+
+fn floor_div_bigint(a: &BigInt, b: &BigInt) -> BigInt {
+    let q = a / b;
+    let r = a % b;
+    if r.is_negative() {
+        q - BigInt::one()
+    } else {
+        q
+    }
+}
+
+fn ceil_div_bigint(a: &BigInt, b: &BigInt) -> BigInt {
+    let q = a / b;
+    let r = a % b;
+    if r.is_positive() {
+        q + BigInt::one()
+    } else {
+        q
+    }
+}
+
+/// Outward-rounded dyadic interval `[lo / 2^bits, hi / 2^bits]` enclosing `q`.
+fn rat_to_dyadic(q: &BigRational, bits: u32) -> (BigInt, BigInt) {
+    let scaled = q.numer() << bits;
+    let lo = floor_div_bigint(&scaled, q.denom());
+    let hi = ceil_div_bigint(&scaled, q.denom());
+    (lo, hi)
+}
+
+/// Outward-rounded multiplication of two non-negative dyadic intervals at fixed scale `2^bits`.
+fn dyadic_mul_nonneg(
+    a: &(BigInt, BigInt),
+    b: &(BigInt, BigInt),
+    bits: u32,
+    mask: &BigInt,
+) -> (BigInt, BigInt) {
+    let lo = (&a.0 * &b.0) >> bits;
+    let hi = (&a.1 * &b.1 + mask) >> bits;
+    (lo, hi)
+}
+
+fn dyadic_pow_nonneg(
+    base: &(BigInt, BigInt),
+    mut exp: usize,
+    bits: u32,
+    mask: &BigInt,
+) -> (BigInt, BigInt) {
+    let one_dy = BigInt::one() << bits;
+    let mut acc = (one_dy.clone(), one_dy);
+    let mut cur = base.clone();
+    while exp > 0 {
+        if exp & 1 == 1 {
+            acc = dyadic_mul_nonneg(&acc, &cur, bits, mask);
+        }
+        exp >>= 1;
+        if exp > 0 {
+            cur = dyadic_mul_nonneg(&cur, &cur, bits, mask);
+        }
+    }
+    acc
+}
+
+/// Exact integer `q`-th root `floor(n^(1 / q))` for non-negative `BigInt` `n` and `q >= 1`.
+fn bigint_nth_root_floor(n: &BigInt, q: usize) -> BigInt {
+    if n.is_zero() || q == 1 {
+        return n.clone();
+    }
+    let q_u32 = q as u32;
+    let q_big = BigInt::from(q);
+    let qm1_big = BigInt::from(q - 1);
+    let init_bits = n.bits().div_ceil(q as u64);
+    let mut x = BigInt::one() << (init_bits as usize);
+    loop {
+        let x_qm1 = x.pow(q_u32 - 1);
+        let next = (&qm1_big * &x + n / &x_qm1) / &q_big;
+        if next >= x {
+            break;
+        }
+        x = next;
+    }
+    while x.pow(q_u32) > *n {
+        x -= BigInt::one();
+    }
+    while (&x + BigInt::one()).pow(q_u32) <= *n {
+        x += BigInt::one();
+    }
+    x
+}
+
+/// Compute an exact outward-rounded dyadic interval `[lo / 2^bits, hi / 2^bits]` bracketing
+/// `w0 = z0^(1 / q)` for `z0 > 0`, verified directly against `lo^q <= z0 * 2^(q*bits) <= hi^q`.
+fn dyadic_nth_root_pos(
+    z0: &BigRational,
+    q: usize,
+    bits: u32,
+) -> Result<(BigInt, BigInt), FussCatalanError> {
+    let Some(total_shift) = (q as u32).checked_mul(bits) else {
+        return Err(FussCatalanError::IntervalCheckFailed(
+            "shift overflow computing w0 root".into(),
+        ));
+    };
+    let scaled_num = z0.numer() << total_shift;
+    let s_lo = floor_div_bigint(&scaled_num, z0.denom());
+    let s_hi = ceil_div_bigint(&scaled_num, z0.denom());
+    let r_lo = bigint_nth_root_floor(&s_lo, q);
+    let mut r_hi = r_lo.clone();
+    let q_u32 = q as u32;
+    while r_hi.pow(q_u32) < s_hi {
+        r_hi += BigInt::one();
+    }
+    // Independent exact BigRational verification: (r_lo / 2^bits)^q <= z0 <= (r_hi / 2^bits)^q.
+    let scale_pow = BigInt::one() << total_shift;
+    let lo_pow = BigRational::new(r_lo.pow(q_u32), scale_pow.clone());
+    let hi_pow = BigRational::new(r_hi.pow(q_u32), scale_pow);
+    if lo_pow > *z0 || hi_pow < *z0 {
+        return Err(FussCatalanError::IntervalCheckFailed(
+            "dyadic Q-th root bracket failed exact z0 verification".into(),
+        ));
+    }
+    Ok((r_lo, r_hi))
+}
+
+fn rational_mag_bits(r: &BigRational) -> u64 {
+    if r.is_zero() {
+        0
+    } else {
+        r.numer()
+            .bits()
+            .saturating_sub(r.denom().bits())
+            .saturating_add(1)
+    }
+}
+
+fn run_nonunit_binomial_interval_check(
+    cert: &ExactNonUnitBinomialSeriesLiftCert,
+    rho: &BigRational,
+    log10_tol: u32,
+) -> Result<(), FussCatalanError> {
+    if !(MIN_NONUNIT_INTERVAL_TOL..=MAX_INTERVAL_LOG10_TOL).contains(&log10_tol) {
+        return Err(FussCatalanError::IntervalCheckFailed(format!(
+            "log10_tol = {log10_tol} must be in {MIN_NONUNIT_INTERVAL_TOL}..={MAX_INTERVAL_LOG10_TOL}"
+        )));
+    }
+    if !within_bits(&cert.u0, MAX_INTERVAL_R_BITS) {
+        return Err(FussCatalanError::InvalidRational);
+    }
+
+    let max_weight_mag = cert
+        .terms
+        .iter()
+        .map(|t| rational_mag_bits(&t.weight))
+        .max()
+        .unwrap_or(0);
+    let log_coeff_mag = rational_mag_bits(&cert.claimed_log_coeff);
+    let max_scale_bits = max_weight_mag.max(log_coeff_mag);
+    let required_bits = u64::from(log10_tol) * 4 + 128 + max_scale_bits;
+    let bits: u32 = required_bits.min(u64::from(MAX_NONUNIT_INTERVAL_BITS)) as u32;
+    let one_dy = BigInt::one() << bits;
+    let mask = &one_dy - BigInt::one();
+    let eps_rat = BigRational::new(BigInt::one(), BigInt::from(10u32).pow(log10_tol));
+    let quarter_eps_rat = &eps_rat / int(4);
+    let (eps_dy_lo, _) = rat_to_dyadic(&eps_rat, bits);
+    let (quarter_eps_dy_lo, _) = rat_to_dyadic(&quarter_eps_rat, bits);
+    if eps_dy_lo.is_zero() || quarter_eps_dy_lo.is_zero() {
+        return Err(FussCatalanError::IntervalCheckFailed(
+            "dyadic precision insufficient to represent tolerance".into(),
+        ));
+    }
+    let one_minus_rho_inv = (BigRational::one() - rho).recip();
+    let inv_one_minus_rho_dy = rat_to_dyadic(&one_minus_rho_inv, bits);
+
+    let w_dy = dyadic_nth_root_pos(&cert.z0, cert.q, bits)?;
+
+    struct NonUnitTermState {
+        q_shift: usize,
+        weight_pos: bool,
+        weight_abs_dy: (BigInt, BigInt),
+        w_shift_dy: (BigInt, BigInt),
+    }
+
+    let mut term_states = Vec::with_capacity(cert.terms.len());
+    for term in &cert.terms {
+        let q_shift = cert.q.checked_mul(term.shift).ok_or_else(|| {
+            FussCatalanError::IntervalCheckFailed("overflow computing Q * shift".into())
+        })?;
+        let w_shift_dy = dyadic_pow_nonneg(&w_dy, q_shift, bits, &mask);
+        let weight_abs = term.weight.abs();
+        term_states.push(NonUnitTermState {
+            q_shift,
+            weight_pos: term.weight.is_positive(),
+            weight_abs_dy: rat_to_dyadic(&weight_abs, bits),
+            w_shift_dy,
+        });
+    }
+
+    // Initialize t_dy[r] = c_r(P, Q) * w0^r for ALL residue classes r = 0..Q.
+    // This sums the full generalized Raney series over all integers m >= 0
+    // (where only r = 0, i.e. m = Q * n, carries the integer binomial C(P * n, Q * n)).
+    let mut t_dy: Vec<(BigInt, BigInt)> = Vec::with_capacity(cert.q);
+    for r in 0..cert.q {
+        let c_r = generalized_raney_coeff(cert.p, cert.q, r)?;
+        let c_r_dy = rat_to_dyadic(&c_r, bits);
+        let w_r_dy = dyadic_pow_nonneg(&w_dy, r, bits, &mask);
+        t_dy.push(dyadic_mul_nonneg(&c_r_dy, &w_r_dy, bits, &mask));
+    }
+
+    let power_u32 = cert.power as u32;
+    let mut lhs_lo = BigInt::zero();
+    let mut lhs_hi = BigInt::zero();
+    let mut block_n: usize = 0;
+
+    let (lhs_final_lo, lhs_final_hi) = loop {
+        // Accumulate every index m = Q * block_n + r across all r = 0..Q (full generalized Raney sum).
+        for (r, t_r) in t_dy.iter().enumerate() {
+            let m = cert
+                .q
+                .checked_mul(block_n)
+                .and_then(|v| v.checked_add(r))
+                .ok_or_else(|| {
+                    FussCatalanError::IntervalCheckFailed("series index overflow".into())
+                })?;
+            for ts in &term_states {
+                let lin = m.checked_add(ts.q_shift).ok_or_else(|| {
+                    FussCatalanError::IntervalCheckFailed("denominator overflow".into())
+                })?;
+                let den = BigInt::from(lin).pow(power_u32);
+                let prod = dyadic_mul_nonneg(t_r, &ts.w_shift_dy, bits, &mask);
+                let weighted = dyadic_mul_nonneg(&prod, &ts.weight_abs_dy, bits, &mask);
+                let term_lo = floor_div_bigint(&weighted.0, &den);
+                let term_hi = ceil_div_bigint(&weighted.1, &den);
+                if ts.weight_pos {
+                    lhs_lo += term_lo;
+                    lhs_hi += term_hi;
+                } else {
+                    lhs_lo -= term_hi;
+                    lhs_hi -= term_lo;
+                }
+            }
+        }
+
+        // Advance each residue class r -> r + Q using the exact Q-stride multiplier (c_{m+Q}/c_m) * z0.
+        let next_block = block_n.checked_add(1).ok_or_else(|| {
+            FussCatalanError::IntervalCheckFailed("block counter overflow".into())
+        })?;
+        for (r, t_r) in t_dy.iter_mut().enumerate() {
+            let m = cert.q * block_n + r;
+            let coeff_ratio = nonunit_q_stride_coeff_ratio(cert.p, cert.q, m)?;
+            let step_mult = coeff_ratio * &cert.z0;
+            let mult_dy = rat_to_dyadic(&step_mult, bits);
+            *t_r = dyadic_mul_nonneg(t_r, &mult_dy, bits, &mask);
+        }
+
+        // Compute exact Q-stride geometric tail upper bound covering all m >= Q * next_block:
+        // since (c_{m+Q}/c_m) * z0 <= rho < 1 for all m >= 0, each residue class r sums to at most
+        // (t_hi[r] * w_hi^(Q*d) * |weight| / (Q*next_block + r + Q*d)^power) / (1 - rho).
+        let mut tail_hi = BigInt::zero();
+        for (r, t_r) in t_dy.iter().enumerate() {
+            let m_next = cert.q * next_block + r;
+            for ts in &term_states {
+                let lin = m_next + ts.q_shift;
+                let den = BigInt::from(lin).pow(power_u32);
+                let prod = dyadic_mul_nonneg(t_r, &ts.w_shift_dy, bits, &mask);
+                let weighted = dyadic_mul_nonneg(&prod, &ts.weight_abs_dy, bits, &mask);
+                let scaled = dyadic_mul_nonneg(&weighted, &inv_one_minus_rho_dy, bits, &mask);
+                tail_hi += ceil_div_bigint(&scaled.1, &den);
+            }
+        }
+
+        if tail_hi <= quarter_eps_dy_lo {
+            let tot_lo = &lhs_lo - &tail_hi;
+            let tot_hi = &lhs_hi + &tail_hi;
+            let lhs_width = &tot_hi - &tot_lo;
+            if lhs_width <= eps_dy_lo {
+                break (tot_lo, tot_hi);
+            }
+            return Err(FussCatalanError::IntervalCheckFailed(
+                "LHS dyadic interval width exceeded declared 10^(-tol) tolerance".into(),
+            ));
+        }
+
+        if next_block >= MAX_INTERVAL_ITERS as usize {
+            return Err(FussCatalanError::IntervalCheckFailed(
+                "non-unit series exceeded maximum iteration count".into(),
+            ));
+        }
+        block_n = next_block;
+    };
+
+    // Evaluate RHS = claimed_rational + claimed_log_coeff * ln(1 - u0) using
+    // ln(1 - u0) = -sum_{k >= 1} u0^k / k with exact geometric tail bound.
+    let (mut rhs_lo, mut rhs_hi) = rat_to_dyadic(&cert.claimed_rational, bits);
+    if !cert.claimed_log_coeff.is_zero() {
+        let log_pos = cert.claimed_log_coeff.is_positive();
+        let c_abs_dy = rat_to_dyadic(&cert.claimed_log_coeff.abs(), bits);
+        let u0_dy = rat_to_dyadic(&cert.u0, bits);
+        let inv_one_minus_u0_dy = rat_to_dyadic(&(BigRational::one() - &cert.u0).recip(), bits);
+        let mut u_pow_dy = u0_dy.clone();
+        let mut k: usize = 1;
+        let log_tail_hi = loop {
+            let k_big = BigInt::from(k);
+            let term_num = dyadic_mul_nonneg(&c_abs_dy, &u_pow_dy, bits, &mask);
+            let term_lo = floor_div_bigint(&term_num.0, &k_big);
+            let term_hi = ceil_div_bigint(&term_num.1, &k_big);
+            // Note: ln(1 - u0) = -sum u0^k / k, so +c * ln(1 - u0) subtracts c * u0^k / k.
+            if log_pos {
+                rhs_lo -= term_hi;
+                rhs_hi -= term_lo;
+            } else {
+                rhs_lo += term_lo;
+                rhs_hi += term_hi;
+            }
+            u_pow_dy = dyadic_mul_nonneg(&u_pow_dy, &u0_dy, bits, &mask);
+            let next_k = k.checked_add(1).ok_or_else(|| {
+                FussCatalanError::IntervalCheckFailed("log counter overflow".into())
+            })?;
+            let tail_num = dyadic_mul_nonneg(
+                &dyadic_mul_nonneg(&c_abs_dy, &u_pow_dy, bits, &mask),
+                &inv_one_minus_u0_dy,
+                bits,
+                &mask,
+            );
+            let tail_hi = ceil_div_bigint(&tail_num.1, &BigInt::from(next_k));
+            if tail_hi <= quarter_eps_dy_lo {
+                break tail_hi;
+            }
+            if next_k >= MAX_INTERVAL_ITERS as usize {
+                return Err(FussCatalanError::IntervalCheckFailed(
+                    "log series exceeded maximum iteration count".into(),
+                ));
+            }
+            k = next_k;
+        };
+        rhs_lo -= &log_tail_hi;
+        rhs_hi += &log_tail_hi;
+    }
+
+    // Enforce declared 10^(-tol) interval width on BOTH LHS and RHS before accepting overlap.
+    let lhs_width = &lhs_final_hi - &lhs_final_lo;
+    let rhs_width = &rhs_hi - &rhs_lo;
+    if lhs_width > eps_dy_lo || rhs_width > eps_dy_lo {
+        return Err(FussCatalanError::IntervalCheckFailed(
+            "dyadic interval width exceeded declared 10^(-tol) tolerance".into(),
+        ));
+    }
+
+    // Verified intervals [lhs_final_lo, lhs_final_hi] and [rhs_lo, rhs_hi] must overlap.
+    if lhs_final_lo <= rhs_hi && rhs_lo <= lhs_final_hi {
+        Ok(())
+    } else {
+        Err(FussCatalanError::IntervalCheckFailed(
+            "non-unit binomial series partial sums disagree beyond exact tail bound".into(),
+        ))
+    }
+}
+
+/// Verify an [`ExactNonUnitBinomialSeriesLiftCert`] for the full generalized Raney series
+/// over all `m >= 0` (no residue-class projection to `m = Q * n`) and return
+/// [`EvidenceLevel::Proved`] on success.
+///
+/// Independently checks:
+/// 1. Coprime `1 <= Q < P <= 32`, `1 <= power <= 7`, unique shifts `1 <= shift <= 32`,
+///    small-branch `0 < u0 < Q / P`, exact `z0 == u0^Q * (1 - u0)^(P - Q)`, contraction ratio
+///    `0 < rho = z0 * P^P / (Q^Q * (P - Q)^(P - Q)) < 1`, and monotonicity derivative
+///    `z'(u) == u^(Q - 1) * (1 - u)^(P - Q - 1) * (Q - P * u)` in `Q[u]`.
+/// 2. Finite-prefix `m = 0..=8` Taylor sanity guard:
+///    `(Q - P * u) * sum_{m = 0}^{8} C(P * m / Q, m) * w(u)^m == Q (mod u^9)` in `Q[u]`
+///    for `w(u) = u * (1 - u)^((P - Q) / Q)`.
+/// 3. Every polynomial ODE lift step `s = 1..=power` in `Q[u]`, exact divisibility by `u`
+///    at `u = 0`, and exact cancellation of intermediate logarithm residues `C_s == 0` (`s < power`).
+/// 4. Exact endpoint evaluation `u0 * V_power(u0) == claimed_rational` and
+///    `C_power == claimed_log_coeff`.
+/// 5. Mandatory exact dyadic interval consistency check for the full generalized Raney sum
+///    over all `m >= 0`, enforcing `<= 10^(-tol)` (`tol >= 20`) width on both LHS and RHS
+///    intervals before accepting overlap.
+pub fn verify_exact_nonunit_binomial_series_lift(
+    cert: &ExactNonUnitBinomialSeriesLiftCert,
+) -> Result<ExactNonUnitBinomialSeriesLiftResult, FussCatalanError> {
+    // 1. Parameter, coprimality, bit-size, and small-branch checks.
+    if !(2..=MAX_NONUNIT_P).contains(&cert.p)
+        || cert.q == 0
+        || cert.q >= cert.p
+        || gcd_usize(cert.p, cert.q) != 1
+    {
+        return Err(FussCatalanError::InvalidParameters(format!(
+            "(P, Q) = ({}, {}) must satisfy 1 <= Q < P <= {MAX_NONUNIT_P} and gcd(P, Q) == 1",
+            cert.p, cert.q
+        )));
+    }
+    if !(1..=MAX_NONUNIT_POWER).contains(&cert.power) {
+        return Err(FussCatalanError::InvalidParameters(format!(
+            "power = {} must be in 1..={MAX_NONUNIT_POWER}",
+            cert.power
+        )));
+    }
+    if cert.terms.is_empty() || cert.terms.len() > MAX_NONUNIT_TERMS {
+        return Err(FussCatalanError::InvalidParameters(format!(
+            "terms count {} must be in 1..={MAX_NONUNIT_TERMS}",
+            cert.terms.len()
+        )));
+    }
+    if cert.steps.len() != cert.power {
+        return Err(FussCatalanError::InvalidParameters(format!(
+            "expected {} ODE lift steps for power {}, got {}",
+            cert.power,
+            cert.power,
+            cert.steps.len()
+        )));
+    }
+    if !within_bits(&cert.u0, MAX_CERT_BITS)
+        || !within_bits(&cert.z0, MAX_CERT_BITS)
+        || !within_bits(&cert.claimed_rational, MAX_CERT_BITS)
+        || !within_bits(&cert.claimed_log_coeff, MAX_CERT_BITS)
+    {
+        return Err(FussCatalanError::InvalidRational);
+    }
+
+    let mut seen_shift = BTreeSet::new();
+    let mut max_shift: usize = 0;
+    for term in &cert.terms {
+        if !(1..=MAX_NONUNIT_SHIFT).contains(&term.shift) {
+            return Err(FussCatalanError::InvalidParameters(format!(
+                "shift = {} must be in 1..={MAX_NONUNIT_SHIFT}",
+                term.shift
+            )));
+        }
+        if !within_bits(&term.weight, MAX_CERT_BITS) {
+            return Err(FussCatalanError::InvalidRational);
+        }
+        if term.weight.is_zero() {
+            return Err(FussCatalanError::InvalidParameters(
+                "shift term weight must be non-zero".into(),
+            ));
+        }
+        if !seen_shift.insert(term.shift) {
+            return Err(FussCatalanError::DuplicateShift(term.shift));
+        }
+        if term.shift > max_shift {
+            max_shift = term.shift;
+        }
+    }
+
+    let r_exp = cert.p - cert.q;
+    let p_rat = int(cert.p);
+    let q_rat = int(cert.q);
+    let q_minus_p_u0 = &q_rat - &p_rat * &cert.u0;
+    let one_minus_u0 = BigRational::one() - &cert.u0;
+    if !cert.u0.is_positive() || !q_minus_p_u0.is_positive() || !one_minus_u0.is_positive() {
+        return Err(FussCatalanError::OutOfSmallBranch);
+    }
+    let expected_z0 = cert.u0.pow(cert.q as i32) * one_minus_u0.pow(r_exp as i32);
+    if cert.z0 != expected_z0 {
+        return Err(FussCatalanError::ZPointMismatch);
+    }
+    let z_max = BigRational::new(
+        BigInt::from(cert.q).pow(cert.q as u32) * BigInt::from(r_exp).pow(r_exp as u32),
+        BigInt::from(cert.p).pow(cert.p as u32),
+    );
+    let rho = &cert.z0 / &z_max;
+    if !rho.is_positive() || rho >= BigRational::one() {
+        return Err(FussCatalanError::OutOfSmallBranch);
+    }
+
+    // Strict monotonicity ODE identity in Q[u]:
+    // d/du [u^Q * (1 - u)^(P - Q)] == u^(Q - 1) * (1 - u)^(P - Q - 1) * (Q - P * u).
+    let one_minus_u = vec![BigRational::one(), -BigRational::one()];
+    let q_minus_pu = vec![q_rat.clone(), -p_rat.clone()];
+    let u_qm1 = monomial_r(cert.q - 1, BigRational::one());
+    let u_q = monomial_r(cert.q, BigRational::one());
+    let s_rm1 = poly_pow(&one_minus_u, r_exp - 1);
+    let s_r = poly_mul(&s_rm1, &one_minus_u);
+    let z_poly = poly_mul(&u_q, &s_r);
+    let expected_dz = poly_mul(&poly_mul(&u_qm1, &s_rm1), &q_minus_pu);
+    if poly_deriv(&z_poly) != expected_dz {
+        return Err(FussCatalanError::GeneratingFunctionOdeMismatch);
+    }
+
+    // 2. Finite-prefix m = 0..=8 Taylor check in Q[u] / (u^9):
+    //    (Q - P * u) * sum_{m = 0}^{8} C(P * m / Q, m) * w(u)^m == Q (mod u^9),
+    //    where w(u) = u * (1 - u)^((P - Q) / Q).
+    let alpha = BigRational::new(BigInt::from(r_exp), BigInt::from(cert.q));
+    let mut w_trunc = vec![BigRational::zero(); NONUNIT_TAYLOR_CHECK_M + 1];
+    for (k, slot) in w_trunc.iter_mut().enumerate().skip(1) {
+        let sign = if (k - 1) % 2 == 1 {
+            -BigRational::one()
+        } else {
+            BigRational::one()
+        };
+        *slot = sign * generalized_binomial_rat(&alpha, k - 1);
+    }
+    let w_trunc = poly_trim(w_trunc);
+
+    let mut series_trunc = Vec::new();
+    let mut w_pow_trunc = vec![BigRational::one()];
+    for m in 0..=NONUNIT_TAYLOR_CHECK_M {
+        let c_m = generalized_raney_coeff(cert.p, cert.q, m)?;
+        if !c_m.is_positive() {
+            return Err(FussCatalanError::HypergeometricRatioMismatch { j: cert.q, n: m });
+        }
+        series_trunc = poly_add(&series_trunc, &poly_scale(&w_pow_trunc, &c_m));
+        if m < NONUNIT_TAYLOR_CHECK_M {
+            w_pow_trunc = poly_mul_trunc(&w_pow_trunc, &w_trunc, NONUNIT_TAYLOR_CHECK_M);
+        }
+    }
+    let taylor_prod = poly_mul_trunc(&q_minus_pu, &series_trunc, NONUNIT_TAYLOR_CHECK_M);
+    if taylor_prod != vec![q_rat.clone()] {
+        return Err(FussCatalanError::HypergeometricRatioMismatch {
+            j: cert.q,
+            n: NONUNIT_TAYLOR_CHECK_M,
+        });
+    }
+
+    // 3. Verify every polynomial ODE step s = 1..=power in Q[u], exact divisibility by u at u = 0,
+    //    and exact cancellation of intermediate logarithm residues C_s == 0 (s < power).
+    let max_poly_len = cert
+        .p
+        .checked_mul(max_shift)
+        .and_then(|v| v.checked_add(2))
+        .ok_or_else(|| {
+            FussCatalanError::InvalidParameters("overflow computing max polynomial degree".into())
+        })?;
+    let u_poly = vec![BigRational::zero(), BigRational::one()];
+    let q_one_minus_u = poly_scale(&one_minus_u, &q_rat);
+
+    // Step s = 1: (u * V_1(u))' == sum_i w_i * u^(Q * d_i - 1) * (1 - u)^((P - Q) * d_i - 1), C_1 == 0.
+    let step1 = &cert.steps[0];
+    if step1.poly.len() > max_poly_len {
+        return Err(FussCatalanError::WitnessLengthMismatch {
+            step: 1,
+            expected: max_poly_len,
+            got: step1.poly.len(),
+        });
+    }
+    if !within_bits(&step1.log_coeff, MAX_CERT_BITS)
+        || step1.poly.iter().any(|c| !within_bits(c, MAX_CERT_BITS))
+    {
+        return Err(FussCatalanError::InvalidRational);
+    }
+    if !step1.log_coeff.is_zero() {
+        return Err(FussCatalanError::UncanceledLogResidue { step: 1 });
+    }
+    let mut rhs1 = Vec::new();
+    for term in &cert.terms {
+        let a_exp = cert.q * term.shift - 1;
+        let b_exp = r_exp * term.shift - 1;
+        let base_term = poly_mul(
+            &monomial_r(a_exp, BigRational::one()),
+            &poly_pow(&one_minus_u, b_exp),
+        );
+        rhs1 = poly_add(&rhs1, &poly_scale(&base_term, &term.weight));
+    }
+    let v1_trimmed = poly_trim(step1.poly.clone());
+    let k1 = poly_mul(&u_poly, &v1_trimmed);
+    if poly_div_exact_u(&k1)? != v1_trimmed {
+        return Err(FussCatalanError::ZeroPoleNotDivisible);
+    }
+    if poly_deriv(&k1) != rhs1 {
+        return Err(FussCatalanError::StepIdentityMismatch { step: 1 });
+    }
+
+    let mut prev_k = k1;
+    for (idx, step) in cert.steps.iter().enumerate().skip(1) {
+        let order = idx + 1;
+        if step.poly.len() > max_poly_len {
+            return Err(FussCatalanError::WitnessLengthMismatch {
+                step: order,
+                expected: max_poly_len,
+                got: step.poly.len(),
+            });
+        }
+        if !within_bits(&step.log_coeff, MAX_CERT_BITS)
+            || step.poly.iter().any(|c| !within_bits(c, MAX_CERT_BITS))
+        {
+            return Err(FussCatalanError::InvalidRational);
+        }
+
+        // Confirm exact divisibility by u at u = 0 so the u = 0 pole cancels identically.
+        let v_prev = poly_div_exact_u(&prev_k)?;
+
+        // Check exact polynomial ODE identity in Q[u]:
+        // Q * (1 - u) * d/du[u * V_s(u)] - Q * C_s == (Q - P * u) * V_{s - 1}(u).
+        let v_cur = poly_trim(step.poly.clone());
+        let k_cur = poly_mul(&u_poly, &v_cur);
+        if poly_div_exact_u(&k_cur)? != v_cur {
+            return Err(FussCatalanError::ZeroPoleNotDivisible);
+        }
+        let dk_cur = poly_deriv(&k_cur);
+        let q_cs = vec![&q_rat * &step.log_coeff];
+        let lhs = poly_sub(&poly_mul(&q_one_minus_u, &dk_cur), &q_cs);
+        let rhs = poly_mul(&q_minus_pu, &v_prev);
+        if lhs != rhs {
+            return Err(FussCatalanError::StepIdentityMismatch { step: order });
+        }
+
+        if order < cert.power && !step.log_coeff.is_zero() {
+            return Err(FussCatalanError::UncanceledLogResidue { step: order });
+        }
+        prev_k = k_cur;
+    }
+
+    // 4. Exact endpoint evaluation at u = u0: u0 * V_power(u0) == claimed_rational, C_power == claimed_log_coeff.
+    let final_step = cert
+        .steps
+        .last()
+        .ok_or(FussCatalanError::ClosedFormMismatch)?;
+    let rational_part = &cert.u0 * poly_eval_horner(&final_step.poly, &cert.u0);
+    if rational_part != cert.claimed_rational || final_step.log_coeff != cert.claimed_log_coeff {
+        return Err(FussCatalanError::EndpointMismatch);
+    }
+
+    // 5. Mandatory exact BigRational interval consistency check (>= 10^(-20)).
+    let tol = cert
+        .interval_check_log10_tol
+        .unwrap_or(MIN_NONUNIT_INTERVAL_TOL);
+    run_nonunit_binomial_interval_check(cert, &rho, tol)?;
+
+    Ok(ExactNonUnitBinomialSeriesLiftResult {
+        evidence: EvidenceLevel::Proved,
+        p: cert.p,
+        q: cert.q,
+        power: cert.power,
+        u0: cert.u0.clone(),
+        z0: cert.z0.clone(),
+        contraction_ratio: rho,
+        is_pure_rational: cert.claimed_log_coeff.is_zero(),
+        rational_part,
+        log_coeff: cert.claimed_log_coeff.clone(),
+        max_shift,
+        interval_log10_tol: tol,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2254,6 +3098,464 @@ mod tests {
         let res = verify_exact_binomial_series_lift(&decoded)?;
         assert_eq!(res.evidence, EvidenceLevel::Proved);
         assert!(!res.interval_checked);
+        Ok(())
+    }
+
+    fn poly_integrate_test(p: &[BigRational]) -> Vec<BigRational> {
+        if p.is_empty() {
+            return Vec::new();
+        }
+        let mut out = vec![BigRational::zero(); p.len() + 1];
+        for (i, c) in p.iter().enumerate() {
+            if !c.is_zero() {
+                out[i + 1] = c / int(i + 1);
+            }
+        }
+        poly_trim(out)
+    }
+
+    fn poly_div_one_minus_u_test(
+        p: &[BigRational],
+    ) -> Result<Vec<BigRational>, Box<dyn std::error::Error>> {
+        let mut rem = poly_trim(p.to_vec());
+        if rem.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !poly_eval_horner(&rem, &BigRational::one()).is_zero() {
+            return Err("polynomial is not divisible by (1 - u)".into());
+        }
+        let deg = rem.len() - 1;
+        let mut q = vec![BigRational::zero(); deg];
+        for k in (0..deg).rev() {
+            let lead = rem[k + 1].clone();
+            q[k] = -lead.clone();
+            rem[k + 1] = BigRational::zero();
+            rem[k] += lead;
+        }
+        if !rem[0].is_zero() {
+            return Err("non-zero remainder dividing by (1 - u)".into());
+        }
+        Ok(poly_trim(q))
+    }
+
+    fn build_nonunit_single_v1_test(p: usize, q: usize, shift: usize) -> Vec<BigRational> {
+        let one_minus_u = vec![BigRational::one(), -BigRational::one()];
+        let rhs = poly_mul(
+            &monomial_r(q * shift - 1, BigRational::one()),
+            &poly_pow(&one_minus_u, (p - q) * shift - 1),
+        );
+        let k1 = poly_integrate_test(&rhs);
+        if k1.len() <= 1 {
+            Vec::new()
+        } else {
+            poly_trim(k1[1..].to_vec())
+        }
+    }
+
+    fn build_nonunit_lift_step_test(
+        p: usize,
+        q: usize,
+        v_prev: &[BigRational],
+    ) -> Result<(Vec<BigRational>, BigRational), Box<dyn std::error::Error>> {
+        let q_rat = int(q);
+        let p_rat = int(p);
+        let q_minus_pu = vec![q_rat.clone(), -p_rat];
+        let rhs = poly_mul(&q_minus_pu, v_prev);
+        let c_s = int(p - q) * poly_eval_horner(v_prev, &BigRational::one()) / &q_rat;
+        let num = poly_add(&rhs, &[&q_rat * &c_s]);
+        let div = poly_div_one_minus_u_test(&num)?;
+        let deriv = poly_scale(&div, &q_rat.recip());
+        let k_next = poly_integrate_test(&deriv);
+        let v_next = if k_next.len() <= 1 {
+            Vec::new()
+        } else {
+            poly_trim(k_next[1..].to_vec())
+        };
+        Ok((v_next, c_s))
+    }
+
+    fn solve_nullspace_1d_test(
+        mut mat: Vec<Vec<BigRational>>,
+    ) -> Result<Vec<BigRational>, Box<dyn std::error::Error>> {
+        let rows = mat.len();
+        let cols = rows + 1;
+        for r in 0..rows {
+            let Some(piv) = (r..rows).find(|&i| !mat[i][r].is_zero()) else {
+                return Err("singular nullspace matrix".into());
+            };
+            mat.swap(r, piv);
+            let inv = mat[r][r].recip();
+            for cell in &mut mat[r][r..cols] {
+                *cell *= &inv;
+            }
+            for i in 0..rows {
+                if i == r || mat[i][r].is_zero() {
+                    continue;
+                }
+                let f = mat[i][r].clone();
+                for c in r..cols {
+                    let sub = &f * &mat[r][c];
+                    mat[i][c] -= sub;
+                }
+            }
+        }
+        let mut w = Vec::with_capacity(cols);
+        for row in &mat {
+            w.push(-row[cols - 1].clone());
+        }
+        w.push(BigRational::one());
+        Ok(w)
+    }
+
+    fn build_nonunit_cert_from_weights(
+        p: usize,
+        q: usize,
+        power: usize,
+        u0: BigRational,
+        terms: Vec<NonUnitShiftTerm>,
+        tol: Option<u32>,
+    ) -> Result<ExactNonUnitBinomialSeriesLiftCert, Box<dyn std::error::Error>> {
+        let mut v_cur = Vec::new();
+        for term in &terms {
+            let v1_d = build_nonunit_single_v1_test(p, q, term.shift);
+            v_cur = poly_add(&v_cur, &poly_scale(&v1_d, &term.weight));
+        }
+        let mut steps = vec![NonUnitLiftStepWitness {
+            poly: v_cur.clone(),
+            log_coeff: BigRational::zero(),
+        }];
+        for _ in 2..=power {
+            let (v_next, c_next) = build_nonunit_lift_step_test(p, q, &v_cur)?;
+            steps.push(NonUnitLiftStepWitness {
+                poly: v_next.clone(),
+                log_coeff: c_next,
+            });
+            v_cur = v_next;
+        }
+        let z0 = u0.pow(q as i32) * (BigRational::one() - &u0).pow((p - q) as i32);
+        let final_step = steps.last().ok_or("missing final step")?;
+        let claimed_rational = &u0 * poly_eval_horner(&final_step.poly, &u0);
+        let claimed_log_coeff = final_step.log_coeff.clone();
+        Ok(ExactNonUnitBinomialSeriesLiftCert {
+            p,
+            q,
+            power,
+            u0,
+            z0,
+            terms,
+            steps,
+            claimed_rational,
+            claimed_log_coeff,
+            interval_check_log10_tol: tol,
+        })
+    }
+
+    fn build_nonunit_auto_cert(
+        p: usize,
+        q: usize,
+        power: usize,
+        pure_rational: bool,
+        u0: BigRational,
+        tol: Option<u32>,
+    ) -> Result<ExactNonUnitBinomialSeriesLiftCert, Box<dyn std::error::Error>> {
+        let num_eqs = if pure_rational {
+            power.saturating_sub(1)
+        } else {
+            power.saturating_sub(2)
+        };
+        let num_shifts = num_eqs + 1;
+        let terms = if num_eqs == 0 {
+            vec![NonUnitShiftTerm {
+                shift: 1,
+                weight: BigRational::one(),
+            }]
+        } else {
+            let mut single_c: Vec<Vec<BigRational>> = Vec::with_capacity(num_shifts);
+            for d in 1..=num_shifts {
+                let mut v = build_nonunit_single_v1_test(p, q, d);
+                let mut cs = vec![BigRational::zero()];
+                for _ in 2..=power {
+                    let (vn, cn) = build_nonunit_lift_step_test(p, q, &v)?;
+                    cs.push(cn);
+                    v = vn;
+                }
+                single_c.push(cs);
+            }
+            let mut mat = Vec::with_capacity(num_eqs);
+            for eq in 1..=num_eqs {
+                mat.push(single_c.iter().map(|cs| cs[eq].clone()).collect());
+            }
+            let w = solve_nullspace_1d_test(mat)?;
+            (1..=num_shifts)
+                .zip(w)
+                .map(|(shift, weight)| NonUnitShiftTerm { shift, weight })
+                .collect()
+        };
+        build_nonunit_cert_from_weights(p, q, power, u0, terms, tol)
+    }
+
+    #[test]
+    fn verifies_nonunit_binomial_5_2_and_7_3_and_high_power()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 1. (P, Q) = (5, 2), power = 3, weights [1, -42], u0 = 1/5 (irrational w0, non-zero C_3 = 727/40320).
+        let cert_5_2_p3 = build_nonunit_cert_from_weights(
+            5,
+            2,
+            3,
+            rat(1, 5),
+            vec![
+                NonUnitShiftTerm {
+                    shift: 1,
+                    weight: rat(1, 1),
+                },
+                NonUnitShiftTerm {
+                    shift: 2,
+                    weight: rat(-42, 1),
+                },
+            ],
+            None, // Mandatory default tol = 20.
+        )?;
+        let res_5_2 = verify_exact_nonunit_binomial_series_lift(&cert_5_2_p3)?;
+        assert_eq!(res_5_2.evidence, EvidenceLevel::Proved);
+        assert_eq!(res_5_2.p, 5);
+        assert_eq!(res_5_2.q, 2);
+        assert_eq!(res_5_2.power, 3);
+        assert_eq!(res_5_2.log_coeff, rat(727, 40_320));
+        assert!(!res_5_2.is_pure_rational);
+        assert_eq!(res_5_2.interval_log10_tol, 20);
+
+        // JSON round-trip check.
+        let json = serde_json::to_string(&cert_5_2_p3)?;
+        let decoded: ExactNonUnitBinomialSeriesLiftCert = serde_json::from_str(&json)?;
+        assert_eq!(
+            verify_exact_nonunit_binomial_series_lift(&decoded)?,
+            res_5_2
+        );
+
+        // 2. (P, Q) = (5, 2), power = 3 pure-rational (C_2 = C_3 = 0) at u0 = 9/25 (1 - u0 = (4/5)^2).
+        let cert_5_2_pure = build_nonunit_auto_cert(5, 2, 3, true, rat(9, 25), Some(24))?;
+        let res_pure = verify_exact_nonunit_binomial_series_lift(&cert_5_2_pure)?;
+        assert_eq!(res_pure.evidence, EvidenceLevel::Proved);
+        assert!(res_pure.is_pure_rational);
+        assert_eq!(res_pure.log_coeff, rat(0, 1));
+        assert_eq!(res_pure.interval_log10_tol, 24);
+
+        // 3. (P, Q) = (5, 2), power = 4 at u0 = 1/5 (3 shifts cancelling C_2 = C_3 = 0).
+        let cert_5_2_p4 = build_nonunit_auto_cert(5, 2, 4, false, rat(1, 5), Some(22))?;
+        let res_p4 = verify_exact_nonunit_binomial_series_lift(&cert_5_2_p4)?;
+        assert_eq!(res_p4.evidence, EvidenceLevel::Proved);
+        assert_eq!(res_p4.power, 4);
+
+        // 4. (P, Q) = (7, 3), power = 3, weights [5, -858], u0 = 1/5 (C_3 = 99877/9729720).
+        let cert_7_3_p3 = build_nonunit_cert_from_weights(
+            7,
+            3,
+            3,
+            rat(1, 5),
+            vec![
+                NonUnitShiftTerm {
+                    shift: 1,
+                    weight: rat(5, 1),
+                },
+                NonUnitShiftTerm {
+                    shift: 2,
+                    weight: rat(-858, 1),
+                },
+            ],
+            Some(24),
+        )?;
+        let res_7_3 = verify_exact_nonunit_binomial_series_lift(&cert_7_3_p3)?;
+        assert_eq!(res_7_3.evidence, EvidenceLevel::Proved);
+        assert_eq!(res_7_3.p, 7);
+        assert_eq!(res_7_3.q, 3);
+        assert_eq!(res_7_3.log_coeff, rat(99_877, 9_729_720));
+
+        // 5. Base power = 1 for (5, 2) and high power = 6 for (3, 1).
+        let cert_p1 = build_nonunit_auto_cert(5, 2, 1, false, rat(1, 5), None)?;
+        let res_p1 = verify_exact_nonunit_binomial_series_lift(&cert_p1)?;
+        assert_eq!(res_p1.evidence, EvidenceLevel::Proved);
+        assert!(res_p1.is_pure_rational);
+
+        let cert_3_1_p6 = build_nonunit_auto_cert(3, 1, 6, false, rat(1, 8), Some(20))?;
+        let res_p6 = verify_exact_nonunit_binomial_series_lift(&cert_3_1_p6)?;
+        assert_eq!(res_p6.evidence, EvidenceLevel::Proved);
+        assert_eq!(res_p6.power, 6);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_nonunit_binomial_mutations() -> Result<(), Box<dyn std::error::Error>> {
+        let base = build_nonunit_cert_from_weights(
+            5,
+            2,
+            3,
+            rat(1, 5),
+            vec![
+                NonUnitShiftTerm {
+                    shift: 1,
+                    weight: rat(1, 1),
+                },
+                NonUnitShiftTerm {
+                    shift: 2,
+                    weight: rat(-42, 1),
+                },
+            ],
+            Some(20),
+        )?;
+
+        // 1. Non-coprime (P, Q) = (6, 2).
+        let mut non_coprime = base.clone();
+        non_coprime.p = 6;
+        assert!(matches!(
+            verify_exact_nonunit_binomial_series_lift(&non_coprime),
+            Err(FussCatalanError::InvalidParameters(_))
+        ));
+
+        // 2. Power out of range (0 and 8).
+        let mut p_zero = base.clone();
+        p_zero.power = 0;
+        assert!(matches!(
+            verify_exact_nonunit_binomial_series_lift(&p_zero),
+            Err(FussCatalanError::InvalidParameters(_))
+        ));
+        let mut p_eight = base.clone();
+        p_eight.power = 8;
+        assert!(matches!(
+            verify_exact_nonunit_binomial_series_lift(&p_eight),
+            Err(FussCatalanError::InvalidParameters(_))
+        ));
+
+        // 3. u0 at or above small-branch boundary Q / P = 2/5.
+        let mut u_bdry = base.clone();
+        u_bdry.u0 = rat(2, 5);
+        assert_eq!(
+            verify_exact_nonunit_binomial_series_lift(&u_bdry),
+            Err(FussCatalanError::OutOfSmallBranch)
+        );
+        let mut u_above = base.clone();
+        u_above.u0 = rat(1, 2);
+        assert_eq!(
+            verify_exact_nonunit_binomial_series_lift(&u_above),
+            Err(FussCatalanError::OutOfSmallBranch)
+        );
+
+        // 4. Wrong z0 != u0^Q * (1 - u0)^(P - Q).
+        let mut bad_z0 = base.clone();
+        bad_z0.z0 += rat(1, 1000);
+        assert_eq!(
+            verify_exact_nonunit_binomial_series_lift(&bad_z0),
+            Err(FussCatalanError::ZPointMismatch)
+        );
+
+        // 5. Mutated ODE polynomial step V_2(u).
+        let mut bad_step = base.clone();
+        bad_step.steps[1].poly[0] += rat(1, 1);
+        assert_eq!(
+            verify_exact_nonunit_binomial_series_lift(&bad_step),
+            Err(FussCatalanError::StepIdentityMismatch { step: 2 })
+        );
+
+        // 6. Uncanceled intermediate log residue (single shift d = 1 at power = 3 has C_2 = 1/8 != 0).
+        let uncanceled = build_nonunit_cert_from_weights(
+            5,
+            2,
+            3,
+            rat(1, 5),
+            vec![NonUnitShiftTerm {
+                shift: 1,
+                weight: rat(1, 1),
+            }],
+            Some(20),
+        )?;
+        assert_eq!(
+            verify_exact_nonunit_binomial_series_lift(&uncanceled),
+            Err(FussCatalanError::UncanceledLogResidue { step: 2 })
+        );
+
+        // 7. Wrong claimed_rational and wrong claimed_log_coeff.
+        let mut bad_rat = base.clone();
+        bad_rat.claimed_rational += rat(1, 100);
+        assert_eq!(
+            verify_exact_nonunit_binomial_series_lift(&bad_rat),
+            Err(FussCatalanError::EndpointMismatch)
+        );
+        let mut bad_log = base.clone();
+        bad_log.claimed_log_coeff += rat(1, 100);
+        assert_eq!(
+            verify_exact_nonunit_binomial_series_lift(&bad_log),
+            Err(FussCatalanError::EndpointMismatch)
+        );
+
+        // 8. Interval tolerance below mandatory 10^(-20) floor.
+        let mut low_tol = base;
+        low_tol.interval_check_log10_tol = Some(10);
+        assert!(matches!(
+            verify_exact_nonunit_binomial_series_lift(&low_tol),
+            Err(FussCatalanError::IntervalCheckFailed(_))
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_strict_lhs_rhs_width_on_large_weights() -> Result<(), Box<dyn std::error::Error>> {
+        // 1. Scale valid (5, 2), power = 3 cert by 2^621 (exceeding the old 512-bit cap).
+        //    Automatic dyadic precision scaling must pass cleanly with both LHS and RHS
+        //    interval widths <= 10^(-20), and catch a 10^(-19) perturbation directly.
+        let scale_621 = BigRational::from_integer(BigInt::one() << 621);
+        let cert_621 = build_nonunit_cert_from_weights(
+            5,
+            2,
+            3,
+            rat(1, 5),
+            vec![
+                NonUnitShiftTerm {
+                    shift: 1,
+                    weight: scale_621.clone(),
+                },
+                NonUnitShiftTerm {
+                    shift: 2,
+                    weight: &scale_621 * rat(-42, 1),
+                },
+            ],
+            Some(20),
+        )?;
+        let res_621 = verify_exact_nonunit_binomial_series_lift(&cert_621)?;
+        assert_eq!(res_621.evidence, EvidenceLevel::Proved);
+
+        let mut nudged = cert_621;
+        nudged.claimed_rational += BigRational::new(BigInt::one(), BigInt::from(10u32).pow(19));
+        assert!(matches!(
+            run_nonunit_binomial_interval_check(&nudged, &res_621.contraction_ratio, 20),
+            Err(FussCatalanError::IntervalCheckFailed(_))
+        ));
+
+        // 2. Scale by 2^2200 (exceeding MAX_NONUNIT_INTERVAL_BITS = 2048 while remaining
+        //    within MAX_CERT_BITS = 8192): the strengthened width check must reject cleanly
+        //    rather than accepting blown-up overlapping LHS/RHS intervals.
+        let scale_2200 = BigRational::from_integer(BigInt::one() << 2200);
+        let cert_2200 = build_nonunit_cert_from_weights(
+            5,
+            2,
+            3,
+            rat(1, 5),
+            vec![
+                NonUnitShiftTerm {
+                    shift: 1,
+                    weight: scale_2200.clone(),
+                },
+                NonUnitShiftTerm {
+                    shift: 2,
+                    weight: &scale_2200 * rat(-42, 1),
+                },
+            ],
+            Some(20),
+        )?;
+        assert!(matches!(
+            verify_exact_nonunit_binomial_series_lift(&cert_2200),
+            Err(FussCatalanError::IntervalCheckFailed(_))
+        ));
+
         Ok(())
     }
 }

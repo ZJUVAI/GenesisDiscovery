@@ -19,7 +19,13 @@
 //!    in `R[s, t] / (s^(M + 1), t^(N + 1))` (finite certificate arithmetic is in
 //!    `Q[s, t] / (s^(M + 1), t^(N + 1))`; infinite sums of rational terms may have
 //!    real irrational Taylor coefficients such as `zeta(3)` or `log(2)`).
+//! 5. [`SaddleShiftDeformedWzCert`]: pure-`BigRational` diagonal-saddle / bell-curve
+//!    boundary verifier for positive-step shift-deformed (`t = k + s`) WZ pairs such as
+//!    `Dougall (4, 1, 1, 1)`, certifying `[s^a] sum_{k >= k_start} F(n_start, k + s) =
+//!    [s^a] sum_{n >= n_start} G(n, k_start + s)` strictly for positive orders `1 <= a <= max_s`
+//!    (never `a = 0`).
 
+use crate::EvidenceLevel;
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{One, Signed, Zero};
@@ -2483,6 +2489,1248 @@ pub fn verify_shift_deformed_two_index_sum(
         growing_disc_n_ratio: cert.growing_disc_n_ratio.clone(),
         k_decay,
         g_k_growth,
+    })
+}
+
+/// Maximum number of linear factors permitted in one [`FactoredNtPoly`].
+pub const MAX_LINEAR_FACTORS: usize = 32;
+/// Maximum cutoff `N_0` permitted in a [`SaddleShiftDeformedWzCert`].
+pub const MAX_SADDLE_N0: usize = 64;
+const MAX_SADDLE_BOXES: usize = 1024;
+const MAX_SADDLE_DEPTH: usize = 14;
+
+/// Exact linear factor `(alpha * n + beta * t + gamma)^power` in `Q[n, t]`,
+/// with `alpha >= 0`, `beta >= 0`, `power >= 1`, and strict positivity on
+/// `n >= n_start, t >= k_start`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinearNtFactor {
+    pub alpha: BigRational,
+    pub beta: BigRational,
+    pub gamma: BigRational,
+    pub power: usize,
+}
+
+/// Exact positive linear factorization `coeff * prod_i (alpha_i * n + beta_i * t + gamma_i)^(power_i)`
+/// witnessing exact polynomial equality in `Q[n, t]` (or `Q[t]` when every `alpha_i == 0`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FactoredNtPoly {
+    pub coeff: BigRational,
+    pub factors: Vec<LinearNtFactor>,
+}
+
+/// Certificate for a diagonal-saddle / bell-curve shift-deformed (`t = k + s`) 2D WZ
+/// infinite-sum equality for **positive Taylor orders `1 <= a <= max_s` ONLY** (never `a = 0`):
+///
+/// `[s^a] sum_{k >= k_start} F(n_start, k + s) = [s^a] sum_{n >= n_start} G(n, k_start + s)`.
+///
+/// Unlike [`ShiftDeformedTwoIndexSumCert`], this verifier does not require uniform contraction
+/// along `n -> inf` for all `k`; instead it certifies:
+/// 1. Exact cleared WZ identity, base-row horizontal ratio binding, base-row `k_majorant`
+///    convergence, untruncated fixed-disc denominator non-vanishing on `|s| <= r_s < 1/2`,
+///    and fixed-`n` horizontal boundary vanishing `lim_{K -> inf} G(n, K + s) = 0`.
+/// 2. Fixed-column vertical geometric contraction at `k = k_start` (`n >= n_col_maj`) on
+///    `|s| <= r_s`, guaranteeing uniform analytic convergence of `sum_{n >= n_start} G(n, k_start + s)`,
+///    analyticity of `S_inf(s) = lim_{N -> inf} S_N(s)` on `|s| < r_s`, and uniform boundedness
+///    `|S_N(0)| <= B < inf`.
+/// 3. Exact positive linear factorizations of `p_n0, q_n0, base_f_num, base_f_den`, constant
+///    sign of `F(N, t)` on `N >= n_start, t >= k_start`, and pure-`BigRational` bell-curve
+///    unimodality + curvature bounds proving `|S_N(s) - S_N(0)| <= 2 * sup_{t >= k_start} |F(N, t)|
+///    = O(N^(-1/2)) -> 0` for all real `s in [0, r_s]`, closing `S_inf(s) == S_inf(0)` on `|s| < r_s`
+///    by the analytic Identity Theorem.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaddleShiftDeformedWzCert {
+    pub max_s: usize,
+    pub n_start: usize,
+    pub k_start: usize,
+    pub p_n0: NtScalarPoly,
+    pub q_n0: NtScalarPoly,
+    pub p_k0: NtScalarPoly,
+    pub q_k0: NtScalarPoly,
+    pub cert_num0: NtScalarPoly,
+    pub cert_den0: NtScalarPoly,
+    pub base_f_num: TScalarPoly,
+    pub base_f_den: TScalarPoly,
+    pub r_s: BigRational,
+    pub k_majorant: TailMajorant,
+    pub n_col_maj: usize,
+    pub col_n_ratio: BigRational,
+    pub p_n0_factors: FactoredNtPoly,
+    pub q_n0_factors: FactoredNtPoly,
+    pub base_f_num_factors: FactoredNtPoly,
+    pub base_f_den_factors: FactoredNtPoly,
+    pub lambda_1: BigRational,
+    pub lambda_2: BigRational,
+    pub lambda_split: BigRational,
+    pub n0: usize,
+    pub c_curv: BigRational,
+}
+
+/// Verified verdict returned by [`verify_saddle_shift_deformed_two_index_sum`].
+///
+/// Carries [`EvidenceLevel::Proved`] strictly for positive Taylor orders `1 <= a <= max_s`
+/// (never `a = 0`, because `S_inf(0)` may be a non-zero constant such as `1` for `Dougall (4, 1, 1, 1)`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaddleShiftDeformedWzVerdict {
+    pub evidence: EvidenceLevel,
+    pub max_s: usize,
+    pub n_start: usize,
+    pub k_start: usize,
+    pub r_s: BigRational,
+    pub n_col_maj: usize,
+    pub col_n_ratio: BigRational,
+    pub lambda_1: BigRational,
+    pub lambda_2: BigRational,
+    pub lambda_split: BigRational,
+    pub n0: usize,
+    pub c_curv: BigRational,
+    pub f_sign: i8,
+    pub k_decay: VerifiedKDecay,
+}
+
+#[derive(Clone, Debug)]
+struct MonicTFactor {
+    ah: BigRational,
+    gh: BigRational,
+    weight: BigRational,
+    weight_i64: i64,
+}
+
+fn nt_poly_canonical_map(poly: &NtScalarPoly) -> Result<ScalarNkPoly, DeformSeriesError> {
+    poly.validate()?;
+    let mut map = ScalarNkPoly::new();
+    for term in &poly.terms {
+        if !term.coeff.is_zero() {
+            *map.entry((term.deg_n, term.deg_t))
+                .or_insert_with(BigRational::zero) += &term.coeff;
+        }
+    }
+    map.retain(|_, v| !v.is_zero());
+    Ok(map)
+}
+
+fn verify_and_extract_linear_factors(
+    factored: &FactoredNtPoly,
+    target: &NtScalarPoly,
+    n_start: usize,
+    k_start: usize,
+    require_pure_t: bool,
+    label: &str,
+) -> Result<(i8, usize, Vec<MonicTFactor>), DeformSeriesError> {
+    if !within_bits(&factored.coeff, MAX_CERT_BITS) {
+        return Err(DeformSeriesError::InvalidRational);
+    }
+    if factored.coeff.is_zero() {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+            "{label}: scalar factor coeff must be non-zero"
+        )));
+    }
+    if factored.factors.len() > MAX_LINEAR_FACTORS {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+            "{label}: factor count {} exceeds limit {MAX_LINEAR_FACTORS}",
+            factored.factors.len()
+        )));
+    }
+
+    let n_start_rat =
+        rat_int(i64::try_from(n_start).map_err(|_| {
+            DeformSeriesError::InvalidTwoIndexBoundary("n_start overflows i64".into())
+        })?);
+    let k_start_rat =
+        rat_int(i64::try_from(k_start).map_err(|_| {
+            DeformSeriesError::InvalidTwoIndexBoundary("k_start overflows i64".into())
+        })?);
+
+    let mut total_deg_n: usize = 0;
+    let mut total_deg_t: usize = 0;
+    let mut expanded = ScalarNkPoly::new();
+    expanded.insert((0, 0), factored.coeff.clone());
+    let mut monic_t_factors = Vec::new();
+
+    for (idx, fac) in factored.factors.iter().enumerate() {
+        if !within_bits(&fac.alpha, MAX_CERT_BITS)
+            || !within_bits(&fac.beta, MAX_CERT_BITS)
+            || !within_bits(&fac.gamma, MAX_CERT_BITS)
+        {
+            return Err(DeformSeriesError::InvalidRational);
+        }
+        if fac.power == 0 || fac.power > MAX_NK_DEGREE {
+            return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+                "{label}: factor {idx} power {} must be in 1..={MAX_NK_DEGREE}",
+                fac.power
+            )));
+        }
+        if fac.alpha.is_negative() || fac.beta.is_negative() {
+            return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+                "{label}: factor {idx} must have alpha >= 0 and beta >= 0"
+            )));
+        }
+        if require_pure_t && !fac.alpha.is_zero() {
+            return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+                "{label}: factor {idx} must have alpha == 0 for pure-t polynomial"
+            )));
+        }
+        let val_start = &fac.alpha * &n_start_rat + &fac.beta * &k_start_rat + &fac.gamma;
+        if !val_start.is_positive() {
+            return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+                "{label}: factor {idx} is not strictly positive at (n_start={n_start}, k_start={k_start})"
+            )));
+        }
+
+        if !fac.alpha.is_zero() {
+            total_deg_n = total_deg_n.saturating_add(fac.power);
+        }
+        if !fac.beta.is_zero() {
+            total_deg_t = total_deg_t.saturating_add(fac.power);
+            let ah = &fac.alpha / &fac.beta;
+            let gh = (&fac.alpha * &n_start_rat + &fac.gamma) / &fac.beta;
+            let weight_i64 = i64::try_from(fac.power).map_err(|_| {
+                DeformSeriesError::InvalidTwoIndexBoundary("factor power overflows i64".into())
+            })?;
+            monic_t_factors.push(MonicTFactor {
+                ah,
+                gh,
+                weight: rat_int(weight_i64),
+                weight_i64,
+            });
+        }
+        if total_deg_n > MAX_NK_DEGREE || total_deg_t > MAX_NK_DEGREE {
+            return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+                "{label}: expanded degree ({total_deg_n}, {total_deg_t}) exceeds limit {MAX_NK_DEGREE}"
+            )));
+        }
+
+        let mut lin = ScalarNkPoly::new();
+        if !fac.alpha.is_zero() {
+            lin.insert((1, 0), fac.alpha.clone());
+        }
+        if !fac.beta.is_zero() {
+            lin.insert((0, 1), fac.beta.clone());
+        }
+        if !fac.gamma.is_zero() {
+            lin.insert((0, 0), fac.gamma.clone());
+        }
+        for _ in 0..fac.power {
+            expanded = poly_mul_scalar(&expanded, &lin);
+        }
+    }
+
+    let target_map = nt_poly_canonical_map(target)?;
+    if expanded != target_map {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+            "{label}: linear factorization does not match exact polynomial in Q[n, t]"
+        )));
+    }
+    let sign = if factored.coeff.is_positive() { 1 } else { -1 };
+    Ok((sign, total_deg_t, monic_t_factors))
+}
+
+/// Verify fixed-column vertical geometric contraction `|p_n0(n_col + m, k_start + s)| <= rho_0 * |q_n0(n_col + m, k_start + s)|`
+/// for all integers `m >= 0` and complex `|s| <= r_s` using exact untruncated fixed-disc bounds.
+fn verify_fixed_column_contraction(
+    p_n0: &NtScalarPoly,
+    q_n0: &NtScalarPoly,
+    n_col_maj: usize,
+    k_start: usize,
+    r_s: &BigRational,
+    q_n_sign: i8,
+    col_n_ratio: &BigRational,
+) -> Result<(), DeformSeriesError> {
+    let p_map = nt_shifted_s_map(p_n0, n_col_maj, k_start)?;
+    let q_map = nt_shifted_s_map(q_n0, n_col_maj, k_start)?;
+    let sign_rat = rat_int(i64::from(q_n_sign));
+
+    let mut p_col_up: BTreeMap<usize, BigRational> = BTreeMap::new();
+    for ((dn, dk), s_map) in p_map {
+        if dk != 0 {
+            continue;
+        }
+        let mut bound = BigRational::zero();
+        for (a, c) in s_map {
+            if !c.is_zero() {
+                bound += c.abs() * r_s.pow(a as i32);
+            }
+        }
+        if !bound.is_zero() {
+            *p_col_up.entry(dn).or_insert_with(BigRational::zero) += bound;
+        }
+    }
+
+    let mut q_col_lo: BTreeMap<usize, BigRational> = BTreeMap::new();
+    for ((dn, dk), s_map) in q_map {
+        if dk != 0 {
+            continue;
+        }
+        let base = s_map
+            .get(&0)
+            .map(|c| c * &sign_rat)
+            .unwrap_or_else(BigRational::zero);
+        let mut pert = BigRational::zero();
+        for (a, c) in s_map {
+            if a == 0 {
+                continue;
+            }
+            if !c.is_zero() {
+                pert += c.abs() * r_s.pow(a as i32);
+            }
+        }
+        let lo = base - pert;
+        if lo.is_negative() {
+            return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+                "fixed-column q_n0 lower bound becomes negative at n^{dn} along k={k_start}"
+            )));
+        }
+        if !lo.is_zero() {
+            q_col_lo.insert(dn, lo);
+        }
+    }
+
+    if !q_col_lo.get(&0).is_some_and(Signed::is_positive) {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+            "fixed-column q_n0 constant lower bound is not strictly positive at k={k_start}"
+        )));
+    }
+
+    let max_dn = p_col_up
+        .keys()
+        .chain(q_col_lo.keys())
+        .copied()
+        .max()
+        .unwrap_or(0);
+    for dn in 0..=max_dn {
+        let p_val = p_col_up.get(&dn).cloned().unwrap_or_else(BigRational::zero);
+        let q_val = q_col_lo.get(&dn).cloned().unwrap_or_else(BigRational::zero);
+        if col_n_ratio * &q_val < p_val {
+            return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+                "fixed-column vertical contraction fails at monomial n^{dn} along k={k_start}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Non-uniform dyadic mesh on `[0, 1]` refined near `0` for exact convexity-guaranteed
+/// midpoint (lower) and trapezoid (upper) quadrature of `1 / (slope * tau + c)`.
+fn saddle_tau_grid() -> Vec<BigRational> {
+    const NODES: &[(i64, i64)] = &[
+        (0, 1),
+        (1, 128),
+        (1, 64),
+        (3, 128),
+        (1, 32),
+        (3, 64),
+        (1, 16),
+        (3, 32),
+        (1, 8),
+        (3, 16),
+        (1, 4),
+        (5, 16),
+        (3, 8),
+        (7, 16),
+        (1, 2),
+        (5, 8),
+        (3, 4),
+        (7, 8),
+        (1, 1),
+    ];
+    NODES
+        .iter()
+        .map(|&(n, d)| BigRational::new(BigInt::from(n), BigInt::from(d)))
+        .collect()
+}
+
+/// Exact `BigRational` lower and upper bounds on `int_0^1 1 / (slope * tau + c) dtau`
+/// for `c in [c_lo, c_hi]` (`c_lo > 0`, `slope >= 0`), using midpoint (lower) and trapezoid
+/// (upper) rules on `grid` (exact because `tau -> 1 / (slope * tau + c)` is strictly convex).
+fn int_inv_linear_bounds(
+    grid: &[BigRational],
+    slope: &BigRational,
+    c_lo: &BigRational,
+    c_hi: &BigRational,
+) -> (BigRational, BigRational) {
+    let two = rat_int(2);
+    let one = BigRational::one();
+    let mut lo = BigRational::zero();
+    let mut hi = BigRational::zero();
+    for win in grid.windows(2) {
+        let a = &win[0];
+        let b = &win[1];
+        let h = b - a;
+        let mid = (a + b) / &two;
+        lo += &h / (slope * mid + c_hi);
+        let fa = &one / (slope * a + c_lo);
+        let fb = &one / (slope * b + c_lo);
+        hi += &h * (fa + fb) / &two;
+    }
+    (lo, hi)
+}
+
+fn signed_prod_bounds(
+    val: &BigRational,
+    lo: &BigRational,
+    hi: &BigRational,
+) -> (BigRational, BigRational) {
+    if val.is_negative() {
+        (val * hi, val * lo)
+    } else {
+        (val * lo, val * hi)
+    }
+}
+
+fn adaptive_certify_1d<F>(
+    lo_x: BigRational,
+    hi_x: BigRational,
+    check: F,
+    label: &str,
+) -> Result<(), DeformSeriesError>
+where
+    F: Fn(&BigRational, &BigRational) -> bool,
+{
+    let two = rat_int(2);
+    let mut stack = vec![(lo_x, hi_x, 0usize)];
+    let mut visited = 0usize;
+    while let Some((a, b, depth)) = stack.pop() {
+        visited += 1;
+        if visited > MAX_SADDLE_BOXES {
+            return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+                "{label}: exceeded adaptive box budget ({MAX_SADDLE_BOXES})"
+            )));
+        }
+        if check(&a, &b) {
+            continue;
+        }
+        if depth >= MAX_SADDLE_DEPTH {
+            return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+                "{label}: failed to certify interval [{a}, {b}] within depth {MAX_SADDLE_DEPTH}"
+            )));
+        }
+        let mid = (&a + &b) / &two;
+        stack.push((mid.clone(), b, depth + 1));
+        stack.push((a, mid, depth + 1));
+    }
+    Ok(())
+}
+
+fn adaptive_certify_2d<S, F>(
+    x0: BigRational,
+    x1: BigRational,
+    y0: BigRational,
+    y1: BigRational,
+    skip: S,
+    check: F,
+    label: &str,
+) -> Result<(), DeformSeriesError>
+where
+    S: Fn(&BigRational, &BigRational, &BigRational, &BigRational) -> bool,
+    F: Fn(&BigRational, &BigRational, &BigRational, &BigRational) -> bool,
+{
+    let two = rat_int(2);
+    let mut stack = vec![(x0, x1, y0, y1, 0usize)];
+    let mut visited = 0usize;
+    while let Some((xa, xb, ya, yb, depth)) = stack.pop() {
+        if skip(&xa, &xb, &ya, &yb) {
+            continue;
+        }
+        visited += 1;
+        if visited > MAX_SADDLE_BOXES {
+            return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+                "{label}: exceeded adaptive box budget ({MAX_SADDLE_BOXES})"
+            )));
+        }
+        if check(&xa, &xb, &ya, &yb) {
+            continue;
+        }
+        if depth >= MAX_SADDLE_DEPTH {
+            return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+                "{label}: failed to certify box [{xa}, {xb}] x [{ya}, {yb}] within depth {MAX_SADDLE_DEPTH}"
+            )));
+        }
+        if depth.is_multiple_of(2) {
+            let xm = (&xa + &xb) / &two;
+            stack.push((xm.clone(), xb, ya.clone(), yb.clone(), depth + 1));
+            stack.push((xa, xm, ya, yb, depth + 1));
+        } else {
+            let ym = (&ya + &yb) / &two;
+            stack.push((xa.clone(), xb.clone(), ym.clone(), yb, depth + 1));
+            stack.push((xa, xb, ya, ym, depth + 1));
+        }
+    }
+    Ok(())
+}
+
+/// Exact `(lo, hi)` bounds on `g_N'(u * N)` valid for all `N` with `1 / N in [el, er]`.
+/// Returns `None` if any denominator lower bound is non-positive.
+#[allow(clippy::too_many_arguments)]
+fn saddle_d1_bounds_at_u(
+    u: &BigRational,
+    el: &BigRational,
+    er: &BigRational,
+    n_start_rat: &BigRational,
+    grid: &[BigRational],
+    bf_num: &[MonicTFactor],
+    bf_den: &[MonicTFactor],
+    pn: &[MonicTFactor],
+    qn: &[MonicTFactor],
+) -> Option<(BigRational, BigRational)> {
+    let one = BigRational::one();
+    let two = rat_int(2);
+    let four = rat_int(4);
+    let m_lo = &one - n_start_rat * er;
+    let m_hi = &one - n_start_rat * el;
+    if !m_lo.is_positive() {
+        return None;
+    }
+    let eps_m_lo = el / &m_hi;
+    let eps_m_hi = er / &m_lo;
+
+    let mut lo = BigRational::zero();
+    let mut hi = BigRational::zero();
+
+    for fac in bf_num {
+        let (g_lo, g_hi) = signed_prod_bounds(&fac.gh, el, er);
+        let d_lo = u + g_lo;
+        let d_hi = u + g_hi;
+        if !d_lo.is_positive() {
+            return None;
+        }
+        lo += &fac.weight * (el / &d_hi);
+        hi += &fac.weight * (er / &d_lo);
+    }
+    for fac in bf_den {
+        let (g_lo, g_hi) = signed_prod_bounds(&fac.gh, el, er);
+        let d_lo = u + g_lo;
+        let d_hi = u + g_hi;
+        if !d_lo.is_positive() {
+            return None;
+        }
+        lo -= &fac.weight * (er / &d_lo);
+        hi -= &fac.weight * (el / &d_hi);
+    }
+
+    for (sign, facs) in [(1i8, pn), (-1i8, qn)] {
+        for fac in facs {
+            let (g_lo, g_hi) = signed_prod_bounds(&fac.gh, el, er);
+            let num_lo = u + g_lo;
+            let num_hi = u + g_hi;
+            if !num_lo.is_positive() {
+                return None;
+            }
+            let (s_lo, s_hi) = if fac.ah.is_zero() {
+                (&m_lo / &num_hi, &m_hi / &num_lo)
+            } else {
+                let c_lo = &num_lo / &m_hi;
+                let c_hi = &num_hi / &m_lo;
+                if !c_lo.is_positive() {
+                    return None;
+                }
+                let (int_lo, int_hi) = int_inv_linear_bounds(grid, &fac.ah, &c_lo, &c_hi);
+                let em1_lo = &fac.ah * &eps_m_lo / (&two * &c_hi * (&fac.ah + &c_hi));
+                let em1_hi = &fac.ah * &eps_m_hi / (&two * &c_lo * (&fac.ah + &c_lo));
+                let em2_hi = &fac.ah * &eps_m_hi * &eps_m_hi / (&four * &c_lo * &c_lo);
+                (int_lo + em1_lo, int_hi + em1_hi + em2_hi)
+            };
+            if sign > 0 {
+                lo += &fac.weight * s_lo;
+                hi += &fac.weight * s_hi;
+            } else {
+                lo -= &fac.weight * s_hi;
+                hi -= &fac.weight * s_lo;
+            }
+        }
+    }
+    Some((lo, hi))
+}
+
+/// Verify a [`SaddleShiftDeformedWzCert`], certifying the unconditional shift-deformed
+/// (`t = k + s`) 2D infinite-sum equality strictly for positive Taylor orders `1 <= a <= max_s`:
+///
+/// `[s^a] sum_{k >= k_start} F(n_start, k + s) = [s^a] sum_{n >= n_start} G(n, k_start + s)`.
+///
+/// Returns [`EvidenceLevel::Proved`] on success. Never certifies `a = 0`, because
+/// `S_inf(0) = lim_{N -> inf} sum_{k >= k_start} F(N, k)` may be a non-zero constant
+/// (for example `1` for positive-step `Dougall (4, 1, 1, 1)`).
+pub fn verify_saddle_shift_deformed_two_index_sum(
+    cert: &SaddleShiftDeformedWzCert,
+) -> Result<SaddleShiftDeformedWzVerdict, DeformSeriesError> {
+    // 1. Input validation, cleared WZ algebraic identity, signs, base-row convergence,
+    //    untruncated fixed-disc non-vanishing, and base_f horizontal ratio binding.
+    if cert.max_s == 0 {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(
+            "saddle shift-deformed WZ certificate proves positive orders 1 <= a <= max_s only (max_s must be >= 1)".into(),
+        ));
+    }
+    BivSeries::check_bounds(cert.max_s, 0)?;
+
+    cert.p_n0.validate()?;
+    cert.q_n0.validate()?;
+    cert.p_k0.validate()?;
+    cert.q_k0.validate()?;
+    cert.cert_num0.validate()?;
+    cert.cert_den0.validate()?;
+    cert.base_f_num.validate()?;
+    cert.base_f_den.validate()?;
+
+    let wz_cert = DeformedWzCert {
+        max_s: cert.max_s,
+        max_t: 0,
+        n_start: cert.n_start,
+        k_start: cert.k_start,
+        p_n: cert.p_n0.to_nk_biv_poly(cert.max_s)?,
+        q_n: cert.q_n0.to_nk_biv_poly(cert.max_s)?,
+        p_k: cert.p_k0.to_nk_biv_poly(cert.max_s)?,
+        q_k: cert.q_k0.to_nk_biv_poly(cert.max_s)?,
+        cert_num: cert.cert_num0.to_nk_biv_poly(cert.max_s)?,
+        cert_den: cert.cert_den0.to_nk_biv_poly(cert.max_s)?,
+        tail_majorant: Some(cert.k_majorant.clone()),
+    };
+    let (q_n_sign, q_k_sign, cert_den_sign) = verify_deformed_wz_identity_and_signs(&wz_cert)?;
+
+    let quarter = BigRational::new(BigInt::one(), BigInt::from(4));
+    validate_polydisc_radii(&cert.r_s, &quarter)?;
+
+    if cert.k_majorant.axis() != TailAxis::K {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+            "k_majorant must target TailAxis::K, got {:?}",
+            cert.k_majorant.axis()
+        )));
+    }
+    let (k_s0, _) = cert.k_majorant.polydisc();
+    if k_s0 < &cert.r_s {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(
+            "k_majorant polydisc must cover declared r_s".into(),
+        ));
+    }
+
+    let q_k0_n0 = cert.q_k0.eval_univariate_t_at_n(cert.n_start)?;
+    let p_k0_n0 = cert.p_k0.eval_univariate_t_at_n(cert.n_start)?;
+    let p_k_base_nt = TScalarPoly {
+        coeffs: p_k0_n0.clone(),
+    }
+    .to_nt_poly();
+    let q_k_base_nt = TScalarPoly {
+        coeffs: q_k0_n0.clone(),
+    }
+    .to_nt_poly();
+    let q_k_base_sign =
+        certify_nt_uniform_const_sign(&q_k_base_nt, 0, cert.k_start, "q_k(n_start)")?;
+    verify_nt_fixed_disc_majorant(
+        &p_k_base_nt,
+        &q_k_base_nt,
+        &cert.cert_den0,
+        cert.n_start,
+        cert.k_start,
+        q_k_base_sign,
+        cert_den_sign,
+        &cert.k_majorant,
+        "q_k(n_start)",
+    )?;
+
+    // Untruncated fixed-disc non-vanishing on |s| <= r_s for all n >= n_start, k >= k_start.
+    let _ = nt_fixed_disc_lower_poly(
+        &cert.q_n0,
+        cert.n_start,
+        cert.k_start,
+        &cert.r_s,
+        q_n_sign,
+        "q_n",
+    )?;
+    let _ = nt_fixed_disc_lower_poly(
+        &cert.q_k0,
+        cert.n_start,
+        cert.k_start,
+        &cert.r_s,
+        q_k_sign,
+        "q_k",
+    )?;
+    let cert_den_lo = nt_fixed_disc_lower_poly(
+        &cert.cert_den0,
+        cert.n_start,
+        cert.k_start,
+        &cert.r_s,
+        cert_den_sign,
+        "cert_den",
+    )?;
+    let bf_den_nt = cert.base_f_den.to_nt_poly();
+    let bf_den_sign = certify_nt_uniform_const_sign(&bf_den_nt, 0, cert.k_start, "base_f_den")?;
+    let _ = nt_fixed_disc_lower_poly(
+        &bf_den_nt,
+        0,
+        cert.k_start,
+        &cert.r_s,
+        bf_den_sign,
+        "base_f_den",
+    )?;
+
+    // Base-F horizontal ratio binding in Q[t].
+    if cert.base_f_num.is_zero() || cert.base_f_den.is_zero() {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(
+            "base_f_num and base_f_den must be non-zero".into(),
+        ));
+    }
+    let bf_num_t = poly_t_trim(cert.base_f_num.coeffs.clone());
+    let bf_den_t = poly_t_trim(cert.base_f_den.coeffs.clone());
+    let bf_num_t1 = poly_t_shift_plus_one(&bf_num_t);
+    let bf_den_t1 = poly_t_shift_plus_one(&bf_den_t);
+    let lhs_t = poly_t_mul(&poly_t_mul(&bf_num_t1, &bf_den_t), &q_k0_n0);
+    let rhs_t = poly_t_mul(&poly_t_mul(&bf_num_t, &bf_den_t1), &p_k0_n0);
+    if lhs_t != rhs_t {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(
+            "base_f horizontal ratio binding failed in Q[t]".into(),
+        ));
+    }
+
+    // 2. Fixed-column vertical geometric contraction at k = k_start on |s| <= r_s.
+    if cert.n_col_maj < cert.n_start || cert.n_col_maj - cert.n_start > 8 {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(
+            "n_col_maj must satisfy n_start <= n_col_maj <= n_start + 8".into(),
+        ));
+    }
+    if !within_bits(&cert.col_n_ratio, MAX_CERT_BITS)
+        || !cert.col_n_ratio.is_positive()
+        || cert.col_n_ratio >= BigRational::one()
+    {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(
+            "col_n_ratio must satisfy 0 < rho_0 < 1".into(),
+        ));
+    }
+    verify_fixed_column_contraction(
+        &cert.p_n0,
+        &cert.q_n0,
+        cert.n_col_maj,
+        cert.k_start,
+        &cert.r_s,
+        q_n_sign,
+        &cert.col_n_ratio,
+    )?;
+
+    // 3. Exact positive linear factorizations & constant sign of F(N, t) on N >= n_start, t >= k_start.
+    let (pn_sign, pn_deg_t, pn_facs) = verify_and_extract_linear_factors(
+        &cert.p_n0_factors,
+        &cert.p_n0,
+        cert.n_start,
+        cert.k_start,
+        false,
+        "p_n0",
+    )?;
+    let (qn_sign, qn_deg_t, qn_facs) = verify_and_extract_linear_factors(
+        &cert.q_n0_factors,
+        &cert.q_n0,
+        cert.n_start,
+        cert.k_start,
+        false,
+        "q_n0",
+    )?;
+    let (bfn_sign, bfn_deg_t, bf_num_facs) = verify_and_extract_linear_factors(
+        &cert.base_f_num_factors,
+        &cert.base_f_num.to_nt_poly(),
+        cert.n_start,
+        cert.k_start,
+        true,
+        "base_f_num",
+    )?;
+    let (bfd_sign, bfd_deg_t, bf_den_facs) = verify_and_extract_linear_factors(
+        &cert.base_f_den_factors,
+        &bf_den_nt,
+        cert.n_start,
+        cert.k_start,
+        true,
+        "base_f_den",
+    )?;
+
+    if pn_sign != qn_sign {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(
+            "p_n0 / q_n0 must have strictly positive sign on n >= n_start, t >= k_start so F(N, t) keeps constant sign".into(),
+        ));
+    }
+    let f_sign = bfn_sign * bfd_sign;
+
+    // Row-to-row telescoping soundness: for every fixed n >= n_start,
+    // deg_t(p_n0) <= deg_t(q_n0) ensures uniform k-summability of F(n, k + s), and
+    // for Raabe k_majorant, deg_t(base_f_num) + deg_t(cert_num0) < deg_t(base_f_den) + deg_t_lo(cert_den0)
+    // ensures lim_{K -> inf} G(n, K + s) = 0 uniformly on |s| <= r_s.
+    if pn_deg_t > qn_deg_t {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+            "row-to-row summability requires deg_t(p_n0)={pn_deg_t} <= deg_t(q_n0)={qn_deg_t}"
+        )));
+    }
+    if matches!(cert.k_majorant, TailMajorant::Raabe { .. }) {
+        let cnum_deg_t = cert.cert_num0.deg_t();
+        let cden_deg_t_lo = cert_den_lo
+            .iter()
+            .filter(|&(&(dn, _), v)| dn == 0 && v.is_positive())
+            .map(|(&(_, dk), _)| dk)
+            .max()
+            .unwrap_or(0);
+        if bfn_deg_t + cnum_deg_t >= bfd_deg_t + cden_deg_t_lo {
+            return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+                "horizontal boundary G(n, K + s) -> 0 failed: deg_t(base_f_num)+deg_t(cert_num0)={} >= deg_t(base_f_den)+deg_t_lo(cert_den0)={}",
+                bfn_deg_t + cnum_deg_t,
+                bfd_deg_t + cden_deg_t_lo
+            )));
+        }
+    }
+
+    // 4. Validate saddle window 0 < lambda_1 < lambda_2 <= lambda_split, N_0, and C_curv.
+    if !within_bits(&cert.lambda_1, MAX_CERT_BITS)
+        || !within_bits(&cert.lambda_2, MAX_CERT_BITS)
+        || !within_bits(&cert.lambda_split, MAX_CERT_BITS)
+        || !within_bits(&cert.c_curv, MAX_CERT_BITS)
+    {
+        return Err(DeformSeriesError::InvalidRational);
+    }
+    if !cert.lambda_1.is_positive()
+        || cert.lambda_1 >= cert.lambda_2
+        || cert.lambda_2 > cert.lambda_split
+    {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(
+            "saddle window must satisfy 0 < lambda_1 < lambda_2 <= lambda_split".into(),
+        ));
+    }
+    if !cert.c_curv.is_positive() {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(
+            "c_curv must be strictly positive".into(),
+        ));
+    }
+    let min_n0 = cert.n_start.checked_add(1).ok_or_else(|| {
+        DeformSeriesError::InvalidTwoIndexBoundary("n_start + 1 overflows usize".into())
+    })?;
+    if cert.n0 < min_n0 || cert.n0 > MAX_SADDLE_N0 {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+            "n0 = {} must be in {min_n0}..={MAX_SADDLE_N0}",
+            cert.n0
+        )));
+    }
+    let n0_rat = rat_int(cert.n0 as i64);
+    let n_start_rat =
+        rat_int(i64::try_from(cert.n_start).map_err(|_| {
+            DeformSeriesError::InvalidTwoIndexBoundary("n_start overflows i64".into())
+        })?);
+    let k_start_rat =
+        rat_int(i64::try_from(cert.k_start).map_err(|_| {
+            DeformSeriesError::InvalidTwoIndexBoundary("k_start overflows i64".into())
+        })?);
+    if &cert.lambda_1 * &n0_rat <= k_start_rat {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(
+            "saddle window requires lambda_1 * n0 > k_start".into(),
+        ));
+    }
+
+    let eps_max = BigRational::new(BigInt::one(), BigInt::from(cert.n0));
+    let zero = BigRational::zero();
+    let one = BigRational::one();
+    let two = rat_int(2);
+    let four = rat_int(4);
+    let grid = saddle_tau_grid();
+
+    // 5a. Certify g_N'(lambda_1 * N) > 0 for all N >= n0.
+    adaptive_certify_1d(
+        zero.clone(),
+        eps_max.clone(),
+        |el, er| {
+            saddle_d1_bounds_at_u(
+                &cert.lambda_1,
+                el,
+                er,
+                &n_start_rat,
+                &grid,
+                &bf_num_facs,
+                &bf_den_facs,
+                &pn_facs,
+                &qn_facs,
+            )
+            .is_some_and(|(lo, _)| lo.is_positive())
+        },
+        "d1(lambda_1 * N) > 0",
+    )?;
+
+    // 5b. Certify g_N'(lambda_2 * N) < 0 for all N >= n0.
+    adaptive_certify_1d(
+        zero.clone(),
+        eps_max.clone(),
+        |el, er| {
+            saddle_d1_bounds_at_u(
+                &cert.lambda_2,
+                el,
+                er,
+                &n_start_rat,
+                &grid,
+                &bf_num_facs,
+                &bf_den_facs,
+                &pn_facs,
+                &qn_facs,
+            )
+            .is_some_and(|(_, hi)| hi.is_negative())
+        },
+        "d1(lambda_2 * N) < 0",
+    )?;
+
+    // 5c. Certify (t / N) * g_N'(t) < 0 for all t >= lambda_split * N and all N >= n0,
+    //     parametrized on the compact box (v = N / t, eps = 1 / N) in [0, 1 / lambda_split] x [0, 1 / n0].
+    let v_max = cert.lambda_split.recip();
+    adaptive_certify_2d(
+        zero.clone(),
+        v_max,
+        zero.clone(),
+        eps_max.clone(),
+        |_, _, _, _| false,
+        |vl, vr, el, er| {
+            let m_lo = &one - &n_start_rat * er;
+            let m_hi = &one - &n_start_rat * el;
+            if !m_lo.is_positive() {
+                return false;
+            }
+            let it_lo = vl * el;
+            let it_hi = vr * er;
+            let mut hi = BigRational::zero();
+
+            for fac in &bf_num_facs {
+                let (g_lo, _) = signed_prod_bounds(&fac.gh, &it_lo, &it_hi);
+                let den_lo = &one + g_lo;
+                if !den_lo.is_positive() {
+                    return false;
+                }
+                hi += &fac.weight * (er / den_lo);
+            }
+            for fac in &bf_den_facs {
+                let (_, g_hi) = signed_prod_bounds(&fac.gh, &it_lo, &it_hi);
+                let den_hi = &one + g_hi;
+                if !den_hi.is_positive() {
+                    return false;
+                }
+                hi -= &fac.weight * (el / den_hi);
+            }
+            for fac in &pn_facs {
+                let (g_lo, _) = signed_prod_bounds(&fac.gh, &it_lo, &it_hi);
+                let c_lo = &one + g_lo;
+                if !c_lo.is_positive() {
+                    return false;
+                }
+                if fac.ah.is_zero() {
+                    hi += &fac.weight * (&m_hi / &c_lo);
+                } else {
+                    let sl_lo = &fac.ah * &m_lo * vl;
+                    let sl_hi = &fac.ah * &m_hi * vr;
+                    let (_, int_hi) = int_inv_linear_bounds(&grid, &sl_lo, &c_lo, &c_lo);
+                    let em1_hi = &sl_hi * er / (&two * &c_lo * (&c_lo + &sl_lo));
+                    let em2_hi = &fac.ah * vr * er * er / (&four * &c_lo * &c_lo);
+                    hi += &fac.weight * (&m_hi * int_hi + em1_hi + em2_hi);
+                }
+            }
+            for fac in &qn_facs {
+                let (_, g_hi) = signed_prod_bounds(&fac.gh, &it_lo, &it_hi);
+                let c_hi = &one + g_hi;
+                if !c_hi.is_positive() {
+                    return false;
+                }
+                if fac.ah.is_zero() {
+                    hi -= &fac.weight * (&m_lo / &c_hi);
+                } else {
+                    let sl_lo = &fac.ah * &m_lo * vl;
+                    let sl_hi = &fac.ah * &m_hi * vr;
+                    let (int_lo, _) = int_inv_linear_bounds(&grid, &sl_hi, &c_hi, &c_hi);
+                    let em1_lo = &sl_lo * el / (&two * &c_hi * (&c_hi + &sl_hi));
+                    hi -= &fac.weight * (&m_lo * int_lo + em1_lo);
+                }
+            }
+            hi.is_negative()
+        },
+        "tail d1(t) < 0 on t >= lambda_split * N",
+    )?;
+
+    // 5d. Certify g_N''(t) < 0 for all t in [k_start, lambda_split * N] and all N >= n0.
+    //     Split at t_cut = lambda_split * n0 (satisfying k_start < t_cut <= lambda_split * N for all N >= n0):
+    //     - Small-t region [k_start, t_cut]: exact shift cancellation on base_f + first m_ex rows.
+    //     - Mid-t region [t_cut, lambda_split * N]: bound t * g_N''(t) < 0 on (w = t / N, eps = 1 / N).
+    let t_cut = &cert.lambda_split * &n0_rat;
+    let inv_t_cut = t_cut.recip();
+    let m_ex = (cert.n0 - cert.n_start).saturating_sub(1).min(6);
+    let m_ex_rat = rat_int(m_ex as i64);
+    let m_ex_half_rat = &m_ex_rat + BigRational::new(BigInt::one(), BigInt::from(2));
+    let m0_rat = rat_int((cert.n0 - cert.n_start) as i64);
+
+    let mut shift_weights: BTreeMap<BigRational, i64> = BTreeMap::new();
+    for fac in &bf_den_facs {
+        *shift_weights.entry(fac.gh.clone()).or_insert(0) += fac.weight_i64;
+    }
+    for fac in &bf_num_facs {
+        *shift_weights.entry(fac.gh.clone()).or_insert(0) -= fac.weight_i64;
+    }
+    for j in 0..m_ex {
+        let j_rat = rat_int(j as i64);
+        for fac in &pn_facs {
+            if !fac.ah.is_zero() {
+                let s = &fac.ah * &j_rat + &fac.gh;
+                *shift_weights.entry(s).or_insert(0) -= fac.weight_i64;
+            }
+        }
+        for fac in &qn_facs {
+            if !fac.ah.is_zero() {
+                let s = &fac.ah * &j_rat + &fac.gh;
+                *shift_weights.entry(s).or_insert(0) += fac.weight_i64;
+            }
+        }
+    }
+    let active_shifts: Vec<(BigRational, BigRational, bool)> = shift_weights
+        .into_iter()
+        .filter(|&(_, sw)| sw != 0)
+        .map(|(s, sw)| (s, rat_int(sw), sw > 0))
+        .collect();
+
+    adaptive_certify_2d(
+        k_start_rat.clone(),
+        t_cut.clone(),
+        zero.clone(),
+        eps_max.clone(),
+        |_, _, _, _| false,
+        |ta, tb, el, er| {
+            let m_lo = &one - &n_start_rat * er;
+            let m_hi = &one - &n_start_rat * el;
+            if !m_lo.is_positive() {
+                return false;
+            }
+            let mut hi = BigRational::zero();
+            for (s, sw, is_pos) in &active_shifts {
+                let d = if *is_pos { ta + s } else { tb + s };
+                if !d.is_positive() {
+                    return false;
+                }
+                hi += sw / (&d * &d);
+            }
+            for fac in &pn_facs {
+                if fac.ah.is_zero() {
+                    let d = tb + &fac.gh;
+                    if !d.is_positive() {
+                        return false;
+                    }
+                    hi -= &fac.weight * &m0_rat / (&d * &d);
+                } else {
+                    let b0 = &fac.ah * &m_ex_rat + tb + &fac.gh;
+                    let bm_den = &fac.ah * &m_lo + (tb + &fac.gh) * er;
+                    if !b0.is_positive() || !bm_den.is_positive() {
+                        return false;
+                    }
+                    let inv_bm_hi = er / bm_den;
+                    let inv_b0 = b0.recip();
+                    let int_lo = (&inv_b0 - &inv_bm_hi) / &fac.ah;
+                    let diff_sq = (&inv_b0 * &inv_b0 - &inv_bm_hi * &inv_bm_hi) / &two;
+                    let corr_lo = if diff_sq.is_positive() {
+                        diff_sq
+                    } else {
+                        BigRational::zero()
+                    };
+                    hi -= &fac.weight * (int_lo + corr_lo);
+                }
+            }
+            for fac in &qn_facs {
+                if fac.ah.is_zero() {
+                    // Pure-t factor in q_n0 grows as M -> inf when el == 0; reject.
+                    if el.is_zero() {
+                        return false;
+                    }
+                    let d = ta + &fac.gh;
+                    if !d.is_positive() {
+                        return false;
+                    }
+                    let m_max = &m_hi / el;
+                    hi += &fac.weight * m_max / (&d * &d);
+                } else {
+                    let b0 = &fac.ah * &m_ex_rat + ta + &fac.gh;
+                    let b_half = &fac.ah * &m_ex_half_rat + ta + &fac.gh;
+                    let bm_den = &fac.ah * &m_hi + (ta + &fac.gh) * el;
+                    if !b0.is_positive() || !b_half.is_positive() || !bm_den.is_positive() {
+                        return false;
+                    }
+                    let inv_bm_lo = el / bm_den;
+                    let inv_b0 = b0.recip();
+                    let inv_b0_sq = &inv_b0 * &inv_b0;
+                    let inv_bh = b_half.recip();
+                    let int_hi = (&inv_b0 - &inv_bm_lo) / &fac.ah;
+                    let em1_hi = (&inv_b0_sq - &inv_bm_lo * &inv_bm_lo) / &two;
+                    let em2_hi = (&inv_b0_sq - &inv_bh * &inv_bh) / &two;
+                    hi += &fac.weight * (int_hi + em1_hi + em2_hi);
+                }
+            }
+            hi.is_negative()
+        },
+        "small-t d2(t) < 0 on [k_start, t_cut]",
+    )?;
+
+    adaptive_certify_2d(
+        zero.clone(),
+        cert.lambda_split.clone(),
+        zero.clone(),
+        eps_max.clone(),
+        |_, wb, el, _| *wb < &t_cut * el,
+        |wa, wb, el, er| {
+            let m_lo = &one - &n_start_rat * er;
+            let m_hi = &one - &n_start_rat * el;
+            if !m_lo.is_positive() || !wb.is_positive() {
+                return false;
+            }
+            let eps_m_lo = el / &m_hi;
+            let eps_m_hi = er / &m_lo;
+            let it_lo = el / wb;
+            let it_hi = if wa.is_zero() {
+                inv_t_cut.clone()
+            } else {
+                let ratio = er / wa;
+                if ratio < inv_t_cut {
+                    ratio
+                } else {
+                    inv_t_cut.clone()
+                }
+            };
+            let mut hi = BigRational::zero();
+
+            for fac in &bf_den_facs {
+                let (g_lo, _) = signed_prod_bounds(&fac.gh, &it_lo, &it_hi);
+                let d_lo = &one + g_lo;
+                if !d_lo.is_positive() {
+                    return false;
+                }
+                hi += &fac.weight * (&it_hi / (&d_lo * &d_lo));
+            }
+            for fac in &bf_num_facs {
+                let (_, g_hi) = signed_prod_bounds(&fac.gh, &it_lo, &it_hi);
+                let d_hi = &one + g_hi;
+                if !d_hi.is_positive() {
+                    return false;
+                }
+                hi -= &fac.weight * (&it_lo / (&d_hi * &d_hi));
+            }
+            for fac in &pn_facs {
+                let (_, g_it_hi) = signed_prod_bounds(&fac.gh, &it_lo, &it_hi);
+                let d1_hi = &one + g_it_hi;
+                if !d1_hi.is_positive() {
+                    return false;
+                }
+                if fac.ah.is_zero() {
+                    hi -= &fac.weight * (&m_lo / wb) / (&d1_hi * &d1_hi);
+                } else {
+                    let (_, g_eps_hi) = signed_prod_bounds(&fac.gh, el, er);
+                    let d2_hi = &fac.ah + (wb + g_eps_hi) / &m_lo;
+                    if !d2_hi.is_positive() {
+                        return false;
+                    }
+                    let int_lo = &one / (&d1_hi * &d2_hi);
+                    let corr_lo = (&fac.ah / (&two * &d1_hi * &d2_hi))
+                        * (&it_lo / &d1_hi + &eps_m_lo / &d2_hi);
+                    hi -= &fac.weight * (int_lo + corr_lo);
+                }
+            }
+            for fac in &qn_facs {
+                let (g_it_lo, _) = signed_prod_bounds(&fac.gh, &it_lo, &it_hi);
+                let d1_lo = &one + g_it_lo;
+                if !d1_lo.is_positive() {
+                    return false;
+                }
+                if fac.ah.is_zero() {
+                    if wa.is_zero() {
+                        return false;
+                    }
+                    hi += &fac.weight * (&m_hi / wa) / (&d1_lo * &d1_lo);
+                } else {
+                    let (g_eps_lo, _) = signed_prod_bounds(&fac.gh, el, er);
+                    let d2_lo = &fac.ah + (wa + g_eps_lo) / &m_hi;
+                    if !d2_lo.is_positive() {
+                        return false;
+                    }
+                    let int_hi = &one / (&d1_lo * &d2_lo);
+                    let em1_hi = (&fac.ah / (&two * &d1_lo * &d2_lo))
+                        * (&it_hi / &d1_lo + &eps_m_hi / &d2_lo);
+                    let d1_lo_cubed = &d1_lo * &d1_lo * &d1_lo;
+                    let em2_hi = (&fac.ah / &two) * (&it_hi * &it_hi) / d1_lo_cubed;
+                    hi += &fac.weight * (int_hi + em1_hi + em2_hi);
+                }
+            }
+            hi.is_negative()
+        },
+        "mid-t t*d2(t) < 0 on [t_cut, lambda_split * N]",
+    )?;
+
+    // 5e. Certify N * g_N''(t) >= -c_curv on [lambda_1 * N, lambda_2 * N] for all N >= n0.
+    //     Drop positive terms from base_f_den and q_n0, and upper-bound the negative magnitude.
+    let m_lo_global = &one - &n_start_rat * &eps_max;
+    let mut neg_curv_upper = BigRational::zero();
+    for fac in &bf_num_facs {
+        let g_lo = if fac.gh.is_negative() {
+            &fac.gh * &eps_max
+        } else {
+            BigRational::zero()
+        };
+        let c_lo = &cert.lambda_1 + g_lo;
+        if !c_lo.is_positive() {
+            return Err(DeformSeriesError::InvalidTwoIndexBoundary(
+                "curvature bound denominator non-positive in base_f_num".into(),
+            ));
+        }
+        neg_curv_upper += &fac.weight * &eps_max / (&c_lo * &c_lo);
+    }
+    for fac in &pn_facs {
+        let g_lo = if fac.gh.is_negative() {
+            &fac.gh * &eps_max
+        } else {
+            BigRational::zero()
+        };
+        let c_lo = &cert.lambda_1 + g_lo;
+        if !c_lo.is_positive() {
+            return Err(DeformSeriesError::InvalidTwoIndexBoundary(
+                "curvature bound denominator non-positive in p_n0".into(),
+            ));
+        }
+        if fac.ah.is_zero() {
+            neg_curv_upper += &fac.weight / (&c_lo * &c_lo);
+        } else {
+            let bdry = &eps_max / (&c_lo * &c_lo);
+            let integral = &one / (&c_lo * (&fac.ah * &m_lo_global + &c_lo));
+            neg_curv_upper += &fac.weight * (bdry + integral);
+        }
+    }
+    if neg_curv_upper > cert.c_curv {
+        return Err(DeformSeriesError::InvalidTwoIndexBoundary(format!(
+            "curvature lower bound failed: exact upper magnitude {neg_curv_upper} exceeds c_curv {}",
+            cert.c_curv
+        )));
+    }
+
+    let k_decay = match &cert.k_majorant {
+        TailMajorant::Geometric {
+            ratio, start_index, ..
+        } => VerifiedKDecay::Geometric {
+            ratio: ratio.clone(),
+            start_index: *start_index,
+        },
+        TailMajorant::Raabe {
+            alpha,
+            shift,
+            start_index,
+            ..
+        } => VerifiedKDecay::Raabe {
+            alpha: alpha.clone(),
+            shift: *shift,
+            start_index: *start_index,
+            horizontal_decay_margin: None,
+        },
+    };
+
+    Ok(SaddleShiftDeformedWzVerdict {
+        evidence: EvidenceLevel::Proved,
+        max_s: cert.max_s,
+        n_start: cert.n_start,
+        k_start: cert.k_start,
+        r_s: cert.r_s.clone(),
+        n_col_maj: cert.n_col_maj,
+        col_n_ratio: cert.col_n_ratio.clone(),
+        lambda_1: cert.lambda_1.clone(),
+        lambda_2: cert.lambda_2.clone(),
+        lambda_split: cert.lambda_split.clone(),
+        n0: cert.n0,
+        c_curv: cert.c_curv.clone(),
+        f_sign,
+        k_decay,
     })
 }
 
@@ -5395,6 +6643,571 @@ mod tests {
             t_bad.validate(),
             Err(DeformSeriesError::InvalidPoly(_))
         ));
+        Ok(())
+    }
+
+    fn nt_map_mul_lin(
+        poly: &BTreeMap<(usize, usize), BigRational>,
+        alpha: &BigRational,
+        beta: &BigRational,
+        gamma: &BigRational,
+    ) -> BTreeMap<(usize, usize), BigRational> {
+        let mut out = BTreeMap::new();
+        for (&(dn, dt), c) in poly {
+            if c.is_zero() {
+                continue;
+            }
+            if !alpha.is_zero() {
+                *out.entry((dn + 1, dt)).or_insert_with(BigRational::zero) += c * alpha;
+            }
+            if !beta.is_zero() {
+                *out.entry((dn, dt + 1)).or_insert_with(BigRational::zero) += c * beta;
+            }
+            if !gamma.is_zero() {
+                *out.entry((dn, dt)).or_insert_with(BigRational::zero) += c * gamma;
+            }
+        }
+        out.retain(|_, v| !v.is_zero());
+        out
+    }
+
+    fn nt_map_to_poly_test(map: &BTreeMap<(usize, usize), BigRational>) -> NtScalarPoly {
+        let terms = map
+            .iter()
+            .filter(|(_, c)| !c.is_zero())
+            .map(|(&(deg_n, deg_t), c)| NtScalarTerm {
+                deg_n,
+                deg_t,
+                coeff: c.clone(),
+            })
+            .collect();
+        NtScalarPoly { terms }
+    }
+
+    fn uni_trim_test(mut v: Vec<BigRational>) -> Vec<BigRational> {
+        while v.last().is_some_and(Zero::is_zero) {
+            v.pop();
+        }
+        v
+    }
+
+    fn uni_sub_test(a: &[BigRational], b: &[BigRational]) -> Vec<BigRational> {
+        let len = a.len().max(b.len());
+        let mut out = vec![BigRational::zero(); len];
+        for (i, c) in a.iter().enumerate() {
+            out[i] += c;
+        }
+        for (i, c) in b.iter().enumerate() {
+            out[i] -= c;
+        }
+        uni_trim_test(out)
+    }
+
+    fn uni_add_test(a: &[BigRational], b: &[BigRational]) -> Vec<BigRational> {
+        let len = a.len().max(b.len());
+        let mut out = vec![BigRational::zero(); len];
+        for (i, c) in a.iter().enumerate() {
+            out[i] += c;
+        }
+        for (i, c) in b.iter().enumerate() {
+            out[i] += c;
+        }
+        uni_trim_test(out)
+    }
+
+    fn solve_linear_rat_test(
+        mut mat: Vec<Vec<BigRational>>,
+        mut rhs: Vec<BigRational>,
+        cols: usize,
+    ) -> Result<Vec<BigRational>, Box<dyn std::error::Error>> {
+        let rows = mat.len();
+        let mut pivot_cols = Vec::new();
+        let mut row_idx = 0usize;
+        for c in 0..cols {
+            let Some(piv) = (row_idx..rows).find(|&r| !mat[r][c].is_zero()) else {
+                continue;
+            };
+            mat.swap(row_idx, piv);
+            rhs.swap(row_idx, piv);
+            let inv = mat[row_idx][c].recip();
+            for cell in &mut mat[row_idx][c..cols] {
+                *cell *= &inv;
+            }
+            rhs[row_idx] *= &inv;
+            for r in 0..rows {
+                if r == row_idx || mat[r][c].is_zero() {
+                    continue;
+                }
+                let f = mat[r][c].clone();
+                for col in c..cols {
+                    let sub = &f * &mat[row_idx][col];
+                    mat[r][col] -= sub;
+                }
+                let sub_r = &f * &rhs[row_idx];
+                rhs[r] -= sub_r;
+            }
+            pivot_cols.push((row_idx, c));
+            row_idx += 1;
+            if row_idx == rows {
+                break;
+            }
+        }
+        for val in rhs.iter().take(rows).skip(row_idx) {
+            if !val.is_zero() {
+                return Err("inconsistent linear system".into());
+            }
+        }
+        let mut sol = vec![BigRational::zero(); cols];
+        for (r, c) in pivot_cols {
+            sol[c] = rhs[r].clone();
+        }
+        Ok(sol)
+    }
+
+    fn lagrange_interpolate_test(vals: &[BigRational]) -> Vec<BigRational> {
+        let n = vals.len();
+        let mut poly = Vec::new();
+        for (i, yi) in vals.iter().enumerate() {
+            if yi.is_zero() {
+                continue;
+            }
+            let mut basis = vec![BigRational::one()];
+            let mut denom = BigRational::one();
+            for j in 0..n {
+                if i == j {
+                    continue;
+                }
+                let lin = vec![-rat(j as i64, 1), BigRational::one()];
+                basis = poly_t_mul(&basis, &lin);
+                denom *= rat(i as i64 - j as i64, 1);
+            }
+            let scale = yi / denom;
+            let scaled: Vec<BigRational> = basis.into_iter().map(|c| c * &scale).collect();
+            poly = uni_add_test(&poly, &scaled);
+        }
+        uni_trim_test(poly)
+    }
+
+    fn build_dougall_4111_saddle_cert()
+    -> Result<SaddleShiftDeformedWzCert, Box<dyn std::error::Error>> {
+        // Positive-step Dougall (4, 1, 1, 1) at (a0, b0, c0, d0) = (1, 1/2, 1/2, 1/2):
+        //   F(0, t) = 1 / (2*t + 1)^2, sum_{k >= 0} F(N, k) = 1 for all N >= 0.
+        //   p_n0 / q_n0 has (n + 1/2)^3 cancelled out cleanly so:
+        //   p_n0 = 64 * (4n + 2t + 5) * prod_{j=1}^4 (4n + t + j) * (n + t + 1/2)^3 * (n + 1)^3
+        //   q_n0 = (4n + 2t + 1) * (n + 1/2) * ((3n + t + 3/2)(3n + t + 5/2)(3n + t + 7/2))^3
+        let one = rat(1, 1);
+        let zero = rat(0, 1);
+        let half = rat(1, 2);
+
+        let p_n0_factors = FactoredNtPoly {
+            coeff: rat(64, 1),
+            factors: vec![
+                LinearNtFactor {
+                    alpha: rat(4, 1),
+                    beta: rat(2, 1),
+                    gamma: rat(5, 1),
+                    power: 1,
+                },
+                LinearNtFactor {
+                    alpha: rat(4, 1),
+                    beta: one.clone(),
+                    gamma: rat(1, 1),
+                    power: 1,
+                },
+                LinearNtFactor {
+                    alpha: rat(4, 1),
+                    beta: one.clone(),
+                    gamma: rat(2, 1),
+                    power: 1,
+                },
+                LinearNtFactor {
+                    alpha: rat(4, 1),
+                    beta: one.clone(),
+                    gamma: rat(3, 1),
+                    power: 1,
+                },
+                LinearNtFactor {
+                    alpha: rat(4, 1),
+                    beta: one.clone(),
+                    gamma: rat(4, 1),
+                    power: 1,
+                },
+                LinearNtFactor {
+                    alpha: one.clone(),
+                    beta: one.clone(),
+                    gamma: half.clone(),
+                    power: 3,
+                },
+                LinearNtFactor {
+                    alpha: one.clone(),
+                    beta: zero.clone(),
+                    gamma: one.clone(),
+                    power: 3,
+                },
+            ],
+        };
+
+        let q_n0_factors = FactoredNtPoly {
+            coeff: one.clone(),
+            factors: vec![
+                LinearNtFactor {
+                    alpha: rat(4, 1),
+                    beta: rat(2, 1),
+                    gamma: one.clone(),
+                    power: 1,
+                },
+                LinearNtFactor {
+                    alpha: one.clone(),
+                    beta: zero.clone(),
+                    gamma: half.clone(),
+                    power: 1,
+                },
+                LinearNtFactor {
+                    alpha: rat(3, 1),
+                    beta: one.clone(),
+                    gamma: rat(3, 2),
+                    power: 3,
+                },
+                LinearNtFactor {
+                    alpha: rat(3, 1),
+                    beta: one.clone(),
+                    gamma: rat(5, 2),
+                    power: 3,
+                },
+                LinearNtFactor {
+                    alpha: rat(3, 1),
+                    beta: one.clone(),
+                    gamma: rat(7, 2),
+                    power: 3,
+                },
+            ],
+        };
+
+        let expand_factored = |f: &FactoredNtPoly| -> BTreeMap<(usize, usize), BigRational> {
+            let mut acc = BTreeMap::new();
+            acc.insert((0usize, 0usize), f.coeff.clone());
+            for fac in &f.factors {
+                for _ in 0..fac.power {
+                    acc = nt_map_mul_lin(&acc, &fac.alpha, &fac.beta, &fac.gamma);
+                }
+            }
+            acc
+        };
+
+        let pn = expand_factored(&p_n0_factors);
+        let qn = expand_factored(&q_n0_factors);
+
+        let mut unit = BTreeMap::new();
+        unit.insert((0usize, 0usize), one.clone());
+
+        let mut pk = nt_map_mul_lin(&unit, &rat(4, 1), &rat(2, 1), &rat(3, 1));
+        pk = nt_map_mul_lin(&pk, &rat(4, 1), &one, &one);
+        for _ in 0..3 {
+            pk = nt_map_mul_lin(&pk, &one, &one, &half);
+        }
+
+        let mut qk = nt_map_mul_lin(&unit, &rat(4, 1), &rat(2, 1), &one);
+        qk = nt_map_mul_lin(&qk, &zero, &one, &one);
+        for _ in 0..3 {
+            qk = nt_map_mul_lin(&qk, &rat(3, 1), &one, &rat(3, 2));
+        }
+
+        let mut cden = nt_map_mul_lin(&unit, &one, &zero, &half);
+        cden = nt_map_mul_lin(&cden, &rat(4, 1), &rat(2, 1), &one);
+        for _ in 0..3 {
+            cden = nt_map_mul_lin(&cden, &rat(3, 1), &one, &rat(3, 2));
+            cden = nt_map_mul_lin(&cden, &rat(3, 1), &one, &rat(5, 2));
+        }
+
+        let eval_at_n =
+            |map: &BTreeMap<(usize, usize), BigRational>, nv: usize| -> Vec<BigRational> {
+                let max_t = map.keys().map(|&(_, dt)| dt).max().unwrap_or(0);
+                let mut out = vec![BigRational::zero(); max_t + 1];
+                let nb = BigInt::from(nv);
+                for (&(dn, dt), v) in map {
+                    out[dt] += v * BigRational::from_integer(nb.pow(dn as u32));
+                }
+                uni_trim_test(out)
+            };
+
+        let deg_t_target = 8usize;
+        let deg_n_target = 10usize;
+        let num_n_pts = deg_n_target + 1;
+        let mut per_t_samples: Vec<Vec<BigRational>> =
+            vec![Vec::with_capacity(num_n_pts); deg_t_target + 1];
+
+        for nv in 0..num_n_pts {
+            let pnv = eval_at_n(&pn, nv);
+            let qnv = eval_at_n(&qn, nv);
+            let pkv = eval_at_n(&pk, nv);
+            let qkv = eval_at_n(&qk, nv);
+            let dnv = eval_at_n(&cden, nv);
+            let dnv1 = poly_t_shift_plus_one(&dnv);
+
+            let rhs_poly = poly_t_mul(
+                &poly_t_mul(&uni_sub_test(&pnv, &qnv), &qkv),
+                &poly_t_mul(&dnv, &dnv1),
+            );
+            let coeff_a1 = poly_t_mul(&poly_t_mul(&pkv, &dnv), &qnv);
+            let coeff_a0 = poly_t_mul(&poly_t_mul(&qkv, &dnv1), &qnv);
+
+            let cols = deg_t_target + 1;
+            let mut basis_polys = Vec::with_capacity(cols);
+            let mut max_deg = rhs_poly.len();
+            for j in 0..cols {
+                let mut tj = vec![BigRational::zero(); j + 1];
+                tj[j] = one.clone();
+                let tj1 = poly_t_shift_plus_one(&tj);
+                let col_poly =
+                    uni_sub_test(&poly_t_mul(&coeff_a1, &tj1), &poly_t_mul(&coeff_a0, &tj));
+                max_deg = max_deg.max(col_poly.len());
+                basis_polys.push(col_poly);
+            }
+            let mut mat = vec![vec![BigRational::zero(); cols]; max_deg];
+            let mut rhs = vec![BigRational::zero(); max_deg];
+            for (r, v) in rhs_poly.iter().enumerate() {
+                rhs[r] = v.clone();
+            }
+            for (c_idx, bpoly) in basis_polys.iter().enumerate() {
+                for (r, v) in bpoly.iter().enumerate() {
+                    mat[r][c_idx] = v.clone();
+                }
+            }
+            let sol = solve_linear_rat_test(mat, rhs, cols)?;
+            for j in 0..cols {
+                per_t_samples[j].push(sol[j].clone());
+            }
+        }
+
+        let mut cnum: BTreeMap<(usize, usize), BigRational> = BTreeMap::new();
+        for (dt, vals) in per_t_samples.iter().enumerate() {
+            let interp = lagrange_interpolate_test(vals);
+            for (dn, v) in interp.into_iter().enumerate() {
+                if !v.is_zero() {
+                    cnum.insert((dn, dt), v);
+                }
+            }
+        }
+
+        Ok(SaddleShiftDeformedWzCert {
+            max_s: 4,
+            n_start: 0,
+            k_start: 0,
+            p_n0: nt_map_to_poly_test(&pn),
+            q_n0: nt_map_to_poly_test(&qn),
+            p_k0: nt_map_to_poly_test(&pk),
+            q_k0: nt_map_to_poly_test(&qk),
+            cert_num0: nt_map_to_poly_test(&cnum),
+            cert_den0: nt_map_to_poly_test(&cden),
+            base_f_num: TScalarPoly {
+                coeffs: vec![one.clone()],
+            },
+            base_f_den: TScalarPoly {
+                coeffs: vec![one.clone(), rat(4, 1), rat(4, 1)],
+            },
+            r_s: rat(1, 64),
+            k_majorant: TailMajorant::Raabe {
+                axis: TailAxis::K,
+                s0: rat(1, 64),
+                t0: rat(1, 16),
+                alpha: rat(3, 2),
+                shift: 12,
+                start_index: 0,
+            },
+            n_col_maj: 2,
+            col_n_ratio: rat(9, 10),
+            p_n0_factors,
+            q_n0_factors,
+            base_f_num_factors: FactoredNtPoly {
+                coeff: one.clone(),
+                factors: Vec::new(),
+            },
+            base_f_den_factors: FactoredNtPoly {
+                coeff: one,
+                factors: vec![LinearNtFactor {
+                    alpha: zero,
+                    beta: rat(2, 1),
+                    gamma: rat(1, 1),
+                    power: 2,
+                }],
+            },
+            lambda_1: rat(1, 10),
+            lambda_2: rat(2, 5),
+            lambda_split: rat(1, 2),
+            n0: 32,
+            c_curv: rat(70, 1),
+        })
+    }
+
+    #[test]
+    fn verifies_saddle_shift_dougall_4111_positive_orders() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let cert = build_dougall_4111_saddle_cert()?;
+        let verdict = verify_saddle_shift_deformed_two_index_sum(&cert)?;
+        assert_eq!(verdict.evidence, EvidenceLevel::Proved);
+        assert_eq!(verdict.max_s, 4);
+        assert_eq!(verdict.f_sign, 1);
+        assert_eq!(verdict.n_col_maj, 2);
+        assert_eq!(verdict.col_n_ratio, rat(9, 10));
+
+        // JSON round-trip check.
+        let json = serde_json::to_string(&cert)?;
+        let decoded: SaddleShiftDeformedWzCert = serde_json::from_str(&json)?;
+        let v2 = verify_saddle_shift_deformed_two_index_sum(&decoded)?;
+        assert_eq!(v2, verdict);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_saddle_shift_mutations_and_nonvanishing_s1() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let base = build_dougall_4111_saddle_cert()?;
+
+        // Mutation 1: max_s = 0 must be rejected (never prove a = 0 where S_inf(0) = 1 != 0).
+        let mut m_zero_s = base.clone();
+        m_zero_s.max_s = 0;
+        assert!(matches!(
+            verify_saddle_shift_deformed_two_index_sum(&m_zero_s),
+            Err(DeformSeriesError::InvalidTwoIndexBoundary(_))
+        ));
+
+        // Mutation 2: wrong linear factorization witness for p_n0.
+        let mut m_bad_fac = base.clone();
+        m_bad_fac.p_n0_factors.factors[0].gamma += rat(1, 1);
+        assert!(matches!(
+            verify_saddle_shift_deformed_two_index_sum(&m_bad_fac),
+            Err(DeformSeriesError::InvalidTwoIndexBoundary(_))
+        ));
+
+        // Mutation 3: mutated p_n0 polynomial breaks cleared WZ telescoping identity.
+        let mut m_bad_pn = base.clone();
+        if let Some(t) = m_bad_pn.p_n0.terms.first_mut() {
+            t.coeff += rat(1, 1);
+        }
+        assert!(verify_saddle_shift_deformed_two_index_sum(&m_bad_pn).is_err());
+
+        // Mutation 4: failing fixed-column vertical contraction (ratio 1/2 < 16384/19683).
+        let mut m_bad_col = base.clone();
+        m_bad_col.col_n_ratio = rat(1, 2);
+        assert!(matches!(
+            verify_saddle_shift_deformed_two_index_sum(&m_bad_col),
+            Err(DeformSeriesError::InvalidTwoIndexBoundary(_))
+        ));
+
+        // Mutation 5: non-vanishing [s^1] counterexample F(n, t) = 1 / (t + 1)^2, G = 0
+        // (valid WZ pair & k_majorant, but [s^1] S_N(s) = -2*zeta(3) != 0 while sum G = 0).
+        let nonvanish = SaddleShiftDeformedWzCert {
+            max_s: 2,
+            n_start: 0,
+            k_start: 0,
+            p_n0: NtScalarPoly {
+                terms: vec![NtScalarTerm {
+                    deg_n: 0,
+                    deg_t: 0,
+                    coeff: rat(1, 1),
+                }],
+            },
+            q_n0: NtScalarPoly {
+                terms: vec![NtScalarTerm {
+                    deg_n: 0,
+                    deg_t: 0,
+                    coeff: rat(1, 1),
+                }],
+            },
+            p_k0: TScalarPoly {
+                coeffs: vec![rat(1, 1), rat(2, 1), rat(1, 1)],
+            }
+            .to_nt_poly(),
+            q_k0: TScalarPoly {
+                coeffs: vec![rat(4, 1), rat(4, 1), rat(1, 1)],
+            }
+            .to_nt_poly(),
+            cert_num0: NtScalarPoly { terms: Vec::new() },
+            cert_den0: NtScalarPoly {
+                terms: vec![NtScalarTerm {
+                    deg_n: 0,
+                    deg_t: 0,
+                    coeff: rat(1, 1),
+                }],
+            },
+            base_f_num: TScalarPoly {
+                coeffs: vec![rat(1, 1)],
+            },
+            base_f_den: TScalarPoly {
+                coeffs: vec![rat(1, 1), rat(2, 1), rat(1, 1)],
+            },
+            r_s: rat(1, 16),
+            k_majorant: TailMajorant::Raabe {
+                axis: TailAxis::K,
+                s0: rat(1, 16),
+                t0: rat(1, 16),
+                alpha: rat(3, 2),
+                shift: 8,
+                start_index: 0,
+            },
+            n_col_maj: 0,
+            col_n_ratio: rat(9, 10),
+            p_n0_factors: FactoredNtPoly {
+                coeff: rat(1, 1),
+                factors: Vec::new(),
+            },
+            q_n0_factors: FactoredNtPoly {
+                coeff: rat(1, 1),
+                factors: Vec::new(),
+            },
+            base_f_num_factors: FactoredNtPoly {
+                coeff: rat(1, 1),
+                factors: Vec::new(),
+            },
+            base_f_den_factors: FactoredNtPoly {
+                coeff: rat(1, 1),
+                factors: vec![LinearNtFactor {
+                    alpha: rat(0, 1),
+                    beta: rat(1, 1),
+                    gamma: rat(1, 1),
+                    power: 2,
+                }],
+            },
+            lambda_1: rat(1, 10),
+            lambda_2: rat(2, 5),
+            lambda_split: rat(1, 2),
+            n0: 32,
+            c_curv: rat(60, 1),
+        };
+        assert!(verify_saddle_shift_deformed_two_index_sum(&nonvanish).is_err());
+
+        // Mutation 6: c_curv too small (cannot bound curvature magnitude ~50 on [lambda_1*N, lambda_2*N]).
+        let mut m_small_curv = base.clone();
+        m_small_curv.c_curv = rat(1, 1);
+        assert!(matches!(
+            verify_saddle_shift_deformed_two_index_sum(&m_small_curv),
+            Err(DeformSeriesError::InvalidTwoIndexBoundary(_))
+        ));
+
+        // Mutation 7: lambda_1 past the saddle peak (d1(lambda_1 * N) < 0 instead of > 0).
+        let mut m_bad_l1 = base.clone();
+        m_bad_l1.lambda_1 = rat(7, 20);
+        assert!(matches!(
+            verify_saddle_shift_deformed_two_index_sum(&m_bad_l1),
+            Err(DeformSeriesError::InvalidTwoIndexBoundary(_))
+        ));
+
+        // Mutation 8: lambda_2 before the saddle peak (d1(lambda_2 * N) > 0 instead of < 0).
+        let mut m_bad_l2 = base.clone();
+        m_bad_l2.lambda_2 = rat(3, 20);
+        assert!(matches!(
+            verify_saddle_shift_deformed_two_index_sum(&m_bad_l2),
+            Err(DeformSeriesError::InvalidTwoIndexBoundary(_))
+        ));
+
+        // Mutation 9: lambda_split into positive-curvature tail (u = 2 has d2 > 0).
+        let mut m_bad_split = base;
+        m_bad_split.lambda_split = rat(2, 1);
+        assert!(matches!(
+            verify_saddle_shift_deformed_two_index_sum(&m_bad_split),
+            Err(DeformSeriesError::InvalidTwoIndexBoundary(_))
+        ));
+
         Ok(())
     }
 }

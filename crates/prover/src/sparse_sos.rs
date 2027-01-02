@@ -722,7 +722,7 @@ pub fn prove_via_symmetry_sos(problem: &Problem, limits: PolyLimits) -> Option<P
         return None;
     }
     let _sub_guard =
-        crate::search::DeadlineGuard::enter_duration(std::time::Duration::from_millis(1500));
+        crate::search::DeadlineGuard::enter_duration(std::time::Duration::from_millis(1200));
     let LoweredPolyTarget {
         mut builder,
         target,
@@ -962,6 +962,57 @@ pub fn prove_via_symmetry_sos(problem: &Problem, limits: PolyLimits) -> Option<P
         }
     }
 
+    // For 4-variable homogeneous even-degree positive-orthant polynomials, also include the
+    // group-invariant quad product weight `v_0 * v_1 * v_2 * v_3 >= 0` when `sos_deg >= 4`.
+    if all_vars.len() == 4 && sos_deg >= 4 && (!is_homog || (sos_deg - 4).is_multiple_of(2)) {
+        let var_steps: Vec<(Poly, usize)> = all_vars
+            .iter()
+            .filter_map(|v| {
+                let p = Poly::var(v);
+                builder.nonneg_steps.get(&p).map(|&id| (p, id))
+            })
+            .collect();
+        if var_steps.len() == 4
+            && let Ok(p01) = var_steps[0].0.mul(&var_steps[1].0, limits)
+            && let Ok(p23) = var_steps[2].0.mul(&var_steps[3].0, limits)
+            && let Ok(p0123) = p01.mul(&p23, limits)
+        {
+            let quad_half = (sos_deg - 4) / 2;
+            let quad_min = if is_homog { quad_half } else { 0 };
+            let quad_basis = gen_monomials(&all_vars, quad_min, quad_half);
+            if !quad_basis.is_empty() && quad_basis.len() <= MAX_BASIS_PER_BLOCK {
+                let mul_step =
+                    |b: &mut CertBuilder, st: &mut BTreeSet<usize>, a: usize, c: usize| {
+                        if st.contains(&a) && st.contains(&c) {
+                            let s = b.push_step(L0Rule::MulPos(a, c));
+                            st.insert(s);
+                            s
+                        } else {
+                            b.push_step(L0Rule::MulNonNeg(a, c))
+                        }
+                    };
+                let s01 = mul_step(
+                    &mut builder,
+                    &mut strict_steps,
+                    var_steps[0].1,
+                    var_steps[1].1,
+                );
+                let s23 = mul_step(
+                    &mut builder,
+                    &mut strict_steps,
+                    var_steps[2].1,
+                    var_steps[3].1,
+                );
+                let s0123 = mul_step(&mut builder, &mut strict_steps, s01, s23);
+                weights.push(WeightBlock {
+                    poly: p0123,
+                    step_id: Some(s0123),
+                    basis: quad_basis,
+                });
+            }
+        }
+    }
+
     if weights.is_empty() {
         return None;
     }
@@ -985,6 +1036,13 @@ pub fn prove_via_symmetry_sos(problem: &Problem, limits: PolyLimits) -> Option<P
         let eq_deg = eq_p.degree();
         let max_m_deg = (sos_deg - eq_deg).min(if all_vars.len() <= 3 { 5 } else { 3 });
         eq_bases.push(gen_monomials(&all_vars, 0, max_m_deg));
+    }
+
+    if eq_constraints.is_empty() {
+        crate::sos::prune_monomial_weights_newton(&target, &all_vars, &mut weights);
+    }
+    if weights.is_empty() {
+        return None;
     }
 
     // Build Union-Find over all `(block_idx, row, col)` (`row <= col`) under group generators,
@@ -1260,9 +1318,16 @@ pub fn prove_via_symmetry_sos(problem: &Problem, limits: PolyLimits) -> Option<P
     // Fallback: if the target vanishes on a symmetric ray (e.g. `(1,...,1)`), delegate our
     // symmetry-closed `weights` to `solve_weighted_sos` only for compact problems (<= 5 vars,
     // <= 16 blocks) so high-var paired-symmetry problems never stall in unreduced SDP.
+    let fallback_max_deg = if all_vars.len() <= 3 && is_homog {
+        12
+    } else if all_vars.len() == 4 && is_homog {
+        10
+    } else {
+        8
+    };
     if all_vars.len() <= 5
         && weights.len() <= 16
-        && sos_deg <= 8
+        && sos_deg <= fallback_max_deg
         && eq_constraints.is_empty()
         && let Some((sos_blocks, eq_mults)) = solve_weighted_sos(
             &target,

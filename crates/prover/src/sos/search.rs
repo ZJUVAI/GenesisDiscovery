@@ -547,6 +547,506 @@ pub fn prove_inequality_sos_no_homog(
     )
 }
 
+/// Pure-L0 algebraic positivity prover for nonneg-orthant domain obligations (e.g.
+/// `a, b, c >= 0, a*b + b*c + c*a > 0` or `a + b > 0, b + c > 0, c + a > 0`, or 4-var
+/// `a, b, c, d >= 0, a + b + c > 0, ...`). Derives strict positivity of denominators like
+/// `a + b`, `b^2 + c^2`, `a^2 + b^2 + c^2`, `a^3 + b^3 + c^3`, `a^2 + b*c`, `2*a^2 + b*c`,
+/// `a^3 + (b + c)^3`, `a*b^2 + b*c^2 + c*a^2`, `a^2*b + b^2*c + c^2*a`, and any positive
+/// linear combination + nonneg remainder / product thereof in < 0.1 ms without SDP.
+fn prove_orthant_domain_pos_l0(prob: &Problem, gp: &Poly, limits: PolyLimits) -> Option<ProofCert> {
+    if prob.goal.op != RelOp::Gt || prob.goal.rhs != Expr::int(0) || gp.is_zero() {
+        return None;
+    }
+    let mut builder = proof::CertBuilder::new(limits);
+    builder.seed_assumptions(prob);
+    if let Some(s) = builder.prove_pos(&gp.to_expr()) {
+        let cert = builder.finish(s);
+        if verify_proof(prob, &cert, limits).is_ok() {
+            return Some(cert);
+        }
+    }
+
+    // Collect nonnegative variables `v_i >= 0`.
+    let nonneg_vars: Vec<(String, usize)> = prob
+        .variables
+        .iter()
+        .filter_map(|v| {
+            let vp = Poly::var(v);
+            builder.nonneg_steps.get(&vp).map(|&s| (v.clone(), s))
+        })
+        .collect();
+    if nonneg_vars.len() != prob.variables.len() || !(2..=4).contains(&nonneg_vars.len()) {
+        return None;
+    }
+
+    // Helper: record a derived strictly positive polynomial `p > 0` in `builder`.
+    let register_pos = |b: &mut proof::CertBuilder, p: Poly, s: usize| {
+        b.pos_steps.entry(p.clone()).or_insert(s);
+        b.nonneg_steps.entry(p).or_insert(s);
+    };
+
+    // 0. Seed `P > 0` from equality assumptions `P = K` (or `K = P`) where `K > 0` is a positive
+    //    rational constant (e.g. `a*b + b*c + c*a = 1`, `a^2 + b^2 + c^2 = 3`, `a + b + c = 1`).
+    for (idx, a) in prob.assumptions.iter().enumerate() {
+        if a.op != RelOp::Eq || a.lhs.has_radicals() || a.rhs.has_radicals() {
+            continue;
+        }
+        let (Ok((nl, dl)), Ok((nr, dr))) = (
+            Poly::rational_from_expr(&a.lhs, limits),
+            Poly::rational_from_expr(&a.rhs, limits),
+        ) else {
+            continue;
+        };
+        if dl != Poly::one() || dr != Poly::one() {
+            continue;
+        }
+        let eq_p = match nl.sub(&nr, limits) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        if let Some(c) = nr.as_constant()
+            && c.is_positive()
+            && !nl.is_zero()
+            && !builder.pos_steps.contains_key(&nl)
+        {
+            let eq_s = builder.push_step(L0Rule::Assume(idx));
+            let c_pos = builder.push_step(L0Rule::ConstPos(c));
+            let p_pos = builder.push_step(L0Rule::PolyIdentity {
+                target: nl.to_expr(),
+                base: Some(c_pos),
+                ideal_terms: vec![(Expr::int(1), eq_s)],
+            });
+            register_pos(&mut builder, nl, p_pos);
+            let _ = eq_p;
+        } else if let Some(c) = nl.as_constant()
+            && c.is_positive()
+            && !nr.is_zero()
+            && !builder.pos_steps.contains_key(&nr)
+        {
+            let eq_s = builder.push_step(L0Rule::Assume(idx));
+            let c_pos = builder.push_step(L0Rule::ConstPos(c));
+            let p_pos = builder.push_step(L0Rule::PolyIdentity {
+                target: nr.to_expr(),
+                base: Some(c_pos),
+                ideal_terms: vec![(Expr::int(-1), eq_s)],
+            });
+            register_pos(&mut builder, nr, p_pos);
+            let _ = eq_p;
+        }
+    }
+
+    // Helper: prove `p > 0` from `p >= 0` and `p^2 > 0` via `NonNegSquareDiff(p, 0, p^2)`.
+    let derive_pos_from_sq =
+        |b: &mut proof::CertBuilder, p: &Poly, sq_pos: usize| -> Option<usize> {
+            let p_nn = b.prove_nonneg(&p.to_expr())?;
+            let zero_nn = b.push_step(L0Rule::SquareNonNeg(Expr::int(0)));
+            let diff_gt = b.push_step(L0Rule::NonNegSquareDiff {
+                lhs_nonneg: p_nn,
+                rhs_nonneg: zero_nn,
+                sq_diff: sq_pos,
+            });
+            let id = b.push_step(L0Rule::PolyIdentity {
+                target: p.to_expr(),
+                base: Some(diff_gt),
+                ideal_terms: vec![],
+            });
+            register_pos(b, p.clone(), id);
+            Some(id)
+        };
+
+    // Helper: try proving `target > 0` as `t * base + rem` where `base > 0` is already known
+    // and `rem` has all nonneg coefficients on `v_i >= 0`.
+    let try_pos_plus_nonneg = |b: &mut proof::CertBuilder, target: &Poly| -> Option<usize> {
+        if let Some(s) = b.prove_pos(&target.to_expr()) {
+            return Some(s);
+        }
+        let known_pos: Vec<(Poly, usize)> = b
+            .pos_steps
+            .iter()
+            .filter(|(p, _)| !p.is_zero() && p.degree() <= target.degree())
+            .map(|(p, &s)| (p.clone(), s))
+            .collect();
+        for (bp, bs) in known_pos {
+            let mut min_ratio: Option<BigRational> = None;
+            let mut ok = true;
+            for (m, bc) in bp.terms() {
+                if !bc.is_positive() {
+                    ok = false;
+                    break;
+                }
+                let Some(tc) = target.terms().get(m) else {
+                    ok = false;
+                    break;
+                };
+                if !tc.is_positive() {
+                    ok = false;
+                    break;
+                }
+                let ratio = tc / bc;
+                min_ratio = Some(match min_ratio {
+                    None => ratio,
+                    Some(prev) => prev.min(ratio),
+                });
+            }
+            if ok
+                && let Some(t) = min_ratio
+                && t.is_positive()
+                && let Ok(rem) = target.sub(&bp.scale(&t), limits)
+                && let Some(rem_nn) = b.prove_nonneg(&rem.to_expr())
+            {
+                let t_pos = b.push_step(L0Rule::ConstPos(t));
+                let scaled = b.push_step(L0Rule::MulPos(t_pos, bs));
+                let sum_s = b.push_step(L0Rule::AddNonNeg(scaled, rem_nn));
+                let id = b.push_step(L0Rule::PolyIdentity {
+                    target: target.to_expr(),
+                    base: Some(sum_s),
+                    ideal_terms: vec![],
+                });
+                register_pos(b, target.clone(), id);
+                return Some(id);
+            }
+        }
+        None
+    };
+
+    if nonneg_vars.len() == 3 {
+        let (a_n, a_nn) = (nonneg_vars[0].0.clone(), nonneg_vars[0].1);
+        let (b_n, b_nn) = (nonneg_vars[1].0.clone(), nonneg_vars[1].1);
+        let (c_n, c_nn) = (nonneg_vars[2].0.clone(), nonneg_vars[2].1);
+        let (va, vb, vc) = (Poly::var(&a_n), Poly::var(&b_n), Poly::var(&c_n));
+        let sum_abc = va.add(&vb, limits).ok()?.add(&vc, limits).ok()?;
+        let e2 = va
+            .mul(&vb, limits)
+            .ok()?
+            .add(&vb.mul(&vc, limits).ok()?, limits)
+            .ok()?
+            .add(&vc.mul(&va, limits).ok()?, limits)
+            .ok()?;
+
+        // 1. From `ab + bc + ca > 0`: derive `a + b + c > 0` and `a + b, b + c, c + a > 0`.
+        if let Some(&e2_pos) = builder.pos_steps.get(&e2) {
+            if !builder.pos_steps.contains_key(&sum_abc)
+                && let Ok(s2) = sum_abc.mul(&sum_abc, limits)
+                && let Some(s2_pos) = try_pos_plus_nonneg(&mut builder, &s2)
+            {
+                let _ = derive_pos_from_sq(&mut builder, &sum_abc, s2_pos);
+            }
+            if let Some(&sum_pos) = builder.pos_steps.get(&sum_abc) {
+                for (x, y) in [(&va, &vb), (&vb, &vc), (&vc, &va)] {
+                    if let Ok(pair) = x.add(y, limits)
+                        && !builder.pos_steps.contains_key(&pair)
+                        && let Ok(prod) = pair.mul(&sum_abc, limits)
+                        && let Some(prod_pos) = try_pos_plus_nonneg(&mut builder, &prod)
+                    {
+                        let p_pos = builder.push_step(L0Rule::DivPosFactor {
+                            product_step: prod_pos,
+                            pos_factor_step: sum_pos,
+                            quotient: pair.to_expr(),
+                        });
+                        register_pos(&mut builder, pair, p_pos);
+                    }
+                }
+            }
+            let _ = e2_pos;
+        }
+
+        // 2. From `a + b > 0, b + c > 0, c + a > 0`: derive `a + b + c > 0` and `ab + bc + ca > 0`.
+        let p_ab = va.add(&vb, limits).ok()?;
+        let p_bc = vb.add(&vc, limits).ok()?;
+        let p_ca = vc.add(&va, limits).ok()?;
+        if let (Some(&s_ab), Some(&s_bc), Some(&s_ca)) = (
+            builder.pos_steps.get(&p_ab),
+            builder.pos_steps.get(&p_bc),
+            builder.pos_steps.get(&p_ca),
+        ) {
+            if !builder.pos_steps.contains_key(&sum_abc) {
+                let ab_plus_c = builder.push_step(L0Rule::AddNonNeg(s_ab, c_nn));
+                let s_abc = builder.push_step(L0Rule::PolyIdentity {
+                    target: sum_abc.to_expr(),
+                    base: Some(ab_plus_c),
+                    ideal_terms: vec![],
+                });
+                register_pos(&mut builder, sum_abc.clone(), s_abc);
+            }
+            if !builder.pos_steps.contains_key(&e2)
+                && let Some(&sum_pos) = builder.pos_steps.get(&sum_abc)
+                && let Ok(prod) = sum_abc.mul(&e2, limits)
+            {
+                // `(a+b+c)*(ab+bc+ca) = (a+b)*(b+c)*(c+a) + a*b*c > 0`!
+                let p1 = builder.push_step(L0Rule::MulPos(s_ab, s_bc));
+                let p2 = builder.push_step(L0Rule::MulPos(p1, s_ca));
+                let ab_nn = builder.push_step(L0Rule::MulNonNeg(a_nn, b_nn));
+                let abc_nn = builder.push_step(L0Rule::MulNonNeg(ab_nn, c_nn));
+                let rhs_pos = builder.push_step(L0Rule::AddNonNeg(p2, abc_nn));
+                let prod_pos = builder.push_step(L0Rule::PolyIdentity {
+                    target: prod.to_expr(),
+                    base: Some(rhs_pos),
+                    ideal_terms: vec![],
+                });
+                let e2_pos = builder.push_step(L0Rule::DivPosFactor {
+                    product_step: prod_pos,
+                    pos_factor_step: sum_pos,
+                    quotient: e2.to_expr(),
+                });
+                register_pos(&mut builder, e2.clone(), e2_pos);
+            }
+        }
+
+        // 3. From `a + b + c > 0`: derive `a^2 + b^2 + c^2 > 0`, `a^3 + b^3 + c^3 > 0`,
+        //    and `a^3 + (b + c)^3 > 0` (and cyclic shifts).
+        if let Some(&sum_pos) = builder.pos_steps.get(&sum_abc) {
+            let sq_sum = va
+                .pow(2, limits)
+                .ok()?
+                .add(&vb.pow(2, limits).ok()?, limits)
+                .ok()?
+                .add(&vc.pow(2, limits).ok()?, limits)
+                .ok()?;
+            if !builder.pos_steps.contains_key(&sq_sum) {
+                // `3*(a^2 + b^2 + c^2) = (a + b + c)^2 + (a - b)^2 + (b - c)^2 + (c - a)^2 > 0`
+                let s2 = builder.push_step(L0Rule::MulPos(sum_pos, sum_pos));
+                let d1 = builder.push_step(L0Rule::SquareNonNeg(Expr::mk_sub(
+                    Expr::Var(a_n.clone()),
+                    Expr::Var(b_n.clone()),
+                )));
+                let d2 = builder.push_step(L0Rule::SquareNonNeg(Expr::mk_sub(
+                    Expr::Var(b_n.clone()),
+                    Expr::Var(c_n.clone()),
+                )));
+                let d3 = builder.push_step(L0Rule::SquareNonNeg(Expr::mk_sub(
+                    Expr::Var(c_n.clone()),
+                    Expr::Var(a_n.clone()),
+                )));
+                let t1 = builder.push_step(L0Rule::AddNonNeg(s2, d1));
+                let t2 = builder.push_step(L0Rule::AddNonNeg(t1, d2));
+                let t3 = builder.push_step(L0Rule::AddNonNeg(t2, d3));
+                let three_sq = sq_sum.scale(&BigRational::from_integer(3.into()));
+                let three_sq_pos = builder.push_step(L0Rule::PolyIdentity {
+                    target: three_sq.to_expr(),
+                    base: Some(t3),
+                    ideal_terms: vec![],
+                });
+                let c3 = builder.push_step(L0Rule::ConstPos(BigRational::from_integer(3.into())));
+                let sq_pos = builder.push_step(L0Rule::DivPosFactor {
+                    product_step: three_sq_pos,
+                    pos_factor_step: c3,
+                    quotient: sq_sum.to_expr(),
+                });
+                register_pos(&mut builder, sq_sum.clone(), sq_pos);
+            }
+            if let Some(&sq_pos) = builder.pos_steps.get(&sq_sum) {
+                let cube_sum = va
+                    .pow(3, limits)
+                    .ok()?
+                    .add(&vb.pow(3, limits).ok()?, limits)
+                    .ok()?
+                    .add(&vc.pow(3, limits).ok()?, limits)
+                    .ok()?;
+                if !builder.pos_steps.contains_key(&cube_sum) {
+                    // `3*(a^3+b^3+c^3) = (a+b+c)*(a^2+b^2+c^2) + (a+b)*(a-b)^2 + (b+c)*(b-c)^2 + (c+a)*(c-a)^2 > 0`
+                    let base = builder.push_step(L0Rule::MulPos(sum_pos, sq_pos));
+                    let mut acc = base;
+                    for ((xn, x_nn), (yn, y_nn)) in [
+                        ((&a_n, a_nn), (&b_n, b_nn)),
+                        ((&b_n, b_nn), (&c_n, c_nn)),
+                        ((&c_n, c_nn), (&a_n, a_nn)),
+                    ] {
+                        let xy_nn = builder.push_step(L0Rule::AddNonNeg(x_nn, y_nn));
+                        let diff_sq = builder.push_step(L0Rule::SquareNonNeg(Expr::mk_sub(
+                            Expr::Var(xn.clone()),
+                            Expr::Var(yn.clone()),
+                        )));
+                        let term = builder.push_step(L0Rule::MulNonNeg(xy_nn, diff_sq));
+                        acc = builder.push_step(L0Rule::AddNonNeg(acc, term));
+                    }
+                    let three_c = cube_sum.scale(&BigRational::from_integer(3.into()));
+                    let three_c_pos = builder.push_step(L0Rule::PolyIdentity {
+                        target: three_c.to_expr(),
+                        base: Some(acc),
+                        ideal_terms: vec![],
+                    });
+                    let c3 =
+                        builder.push_step(L0Rule::ConstPos(BigRational::from_integer(3.into())));
+                    let c_pos = builder.push_step(L0Rule::DivPosFactor {
+                        product_step: three_c_pos,
+                        pos_factor_step: c3,
+                        quotient: cube_sum.to_expr(),
+                    });
+                    register_pos(&mut builder, cube_sum, c_pos);
+                }
+            }
+            // `4*(x^3 + (y+z)^3) = (x+y+z)^3 + 3*(x+y+z)*(x - y - z)^2 > 0`!
+            for ((xn, xp), (yn, yp), (zn, zp)) in [
+                ((&a_n, &va), (&b_n, &vb), (&c_n, &vc)),
+                ((&b_n, &vb), (&c_n, &vc), (&a_n, &va)),
+                ((&c_n, &vc), (&a_n, &va), (&b_n, &vb)),
+            ] {
+                if let Ok(yz) = yp.add(zp, limits)
+                    && let Ok(yz3) = yz.pow(3, limits)
+                    && let Ok(x3) = xp.pow(3, limits)
+                    && let Ok(target_c) = x3.add(&yz3, limits)
+                    && !builder.pos_steps.contains_key(&target_c)
+                {
+                    let s2 = builder.push_step(L0Rule::MulPos(sum_pos, sum_pos));
+                    let s3 = builder.push_step(L0Rule::MulPos(s2, sum_pos));
+                    let d_sq = builder.push_step(L0Rule::SquareNonNeg(Expr::mk_sub(
+                        Expr::Var(xn.clone()),
+                        Expr::mk_add(Expr::Var(yn.clone()), Expr::Var(zn.clone())),
+                    )));
+                    let c3 =
+                        builder.push_step(L0Rule::ConstPos(BigRational::from_integer(3.into())));
+                    let s_d = builder.push_step(L0Rule::MulNonNeg(sum_pos, d_sq));
+                    let t_d = builder.push_step(L0Rule::MulNonNeg(c3, s_d));
+                    let sum4 = builder.push_step(L0Rule::AddNonNeg(s3, t_d));
+                    let four_t = target_c.scale(&BigRational::from_integer(4.into()));
+                    let four_pos = builder.push_step(L0Rule::PolyIdentity {
+                        target: four_t.to_expr(),
+                        base: Some(sum4),
+                        ideal_terms: vec![],
+                    });
+                    let c4 =
+                        builder.push_step(L0Rule::ConstPos(BigRational::from_integer(4.into())));
+                    let tc_pos = builder.push_step(L0Rule::DivPosFactor {
+                        product_step: four_pos,
+                        pos_factor_step: c4,
+                        quotient: target_c.to_expr(),
+                    });
+                    register_pos(&mut builder, target_c, tc_pos);
+                }
+            }
+        }
+
+        // 4. From `x + y > 0`: derive `x^2 + y^2 > 0` (`2*(x^2+y^2) = (x+y)^2 + (x-y)^2 > 0`).
+        for ((xn, xp), (yn, yp)) in [
+            ((&a_n, &va), (&b_n, &vb)),
+            ((&b_n, &vb), (&c_n, &vc)),
+            ((&c_n, &vc), (&a_n, &va)),
+        ] {
+            if let Ok(pair) = xp.add(yp, limits)
+                && let Some(&pair_pos) = builder.pos_steps.get(&pair)
+                && let Ok(sq_pair) = xp
+                    .pow(2, limits)
+                    .and_then(|x2| yp.pow(2, limits).and_then(|y2| x2.add(&y2, limits)))
+                && !builder.pos_steps.contains_key(&sq_pair)
+            {
+                let p2 = builder.push_step(L0Rule::MulPos(pair_pos, pair_pos));
+                let diff2 = builder.push_step(L0Rule::SquareNonNeg(Expr::mk_sub(
+                    Expr::Var(xn.clone()),
+                    Expr::Var(yn.clone()),
+                )));
+                let sum2 = builder.push_step(L0Rule::AddNonNeg(p2, diff2));
+                let two_sq = sq_pair.scale(&BigRational::from_integer(2.into()));
+                let two_pos = builder.push_step(L0Rule::PolyIdentity {
+                    target: two_sq.to_expr(),
+                    base: Some(sum2),
+                    ideal_terms: vec![],
+                });
+                let c2 = builder.push_step(L0Rule::ConstPos(BigRational::from_integer(2.into())));
+                let sq_pos = builder.push_step(L0Rule::DivPosFactor {
+                    product_step: two_pos,
+                    pos_factor_step: c2,
+                    quotient: sq_pair.to_expr(),
+                });
+                register_pos(&mut builder, sq_pair, sq_pos);
+            }
+        }
+
+        // 5. From `x + y > 0, x + z > 0` and `x^2 + y^2 + z^2 > 0`:
+        //    derive `x^2 + y*z > 0` via the exact pure-L0 4-term SOS identity:
+        //    `4*(x^2 + y*z)*(x^2 + y^2 + z^2) = (x+y)^2*(x+z)^2 + x^4 + x^2*y^2 + x^2*z^2
+        //       + x^2*(x-y)^2 + x^2*(x-z)^2 + y^2*(x-z)^2 + z^2*(x-y)^2 + 4*y*z*(y-z)^2 + 5*y^2*z^2 > 0`!
+        let sq_sum = va
+            .pow(2, limits)
+            .ok()?
+            .add(&vb.pow(2, limits).ok()?, limits)
+            .ok()?
+            .add(&vc.pow(2, limits).ok()?, limits)
+            .ok()?;
+        if let Some(&sq_sum_pos) = builder.pos_steps.get(&sq_sum) {
+            for ((xn, xp), (yn, yp, y_nn), (zn, zp, z_nn)) in [
+                ((&a_n, &va), (&b_n, &vb, b_nn), (&c_n, &vc, c_nn)),
+                ((&b_n, &vb), (&c_n, &vc, c_nn), (&a_n, &va, a_nn)),
+                ((&c_n, &vc), (&a_n, &va, a_nn), (&b_n, &vb, b_nn)),
+            ] {
+                if let (Ok(xy), Ok(xz), Ok(x2_yz)) = (
+                    xp.add(yp, limits),
+                    xp.add(zp, limits),
+                    xp.pow(2, limits)
+                        .and_then(|x2| yp.mul(zp, limits).and_then(|yz| x2.add(&yz, limits))),
+                ) && !builder.pos_steps.contains_key(&x2_yz)
+                    && let (Some(&xy_pos), Some(&xz_pos)) =
+                        (builder.pos_steps.get(&xy), builder.pos_steps.get(&xz))
+                {
+                    let xy2 = builder.push_step(L0Rule::MulPos(xy_pos, xy_pos));
+                    let xz2 = builder.push_step(L0Rule::MulPos(xz_pos, xz_pos));
+                    let mut acc = builder.push_step(L0Rule::MulPos(xy2, xz2));
+                    let sq_x = builder.push_step(L0Rule::SquareNonNeg(Expr::Var(xn.clone())));
+                    let sq_y = builder.push_step(L0Rule::SquareNonNeg(Expr::Var(yn.clone())));
+                    let sq_z = builder.push_step(L0Rule::SquareNonNeg(Expr::Var(zn.clone())));
+                    let x4 = builder.push_step(L0Rule::MulNonNeg(sq_x, sq_x));
+                    let x2y2 = builder.push_step(L0Rule::MulNonNeg(sq_x, sq_y));
+                    let x2z2 = builder.push_step(L0Rule::MulNonNeg(sq_x, sq_z));
+                    let d_xy = builder.push_step(L0Rule::SquareNonNeg(Expr::mk_sub(
+                        Expr::Var(xn.clone()),
+                        Expr::Var(yn.clone()),
+                    )));
+                    let d_xz = builder.push_step(L0Rule::SquareNonNeg(Expr::mk_sub(
+                        Expr::Var(xn.clone()),
+                        Expr::Var(zn.clone()),
+                    )));
+                    let d_yz = builder.push_step(L0Rule::SquareNonNeg(Expr::mk_sub(
+                        Expr::Var(yn.clone()),
+                        Expr::Var(zn.clone()),
+                    )));
+                    let t1 = builder.push_step(L0Rule::MulNonNeg(sq_x, d_xy));
+                    let t2 = builder.push_step(L0Rule::MulNonNeg(sq_x, d_xz));
+                    let t3 = builder.push_step(L0Rule::MulNonNeg(sq_y, d_xz));
+                    let t4 = builder.push_step(L0Rule::MulNonNeg(sq_z, d_xy));
+                    let yz_nn = builder.push_step(L0Rule::MulNonNeg(y_nn, z_nn));
+                    let yz_dyz = builder.push_step(L0Rule::MulNonNeg(yz_nn, d_yz));
+                    let c4 =
+                        builder.push_step(L0Rule::ConstPos(BigRational::from_integer(4.into())));
+                    let t5 = builder.push_step(L0Rule::MulNonNeg(c4, yz_dyz));
+                    let y2z2 = builder.push_step(L0Rule::MulNonNeg(sq_y, sq_z));
+                    let c5 =
+                        builder.push_step(L0Rule::ConstPos(BigRational::from_integer(5.into())));
+                    let t6 = builder.push_step(L0Rule::MulNonNeg(c5, y2z2));
+                    for extra in [x4, x2y2, x2z2, t1, t2, t3, t4, t5, t6] {
+                        acc = builder.push_step(L0Rule::AddNonNeg(acc, extra));
+                    }
+                    if let Ok(lhs_p) = x2_yz
+                        .mul(&sq_sum, limits)
+                        .map(|p| p.scale(&BigRational::from_integer(4.into())))
+                    {
+                        let prod_pos = builder.push_step(L0Rule::PolyIdentity {
+                            target: lhs_p.to_expr(),
+                            base: Some(acc),
+                            ideal_terms: vec![],
+                        });
+                        let den_pos = builder.push_step(L0Rule::MulPos(c4, sq_sum_pos));
+                        let res_pos = builder.push_step(L0Rule::DivPosFactor {
+                            product_step: prod_pos,
+                            pos_factor_step: den_pos,
+                            quotient: x2_yz.to_expr(),
+                        });
+                        register_pos(&mut builder, x2_yz, res_pos);
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Check if `gp` itself is now provable as `t * base + nonneg` or structurally `> 0`
+    //    (handles `2*a^2 + b*c`, `2*a^2 + a*b + b*c`, `(a^2 + b*c)*(b + c)^2`, etc.)!
+    if let Some(s) = try_pos_plus_nonneg(&mut builder, gp) {
+        let cert = builder.finish(s);
+        if verify_proof(prob, &cert, limits).is_ok() {
+            return Some(cert);
+        }
+    }
+    None
+}
+
 /// Depth-1 bounded helper for `proof::DomainObligation` escalation.
 /// Disables homogenization, case splitting, and nested escalation.
 pub(crate) fn prove_domain_obligation(
@@ -566,7 +1066,15 @@ pub(crate) fn prove_domain_obligation(
         return None;
     }
     let gp = Poly::from_expr(&prob.goal.lhs, limits).ok()?;
-    if gp.degree() > 4 || gp.num_terms() > 64 {
+    if gp.degree() > 6 || gp.num_terms() > 64 {
+        return None;
+    }
+    if prob.goal.op == RelOp::Gt
+        && let Some(cert) = prove_orthant_domain_pos_l0(prob, &gp, limits)
+    {
+        return Some(cert);
+    }
+    if gp.degree() > 4 {
         return None;
     }
     prove_inequality_sos_inner(prob, 1, 4, 4, limits, false, false)
@@ -581,6 +1089,11 @@ fn prove_inequality_sos_inner(
     allow_homog: bool,
     allow_escalation: bool,
 ) -> Option<ProofCert> {
+    if crate::search::deadline_exceeded() {
+        return None;
+    }
+    let _sos_guard =
+        crate::search::DeadlineGuard::enter_duration(std::time::Duration::from_millis(2200));
     if !matches!(
         problem.goal.op,
         RelOp::Ge | RelOp::Gt | RelOp::Le | RelOp::Lt
@@ -686,7 +1199,7 @@ fn prove_inequality_sos_inner(
     } else if allow_homog
         && problem.assumptions.is_empty()
         && !problem.variables.is_empty()
-        && problem.variables.len() <= 3
+        && problem.variables.len() <= 4
         && !lifted_any_radical
         && matches!(problem.goal.op, RelOp::Ge | RelOp::Le)
         && let Some(d) = target_poly.is_homogeneous()
@@ -699,7 +1212,7 @@ fn prove_inequality_sos_inner(
             .reduce(Expr::mk_add)
     {
         // Unit-sphere homogenization `sum(x_i^2) = 1` (with origin check) for unconstrained
-        // homogeneous real polynomials (e.g., Motzkin's non-SOS degree-6 polynomial!).
+        // homogeneous real polynomials (`n <= 4`, e.g., Motzkin, Robinson, Choi–Lam!).
         homogenization = Some(Homogenization {
             scale_sum: sum_sq_expr.clone(),
             pos_sum_step: None,
@@ -1099,6 +1612,93 @@ fn prove_inequality_sos_inner(
                 let s2_step = builder.push_step(L0Rule::MulPos(ss, ss));
                 multipliers.push((s2, Some(s2_step)));
             }
+        } else if problem.assumptions.is_empty()
+            && !lifted_any_radical
+            && !problem.variables.is_empty()
+            && problem.variables.len() <= 4
+            && target_poly.is_homogeneous().is_none()
+            && matches!(problem.goal.op, RelOp::Ge | RelOp::Le)
+        {
+            // Inhomogeneous Artin SOS multipliers `(1 + sum x_i^2)^k` (`k in {1, 2}`),
+            // strictly positive unconditionally (`ConstPos(1) + sum SquareNonNeg(x_i)`),
+            // cancelled via pure-L0 `DivPosFactor`.
+            let mut artin_poly = Poly::one();
+            let mut artin_step = builder.push_step(L0Rule::ConstPos(BigRational::one()));
+            let mut artin_ok = true;
+            for v in &problem.variables {
+                if let Ok(v2) = Poly::var(v).pow(2, limits)
+                    && let Ok(next) = artin_poly.add(&v2, limits)
+                {
+                    let sq = builder.push_step(L0Rule::SquareNonNeg(Expr::Var(v.clone())));
+                    artin_poly = next;
+                    artin_step = builder.push_step(L0Rule::AddNonNeg(artin_step, sq));
+                } else {
+                    artin_ok = false;
+                    break;
+                }
+            }
+            if artin_ok {
+                multipliers.push((artin_poly.clone(), Some(artin_step)));
+                if max_mult_deg >= 2
+                    && target_poly.degree() <= 4
+                    && let Ok(artin2) = artin_poly.mul(&artin_poly, limits)
+                {
+                    let artin2_step = builder.push_step(L0Rule::MulPos(artin_step, artin_step));
+                    multipliers.push((artin2, Some(artin2_step)));
+                }
+            }
+        } else if !lifted_any_radical
+            && !problem.variables.is_empty()
+            && problem.variables.len() <= 3
+            && target_poly.is_homogeneous().is_none()
+            && matches!(problem.goal.op, RelOp::Ge | RelOp::Le)
+        {
+            // For non-strict orthant inhomogeneous polynomials (e.g. after even-power halving
+            // or odd-orthant CaseSplit), `1 + sum v_i > 0` and `1 + sum v_i^2 > 0` are
+            // unconditionally strictly positive and cancel via pure-L0 `DivPosFactor`.
+            let nonneg_vars: Vec<(String, usize)> = problem
+                .variables
+                .iter()
+                .filter_map(|v| {
+                    let p = Poly::var(v);
+                    builder.nonneg_steps.get(&p).map(|&s| (v.clone(), s))
+                })
+                .collect();
+            if nonneg_vars.len() == problem.variables.len() {
+                let mut lin_p = Poly::one();
+                let mut lin_s = builder.push_step(L0Rule::ConstPos(BigRational::one()));
+                let mut lin_ok = true;
+                for (v, vs) in &nonneg_vars {
+                    if let Ok(next) = lin_p.add(&Poly::var(v), limits) {
+                        lin_p = next;
+                        lin_s = builder.push_step(L0Rule::AddNonNeg(lin_s, *vs));
+                    } else {
+                        lin_ok = false;
+                        break;
+                    }
+                }
+                if lin_ok {
+                    multipliers.push((lin_p, Some(lin_s)));
+                }
+                let mut sq_p = Poly::one();
+                let mut sq_s = builder.push_step(L0Rule::ConstPos(BigRational::one()));
+                let mut sq_ok = true;
+                for (v, _) in &nonneg_vars {
+                    if let Ok(v2) = Poly::var(v).pow(2, limits)
+                        && let Ok(next) = sq_p.add(&v2, limits)
+                    {
+                        let vsq = builder.push_step(L0Rule::SquareNonNeg(Expr::Var(v.clone())));
+                        sq_p = next;
+                        sq_s = builder.push_step(L0Rule::AddNonNeg(sq_s, vsq));
+                    } else {
+                        sq_ok = false;
+                        break;
+                    }
+                }
+                if sq_ok {
+                    multipliers.push((sq_p, Some(sq_s)));
+                }
+            }
         }
     }
     // For 2-variable problems with an inequality assumption `small <= big` where `small > 0`
@@ -1222,7 +1822,13 @@ fn prove_inequality_sos_inner(
             }
         }
         for (m_poly, m_step) in margin_candidates {
+            if crate::search::deadline_exceeded() {
+                return None;
+            }
             for eps_den in [10i64, 100, 1000] {
+                if crate::search::deadline_exceeded() {
+                    return None;
+                }
                 let eps = BigRational::new(BigInt::from(1), BigInt::from(eps_den));
                 let eps_m = m_poly.scale(&eps);
                 let Ok(shifted) = target_poly.sub(&eps_m, limits) else {
@@ -1233,7 +1839,7 @@ fn prove_inequality_sos_inner(
                     continue;
                 }
                 let base_strict: BTreeSet<usize> = builder.pos_steps.values().copied().collect();
-                let (weights, local_steps, strict_steps) = build_weight_blocks(
+                let (mut weights, local_steps, strict_steps) = build_weight_blocks(
                     &shifted,
                     deg,
                     &all_vars,
@@ -1242,6 +1848,12 @@ fn prove_inequality_sos_inner(
                     builder.steps.len(),
                     limits,
                 );
+                if eq_constraints.is_empty() {
+                    prune_monomial_weights_newton(&shifted, &all_vars, &mut weights);
+                }
+                if weights.is_empty() {
+                    continue;
+                }
                 if let Some((sos_blocks, eq_mults)) =
                     solve_weighted_sos(&shifted, deg, &weights, &eq_constraints, &all_vars, limits)
                 {
@@ -1291,14 +1903,23 @@ fn prove_inequality_sos_inner(
         max_sos_deg
     };
     for (mult_poly, mult_step) in multipliers {
+        if crate::search::deadline_exceeded() {
+            return None;
+        }
         let boosted = target_poly.mul(&mult_poly, limits).ok()?;
         let base_deg = boosted.degree();
-        // For 3-variable homogeneous polynomials with no equality constraints, Clarabel solves up to deg 12 cleanly!
+        // For 3-variable homogeneous polynomials with no equality constraints, Clarabel solves up to deg 12 cleanly;
+        // for 4-variable homogeneous polynomials (e.g. Artin `(sum x_i^2)^k * f`), allow up to deg 8.
         let local_max_deg = if all_vars.len() == 3
             && eq_constraints.is_empty()
             && boosted.is_homogeneous().is_some()
         {
             eff_max_sos_deg.max(12)
+        } else if eq_constraints.is_empty()
+            && ((all_vars.len() == 4 && boosted.is_homogeneous().is_some())
+                || (all_vars.len() <= 3 && base_nonneg.is_empty() && mult_step.is_some()))
+        {
+            eff_max_sos_deg.max(8)
         } else {
             eff_max_sos_deg
         };
@@ -1360,12 +1981,15 @@ fn prove_inequality_sos_inner(
             try_degs.push(max_nonneg_deg + 2);
         }
         for sos_deg in try_degs {
+            if crate::search::deadline_exceeded() {
+                return None;
+            }
             if sos_deg > local_max_deg {
                 crate::diagnostics::record(|e| e.size_limit += 1);
                 continue;
             }
             let base_strict: BTreeSet<usize> = builder.pos_steps.values().copied().collect();
-            let (weights, local_steps, strict_steps) = build_weight_blocks(
+            let (mut weights, local_steps, strict_steps) = build_weight_blocks(
                 &boosted,
                 sos_deg,
                 &all_vars,
@@ -1373,6 +1997,15 @@ fn prove_inequality_sos_inner(
                 &base_strict,
                 builder.steps.len(),
                 limits,
+            );
+            if eq_constraints.is_empty() && (weights.len() > 1 || all_vars.len() <= 3) {
+                prune_monomial_weights_newton(&boosted, &all_vars, &mut weights);
+            }
+            if weights.is_empty() {
+                continue;
+            }
+            let _sdp_pass_guard = crate::search::DeadlineGuard::enter_duration(
+                std::time::Duration::from_millis(1200),
             );
             if let Some((sos_blocks, eq_mults)) = solve_weighted_sos(
                 &boosted,

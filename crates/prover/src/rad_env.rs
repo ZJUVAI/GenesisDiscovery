@@ -693,6 +693,9 @@ pub fn prove_via_rational_sqrt_envelope(
     config: &ProverConfig,
     limits: PolyLimits,
 ) -> Option<ProofCert> {
+    if crate::search::deadline_exceeded() {
+        return None;
+    }
     if !matches!(problem.goal.op, RelOp::Ge | RelOp::Le) {
         return None;
     }
@@ -875,8 +878,9 @@ pub fn prove_via_rational_sqrt_envelope(
         }
 
         let direct_cert = {
-            let _sub_guard =
-                crate::search::DeadlineGuard::enter_duration(std::time::Duration::from_secs(1));
+            let _sub_guard = crate::search::DeadlineGuard::enter_duration(
+                std::time::Duration::from_millis(1000),
+            );
             crate::sos::prove_inequality_sos_no_homog(
                 &reduced_prob,
                 config.max_multiplier_degree,
@@ -904,7 +908,7 @@ pub fn prove_via_rational_sqrt_envelope(
         {
             return Some(cert);
         }
-        if surviving.len() < 4 {
+        if surviving.len() < 8 {
             surviving.push((order, t_choices, reduced_prob));
         }
     }
@@ -915,7 +919,7 @@ pub fn prove_via_rational_sqrt_envelope(
         }
         let reduced_cert = {
             let _sub_guard = crate::search::DeadlineGuard::enter_duration(
-                std::time::Duration::from_millis(1500),
+                std::time::Duration::from_millis(1200),
             );
             let SolveOutcome::Proved(c) = strategy.solve(&reduced_prob, config) else {
                 continue;
@@ -1718,5 +1722,1339 @@ fn assemble_envelope_cert(
     if verify_proof(problem, &cert, limits).is_ok() {
         return Some(cert);
     }
+    None
+}
+
+/// Clone a `CertBuilder` snapshot (all fields are public).
+fn clone_builder(src: &CertBuilder) -> CertBuilder {
+    CertBuilder {
+        steps: src.steps.clone(),
+        radical_lifts: src.radical_lifts.clone(),
+        denom_guards: src.denom_guards.clone(),
+        pos_steps: src.pos_steps.clone(),
+        nonneg_steps: src.nonneg_steps.clone(),
+        nz_steps: src.nz_steps.clone(),
+        eq_steps: src.eq_steps.clone(),
+        limits: src.limits,
+    }
+}
+
+/// Info for one lifted `sqrt(R_j)` atom: `(var_name, N_j, D_j, r_nn_step, r_eq_step)`.
+struct LiftedSqrtInfo {
+    var: String,
+    num: Poly,
+    den: Poly,
+    nn_step: usize,
+    eq_step: usize,
+}
+
+/// For a nonempty subset `sig` of lifted `sqrt` indices, compute:
+/// - `M = prod_{j in sig} r_j`
+/// - `M_nn` step proving `M >= 0`
+/// - `(N_M, D_M)` where `D_M * M^2 - N_M == sum_a h_a * eq_a`
+/// - `ideal_terms` witnessing `D_M * M^2 - N_M = 0`.
+#[allow(clippy::type_complexity)]
+fn rad_monom_sq_data(
+    sig: &[usize],
+    lifts: &[LiftedSqrtInfo],
+    builder: &mut CertBuilder,
+    limits: PolyLimits,
+) -> Option<(Poly, usize, Poly, Poly, Vec<(Expr, usize)>)> {
+    if sig.is_empty() {
+        return None;
+    }
+    let mut m_poly = Poly::one();
+    let mut m_nn: Option<usize> = None;
+    let mut n_prod = Poly::one();
+    let mut d_prod = Poly::one();
+    for &j in sig {
+        let info = lifts.get(j)?;
+        m_poly = m_poly.mul(&Poly::var(&info.var), limits).ok()?;
+        m_nn = Some(match m_nn {
+            None => info.nn_step,
+            Some(prev) => builder.push_step(L0Rule::MulNonNeg(prev, info.nn_step)),
+        });
+        n_prod = n_prod.mul(&info.num, limits).ok()?;
+        d_prod = d_prod.mul(&info.den, limits).ok()?;
+    }
+    // Telescoping identity:
+    // `prod (D_a * r_a^2) - prod N_a == sum_a (prod_{b < a} N_b) * (prod_{b > a} D_b * r_b^2) * (D_a * r_a^2 - N_a)`.
+    let mut ideal_terms: Vec<(Expr, usize)> = Vec::with_capacity(sig.len());
+    for a in 0..sig.len() {
+        let mut coeff = Poly::one();
+        for &jb in &sig[..a] {
+            coeff = coeff.mul(&lifts[jb].num, limits).ok()?;
+        }
+        for &jb in &sig[(a + 1)..] {
+            let dr2 = lifts[jb]
+                .den
+                .mul(&Poly::var(&lifts[jb].var).pow(2, limits).ok()?, limits)
+                .ok()?;
+            coeff = coeff.mul(&dr2, limits).ok()?;
+        }
+        ideal_terms.push((coeff.to_expr(), lifts[sig[a]].eq_step));
+    }
+    Some((m_poly, m_nn?, n_prod, d_prod, ideal_terms))
+}
+
+/// Prove a radical-free polynomial inequality `poly >= 0` (or `> 0`) on `problem` using fast
+/// pure-L0 solvers, returning a certificate with `radical_lifts.is_empty()`.
+fn solve_radfree_poly_cert(
+    problem: &Problem,
+    poly: &Poly,
+    is_strict: bool,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    if crate::search::deadline_exceeded() {
+        return None;
+    }
+    let sub_prob = Problem {
+        variables: problem.variables.clone(),
+        assumptions: problem.assumptions.clone(),
+        goal: Relation {
+            lhs: poly.to_expr(),
+            op: if is_strict { RelOp::Gt } else { RelOp::Ge },
+            rhs: Expr::int(0),
+        },
+    };
+    if find_counterexample(&sub_prob, 128).is_some() {
+        return None;
+    }
+    // 1. Direct structural / CertBuilder sign check (instant).
+    {
+        let mut b = CertBuilder::new(limits);
+        b.seed_assumptions(&sub_prob);
+        let id_opt = if is_strict {
+            b.prove_pos(&poly.to_expr())
+        } else {
+            b.prove_nonneg(&poly.to_expr())
+        };
+        if let Some(id) = id_opt {
+            let c = b.finish(id);
+            if verify_proof(&sub_prob, &c, limits).is_ok() {
+                return Some(c);
+            }
+        }
+    }
+    // 2. Fast algebraic + SOS + symmetry SOS portfolio under bounded sub-deadline.
+    // When equality constraints exist (e.g. `a+b+c = 1`), run `prove_inequality_sos` FIRST
+    // so Upgrade A homogenization discharges it in milliseconds without starving behind equality SDP.
+    let n = sub_prob.variables.len();
+    let max_d = if n <= 3 { 10 } else { 8 };
+    let has_eq = sub_prob.assumptions.iter().any(|a| a.op == RelOp::Eq);
+    let cert = crate::buffalo::prove_via_buffalo_way(&sub_prob, false, limits)
+        .or_else(|| crate::sos::prove_via_sparse_newton_sos(&sub_prob, limits))
+        .or_else(|| {
+            if has_eq {
+                let _g = crate::search::DeadlineGuard::enter_duration(
+                    std::time::Duration::from_millis(900),
+                );
+                crate::sos::prove_inequality_sos(&sub_prob, 2, max_d, n.max(4), limits)
+            } else {
+                let _g = crate::search::DeadlineGuard::enter_duration(
+                    std::time::Duration::from_millis(600),
+                );
+                crate::sparse_sos::prove_via_symmetry_sos(&sub_prob, limits)
+            }
+        })
+        .or_else(|| crate::subst::prove_via_even_power_subst(&sub_prob, 2, max_d, n.max(4), limits))
+        .or_else(|| {
+            if has_eq {
+                let _g = crate::search::DeadlineGuard::enter_duration(
+                    std::time::Duration::from_millis(600),
+                );
+                crate::sparse_sos::prove_via_symmetry_sos(&sub_prob, limits)
+            } else {
+                let _g = crate::search::DeadlineGuard::enter_duration(
+                    std::time::Duration::from_millis(900),
+                );
+                crate::sos::prove_inequality_sos(&sub_prob, 2, max_d, n.max(4), limits)
+            }
+        })
+        .or_else(|| crate::buffalo::prove_via_buffalo_way(&sub_prob, true, limits))?;
+    if cert.radical_lifts.is_empty() && verify_proof(&sub_prob, &cert, limits).is_ok() {
+        return Some(cert);
+    }
+    None
+}
+
+/// Splice a leaf radical-free `ProofCert` (with no `case_split` and no `radical_lifts`) into `builder`.
+fn splice_leaf_cert(
+    builder: &mut CertBuilder,
+    sub_cert: &ProofCert,
+) -> Option<(usize, Option<Homogenization>)> {
+    if !sub_cert.radical_lifts.is_empty() || sub_cert.case_split.is_some() {
+        return None;
+    }
+    let offset = builder.steps.len();
+    let homog = sub_cert.homogenization.as_ref().map(|h| Homogenization {
+        scale_sum: h.scale_sum.clone(),
+        pos_sum_step: h.pos_sum_step.map(|s| s + offset),
+        check_origin: h.check_origin,
+    });
+    for (de, sid) in &sub_cert.denom_guards {
+        builder.denom_guards.push((de.clone(), sid + offset));
+    }
+    for r in &sub_cert.steps {
+        builder.push_step(shift_rule(r, offset));
+    }
+    Some((sub_cert.conclusion + offset, homog))
+}
+
+/// Prove `poly >= 0` (or `> 0`) inline inside `builder`, falling back to `prove_domain_obligation`
+/// or `solve_radfree_poly_cert` (only accepting non-splitting, non-homogenized certs).
+fn prove_poly_inline(
+    builder: &mut CertBuilder,
+    problem: &Problem,
+    poly: &Poly,
+    strict: bool,
+    budget: &mut usize,
+    limits: PolyLimits,
+) -> Option<usize> {
+    if let Some(s) = prove_poly_sign_escalated(builder, problem, poly, strict, budget, limits) {
+        return Some(s);
+    }
+    let cert = solve_radfree_poly_cert(problem, poly, strict, limits)?;
+    if cert.homogenization.is_some() || cert.case_split.is_some() {
+        return None;
+    }
+    let (id, _) = splice_leaf_cert(builder, &cert)?;
+    Some(id)
+}
+
+/// Reduce any `r_j^2` (for polynomial radicands `D_j == 1`) in `p` modulo `r_j^2 - N_j = 0`,
+/// returning `(reduced_p, ideal_terms)` such that `p - reduced_p == sum h_k * eq_k`.
+fn reduce_sqrt_squares(
+    p: &Poly,
+    lifts: &[LiftedSqrtInfo],
+    limits: PolyLimits,
+) -> Option<(Poly, Vec<(Expr, usize)>)> {
+    let mut cur = p.clone();
+    let mut quot_map: BTreeMap<usize, Poly> = BTreeMap::new();
+    for _ in 0..8 {
+        let mut changed = false;
+        for info in lifts {
+            if info.den != Poly::one() {
+                continue;
+            }
+            let r_var = &info.var;
+            let mut next_cur = Poly::zero();
+            let mut q_add = Poly::zero();
+            for (m, c) in cur.terms() {
+                let e = m.powers().get(r_var).copied().unwrap_or(0);
+                if e >= 2 {
+                    changed = true;
+                    let mut rem_pows = m.powers().clone();
+                    if e == 2 {
+                        rem_pows.remove(r_var);
+                    } else {
+                        rem_pows.insert(r_var.clone(), e - 2);
+                    }
+                    let mut rem_poly = Poly::constant(c.clone());
+                    for (v, &pe) in &rem_pows {
+                        rem_poly = rem_poly
+                            .mul(&Poly::var(v).pow(pe, limits).ok()?, limits)
+                            .ok()?;
+                    }
+                    q_add = q_add.add(&rem_poly, limits).ok()?;
+                    let repl = rem_poly.mul(&info.num, limits).ok()?;
+                    next_cur = next_cur.add(&repl, limits).ok()?;
+                } else {
+                    let mut term_p = Poly::constant(c.clone());
+                    for (v, &pe) in m.powers() {
+                        term_p = term_p
+                            .mul(&Poly::var(v).pow(pe, limits).ok()?, limits)
+                            .ok()?;
+                    }
+                    next_cur = next_cur.add(&term_p, limits).ok()?;
+                }
+            }
+            if !q_add.is_zero() {
+                cur = next_cur;
+                let entry = quot_map.entry(info.eq_step).or_insert_with(Poly::zero);
+                *entry = entry.add(&q_add, limits).ok()?;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let ideal_terms: Vec<(Expr, usize)> = quot_map
+        .into_iter()
+        .filter(|(_, q)| !q.is_zero())
+        .map(|(s, q)| (q.to_expr(), s))
+        .collect();
+    Some((cur, ideal_terms))
+}
+
+/// Split `p` by radical variable signature (`sig = sorted indices of lifted sqrt vars with exp 1`).
+/// Returns `(u_radfree, terms: Vec<(sig, V_s)>)`, failing if any radical var still has exponent >= 2.
+#[allow(clippy::type_complexity)]
+fn decompose_by_rad_sigs(
+    p: &Poly,
+    lifts: &[LiftedSqrtInfo],
+    limits: PolyLimits,
+) -> Option<(Poly, Vec<(Vec<usize>, Poly)>)> {
+    let rad_idx: BTreeMap<&str, usize> = lifts
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (l.var.as_str(), i))
+        .collect();
+    let mut u_poly = Poly::zero();
+    let mut groups: BTreeMap<Vec<usize>, Poly> = BTreeMap::new();
+    for (m, c) in p.terms() {
+        let mut sig: Vec<usize> = Vec::new();
+        let mut base_p = Poly::constant(c.clone());
+        for (v, &e) in m.powers() {
+            if let Some(&ri) = rad_idx.get(v.as_str()) {
+                if e != 1 {
+                    return None;
+                }
+                sig.push(ri);
+            } else {
+                base_p = base_p
+                    .mul(&Poly::var(v).pow(e, limits).ok()?, limits)
+                    .ok()?;
+            }
+        }
+        sig.sort_unstable();
+        if sig.is_empty() {
+            u_poly = u_poly.add(&base_p, limits).ok()?;
+        } else {
+            let entry = groups.entry(sig).or_insert_with(Poly::zero);
+            *entry = entry.add(&base_p, limits).ok()?;
+        }
+    }
+    let terms: Vec<(Vec<usize>, Poly)> =
+        groups.into_iter().filter(|(_, vp)| !vp.is_zero()).collect();
+    Some((u_poly, terms))
+}
+
+/// Pure-L0 Radical Squaring Elimination (`B - A >= 0` with 1 or 2 `sqrt` atoms, plus 3-atom
+/// `sqrt(R1) + sqrt(R2) >= sqrt(R3)`):
+/// Proves `B >= 0` and `B^2 - A^2 >= 0` (using `RadicalLift` `r_i^2 = R_i`, and a second squaring
+/// when `sqrt(R1 * R2)` remains) and links back via pure-L0 `NonNegSquareDiff` + `CaseSplit` on
+/// `A <= 0` vs `A >= 0` (and `M <= 0` vs `M >= 0` for second squaring).
+pub fn prove_via_radical_squaring(problem: &Problem, limits: PolyLimits) -> Option<ProofCert> {
+    if crate::search::deadline_exceeded() {
+        return None;
+    }
+    if !matches!(
+        problem.goal.op,
+        RelOp::Ge | RelOp::Gt | RelOp::Le | RelOp::Lt
+    ) {
+        return None;
+    }
+    if problem.goal.lhs.has_transcendental()
+        || problem.goal.rhs.has_transcendental()
+        || problem.goal.lhs.has_abs()
+        || problem.goal.rhs.has_abs()
+    {
+        return None;
+    }
+    if !problem.goal.lhs.has_radicals() && !problem.goal.rhs.has_radicals() {
+        return None;
+    }
+    let is_strict = matches!(problem.goal.op, RelOp::Gt | RelOp::Lt);
+    let _guard =
+        crate::search::DeadlineGuard::enter_duration(std::time::Duration::from_millis(2200));
+
+    // Probe root lifting on `problem` first.
+    let mut guard_budget = 8usize;
+    let mut guard_helper = |obligation: &proof::DomainObligation| {
+        prove_domain_obligation(obligation, &mut guard_budget, limits)
+    };
+    let (mut probe_builder, lifted_lhs, lifted_rhs) =
+        proof::lift_roots_with(problem, limits, false, &mut guard_helper)?;
+    let num_lifts = probe_builder.radical_lifts.len();
+    if !(1..=3).contains(&num_lifts)
+        || probe_builder.radical_lifts.iter().any(|l| l.degree != 2)
+        || lifted_lhs.has_radicals()
+        || lifted_rhs.has_radicals()
+    {
+        return None;
+    }
+    if !probe_builder.guard_all_denominators_with(problem, &lifted_lhs, &mut guard_helper)
+        || !probe_builder.guard_all_denominators_with(problem, &lifted_rhs, &mut guard_helper)
+    {
+        return None;
+    }
+    let (n1, d1) = Poly::rational_from_expr(&lifted_lhs, limits).ok()?;
+    let (n2, d2) = Poly::rational_from_expr(&lifted_rhs, limits).ok()?;
+    let neg_denom = probe_builder.negative_product(&d1, &d2).unwrap_or(false);
+    let raw_diff = n1
+        .mul(&d2, limits)
+        .ok()?
+        .sub(&n2.mul(&d1, limits).ok()?, limits)
+        .ok()?;
+    let raw_target = if matches!(problem.goal.op, RelOp::Le | RelOp::Lt) ^ neg_denom {
+        raw_diff.neg()
+    } else {
+        raw_diff
+    };
+    let (target_poly, stripped_pos) = crate::sos::strip_lcm_excess_factor(
+        &mut probe_builder,
+        &lifted_lhs,
+        &lifted_rhs,
+        &d1,
+        &d2,
+        &raw_target,
+        limits,
+    );
+
+    let mut lift_infos: Vec<LiftedSqrtInfo> = Vec::with_capacity(num_lifts);
+    for (idx, rl) in probe_builder.radical_lifts.clone().into_iter().enumerate() {
+        let (rn, rd) = Poly::rational_from_expr(&rl.radicand, limits).ok()?;
+        let nn_step = probe_builder.push_step(L0Rule::RadicalNonNeg(idx));
+        let eq_step = probe_builder.push_step(L0Rule::RadicalEq(idx));
+        lift_infos.push(LiftedSqrtInfo {
+            var: rl.var,
+            num: rn,
+            den: rd,
+            nn_step,
+            eq_step,
+        });
+    }
+
+    let (p_red, red_ideal) = reduce_sqrt_squares(&target_poly, &lift_infos, limits)?;
+    let (u_poly, rad_terms) = decompose_by_rad_sigs(&p_red, &lift_infos, limits)?;
+    if rad_terms.is_empty() || rad_terms.len() > 3 {
+        return None;
+    }
+
+    // Wrap final `p_red >= 0` step back to `raw_target >= 0`.
+    let finalize_target = |builder: &mut CertBuilder,
+                           p_red_step: usize,
+                           homog: Option<Homogenization>|
+     -> ProofCert {
+        let mut concl = if red_ideal.is_empty() {
+            p_red_step
+        } else {
+            builder.push_step(L0Rule::PolyIdentity {
+                target: target_poly.to_expr(),
+                base: Some(p_red_step),
+                ideal_terms: red_ideal.clone(),
+            })
+        };
+        if let Some(pos_s) = stripped_pos {
+            let mul_s = if is_strict {
+                builder.push_step(L0Rule::MulPos(concl, pos_s))
+            } else {
+                builder.push_step(L0Rule::MulNonNeg(concl, pos_s))
+            };
+            concl = builder.push_step(L0Rule::PolyIdentity {
+                target: raw_target.to_expr(),
+                base: Some(mul_s),
+                ideal_terms: vec![],
+            });
+        }
+        let mut cert = builder.finish(concl);
+        cert.homogenization = homog;
+        cert
+    };
+
+    // --- CASE 1: Single effective radical term `U + V * M >= 0` ---
+    if rad_terms.len() == 1 {
+        let (ref sig, ref v_poly) = rad_terms[0];
+        let mut b = clone_builder(&probe_builder);
+        let mut bud = 6usize;
+        let (m_poly, m_nn, n_m, d_m, m_sq_ideal) =
+            rad_monom_sq_data(sig, &lift_infos, &mut b, limits)?;
+
+        // Check sign of `V`: either `V >= 0` (`V*M >= -U`) or `-V >= 0` (`U >= (-V)*M`).
+        if let Some(v_nn) = prove_poly_inline(&mut b, problem, v_poly, false, &mut bud, limits) {
+            // `V * M >= 0`, need `V * M + U >= 0`.
+            if !u_poly.is_zero()
+                && let Some(u_nn) =
+                    prove_poly_inline(&mut b, problem, &u_poly, is_strict, &mut bud, limits)
+            {
+                let vm_nn = b.push_step(L0Rule::MulNonNeg(v_nn, m_nn));
+                let sum_s = b.push_step(L0Rule::AddNonNeg(u_nn, vm_nn));
+                let p_step = b.push_step(L0Rule::PolyIdentity {
+                    target: p_red.to_expr(),
+                    base: Some(sum_s),
+                    ideal_terms: vec![],
+                });
+                let cert = finalize_target(&mut b, p_step, None);
+                if verify_proof(problem, &cert, limits).is_ok() {
+                    return Some(cert);
+                }
+            }
+            // Otherwise `CaseSplit` on `U` (`U >= 0` trivial; on `-U >= 0`, prove `V^2 * N_M - D_M * U^2 >= 0`)!
+            let sq_poly = v_poly
+                .pow(2, limits)
+                .ok()?
+                .mul(&n_m, limits)
+                .ok()?
+                .sub(&d_m.mul(&u_poly.pow(2, limits).ok()?, limits).ok()?, limits)
+                .ok()?;
+            if sq_poly.degree() > 14 {
+                return None;
+            }
+            // Try proving `sq_poly >= 0` on `problem` first (preserving symmetry/unconstrained
+            // structure like IMO 2006 P3), then fall back to `problem + (-U >= 0)`.
+            let mut neg_u_prob = problem.clone();
+            let neg_u_expr = Expr::mk_neg(u_poly.to_expr());
+            neg_u_prob.assumptions.push(Relation {
+                lhs: neg_u_expr,
+                op: RelOp::Ge,
+                rhs: Expr::int(0),
+            });
+            let sq_cert = solve_radfree_poly_cert(problem, &sq_poly, is_strict, limits)
+                .or_else(|| solve_radfree_poly_cert(&neg_u_prob, &sq_poly, is_strict, limits))?;
+            let u_expr = u_poly.to_expr();
+            // Branch 1 (`U >= 0`): `U + V * M >= 0` directly!
+            let mut pos_u_prob = problem.clone();
+            pos_u_prob.assumptions.push(Relation {
+                lhs: u_expr.clone(),
+                op: RelOp::Ge,
+                rhs: Expr::int(0),
+            });
+            let pos_branch = {
+                let mut bp = clone_builder(&probe_builder);
+                let mut bud_p = 4usize;
+                let u_assump = bp.push_step(L0Rule::Assume(problem.assumptions.len()));
+                let v_nn_p =
+                    prove_poly_inline(&mut bp, &pos_u_prob, v_poly, false, &mut bud_p, limits)?;
+                let (_, m_nn_p, _, _, _) = rad_monom_sq_data(sig, &lift_infos, &mut bp, limits)?;
+                let vm_nn_p = bp.push_step(L0Rule::MulNonNeg(v_nn_p, m_nn_p));
+                let sum_p = bp.push_step(L0Rule::AddNonNeg(u_assump, vm_nn_p));
+                let p_step = bp.push_step(L0Rule::PolyIdentity {
+                    target: p_red.to_expr(),
+                    base: Some(sum_p),
+                    ideal_terms: vec![],
+                });
+                finalize_target(&mut bp, p_step, None)
+            };
+            // Branch 2 (`-U >= 0`): `NonNegSquareDiff(V*M >= 0, -U >= 0, (V*M)^2 - U^2 >= 0)`!
+            let neg_branch =
+                lift_case_split_cert(&neg_u_prob, &sq_cert, limits, &|leaf_prob, leaf_sq_cert| {
+                    let mut bn = clone_builder(&probe_builder);
+                    let mut bud_n = 6usize;
+                    let neg_u_step = bn.push_step(L0Rule::Assume(problem.assumptions.len()));
+                    let v_nn_n =
+                        prove_poly_inline(&mut bn, leaf_prob, v_poly, false, &mut bud_n, limits)?;
+                    let (_, m_nn_n, _, _, m_ideal_n) =
+                        rad_monom_sq_data(sig, &lift_infos, &mut bn, limits)?;
+                    let vm_nn_n = bn.push_step(L0Rule::MulNonNeg(v_nn_n, m_nn_n));
+                    let (sq_step, homog) = splice_leaf_cert(&mut bn, leaf_sq_cert)?;
+                    // `D_M * ((V*M)^2 - U^2) == (V^2 * N_M - D_M * U^2) + V^2 * (D_M * M^2 - N_M)`
+                    let vm2_minus_u2 = v_poly
+                        .mul(&m_poly, limits)
+                        .ok()?
+                        .pow(2, limits)
+                        .ok()?
+                        .sub(&u_poly.pow(2, limits).ok()?, limits)
+                        .ok()?;
+                    let v2 = v_poly.pow(2, limits).ok()?;
+                    let scaled_ideal: Vec<(Expr, usize)> = m_ideal_n
+                        .iter()
+                        .filter_map(|(he, sid)| {
+                            let hp = Poly::from_expr(he, limits).ok()?;
+                            Some((v2.mul(&hp, limits).ok()?.to_expr(), *sid))
+                        })
+                        .collect();
+                    let sq_diff_step = if d_m == Poly::one() {
+                        bn.push_step(L0Rule::PolyIdentity {
+                            target: vm2_minus_u2.to_expr(),
+                            base: Some(sq_step),
+                            ideal_terms: scaled_ideal,
+                        })
+                    } else {
+                        let dm_pos =
+                            prove_poly_inline(&mut bn, leaf_prob, &d_m, true, &mut bud_n, limits)?;
+                        let prod_s = bn.push_step(L0Rule::PolyIdentity {
+                            target: d_m.mul(&vm2_minus_u2, limits).ok()?.to_expr(),
+                            base: Some(sq_step),
+                            ideal_terms: scaled_ideal,
+                        });
+                        bn.push_step(L0Rule::DivPosFactor {
+                            product_step: prod_s,
+                            pos_factor_step: dm_pos,
+                            quotient: vm2_minus_u2.to_expr(),
+                        })
+                    };
+                    let diff_s = bn.push_step(L0Rule::NonNegSquareDiff {
+                        lhs_nonneg: vm_nn_n,
+                        rhs_nonneg: neg_u_step,
+                        sq_diff: sq_diff_step,
+                    });
+                    let p_step = bn.push_step(L0Rule::PolyIdentity {
+                        target: p_red.to_expr(),
+                        base: Some(diff_s),
+                        ideal_terms: vec![],
+                    });
+                    let c = finalize_target(&mut bn, p_step, homog);
+                    verify_proof(leaf_prob, &c, limits).ok()?;
+                    Some(c)
+                })?;
+            let full_cert = ProofCert {
+                radical_lifts: vec![],
+                homogenization: None,
+                case_split: Some(Box::new(verify::CaseSplitCert {
+                    split_expr: u_expr,
+                    nonneg_branch: Box::new(pos_branch),
+                    nonpos_branch: Box::new(neg_branch),
+                })),
+                steps: vec![],
+                denom_guards: vec![],
+                conclusion: 0,
+            };
+            if verify_proof(problem, &full_cert, limits).is_ok() {
+                return Some(full_cert);
+            }
+            return None;
+        }
+
+        // Case 1b: `W = -V >= 0` (`U >= W * M`).
+        let w_poly = v_poly.neg();
+        if prove_poly_inline(&mut b, problem, &w_poly, false, &mut bud, limits).is_some() {
+            let sq_poly = d_m
+                .mul(&u_poly.pow(2, limits).ok()?, limits)
+                .ok()?
+                .sub(&w_poly.pow(2, limits).ok()?.mul(&n_m, limits).ok()?, limits)
+                .ok()?;
+            if sq_poly.degree() > 14 {
+                return None;
+            }
+            let u_cert = solve_radfree_poly_cert(problem, &u_poly, false, limits)?;
+            let sq_cert = solve_radfree_poly_cert(problem, &sq_poly, is_strict, limits)?;
+            if u_cert.case_split.is_some() || u_cert.homogenization.is_some() {
+                return None;
+            }
+            let cert = lift_case_split_cert(problem, &sq_cert, limits, &|leaf_prob, leaf_sq| {
+                let mut bn = clone_builder(&probe_builder);
+                let mut bud_n = 6usize;
+                let w_nn =
+                    prove_poly_inline(&mut bn, leaf_prob, &w_poly, false, &mut bud_n, limits)?;
+                let (_, m_nn_n, _, _, m_ideal_n) =
+                    rad_monom_sq_data(sig, &lift_infos, &mut bn, limits)?;
+                let wm_nn = bn.push_step(L0Rule::MulNonNeg(w_nn, m_nn_n));
+                let (u_nn, _) = splice_leaf_cert(&mut bn, &u_cert)?;
+                let (sq_step, homog) = splice_leaf_cert(&mut bn, leaf_sq)?;
+                let u2_minus_wm2 = u_poly
+                    .pow(2, limits)
+                    .ok()?
+                    .sub(
+                        &w_poly.mul(&m_poly, limits).ok()?.pow(2, limits).ok()?,
+                        limits,
+                    )
+                    .ok()?;
+                let neg_w2 = w_poly.pow(2, limits).ok()?.neg();
+                let scaled_ideal: Vec<(Expr, usize)> = m_ideal_n
+                    .iter()
+                    .filter_map(|(he, sid)| {
+                        let hp = Poly::from_expr(he, limits).ok()?;
+                        Some((neg_w2.mul(&hp, limits).ok()?.to_expr(), *sid))
+                    })
+                    .collect();
+                let sq_diff_step = if d_m == Poly::one() {
+                    bn.push_step(L0Rule::PolyIdentity {
+                        target: u2_minus_wm2.to_expr(),
+                        base: Some(sq_step),
+                        ideal_terms: scaled_ideal,
+                    })
+                } else {
+                    let dm_pos =
+                        prove_poly_inline(&mut bn, leaf_prob, &d_m, true, &mut bud_n, limits)?;
+                    let prod_s = bn.push_step(L0Rule::PolyIdentity {
+                        target: d_m.mul(&u2_minus_wm2, limits).ok()?.to_expr(),
+                        base: Some(sq_step),
+                        ideal_terms: scaled_ideal,
+                    });
+                    bn.push_step(L0Rule::DivPosFactor {
+                        product_step: prod_s,
+                        pos_factor_step: dm_pos,
+                        quotient: u2_minus_wm2.to_expr(),
+                    })
+                };
+                let diff_s = bn.push_step(L0Rule::NonNegSquareDiff {
+                    lhs_nonneg: u_nn,
+                    rhs_nonneg: wm_nn,
+                    sq_diff: sq_diff_step,
+                });
+                let p_step = bn.push_step(L0Rule::PolyIdentity {
+                    target: p_red.to_expr(),
+                    base: Some(diff_s),
+                    ideal_terms: vec![],
+                });
+                let c = finalize_target(&mut bn, p_step, homog);
+                verify_proof(leaf_prob, &c, limits).ok()?;
+                Some(c)
+            })?;
+            return Some(cert);
+        }
+        let _ = m_sq_ideal;
+        return None;
+    }
+
+    // --- CASE 2: Two effective radical terms `U + V1 * M1 + V2 * M2 >= 0` (polynomial radicands `D1 = D2 = 1`) ---
+    if rad_terms.len() == 2 {
+        let (ref sig1, ref v1) = rad_terms[0];
+        let (ref sig2, ref v2) = rad_terms[1];
+        let mut b_probe = clone_builder(&probe_builder);
+        let mut bud = 6usize;
+        let (m1, _, n1_m, d1_m, _) = rad_monom_sq_data(sig1, &lift_infos, &mut b_probe, limits)?;
+        let (m2, _, n2_m, d2_m, _) = rad_monom_sq_data(sig2, &lift_infos, &mut b_probe, limits)?;
+        if d1_m != Poly::one() || d2_m != Poly::one() {
+            return None;
+        }
+        let v1_pos =
+            prove_poly_inline(&mut b_probe, problem, v1, false, &mut bud, limits).is_some();
+        let v1_neg = !v1_pos
+            && prove_poly_inline(&mut b_probe, problem, &v1.neg(), false, &mut bud, limits)
+                .is_some();
+        let v2_pos =
+            prove_poly_inline(&mut b_probe, problem, v2, false, &mut bud, limits).is_some();
+        let v2_neg = !v2_pos
+            && prove_poly_inline(&mut b_probe, problem, &v2.neg(), false, &mut bud, limits)
+                .is_some();
+
+        // Subcase 2a: `V1 >= 0, V2 >= 0` -> `V1*M1 + V2*M2 >= -U`.
+        if v1_pos && v2_pos && !u_poly.is_zero() {
+            let q_poly = u_poly
+                .pow(2, limits)
+                .ok()?
+                .sub(&v1.pow(2, limits).ok()?.mul(&n1_m, limits).ok()?, limits)
+                .ok()?
+                .sub(&v2.pow(2, limits).ok()?.mul(&n2_m, limits).ok()?, limits)
+                .ok()?;
+            let sq2_poly = v1
+                .pow(2, limits)
+                .ok()?
+                .mul(&v2.pow(2, limits).ok()?, limits)
+                .ok()?
+                .mul(&n1_m, limits)
+                .ok()?
+                .mul(&n2_m, limits)
+                .ok()?
+                .scale(&BigRational::from_integer(BigInt::from(4)))
+                .sub(&q_poly.pow(2, limits).ok()?, limits)
+                .ok()?;
+            if sq2_poly.degree() > 14 {
+                return None;
+            }
+            let u_expr = u_poly.to_expr();
+            let q_expr = q_poly.to_expr();
+            let mut neg_u_prob = problem.clone();
+            neg_u_prob.assumptions.push(Relation {
+                lhs: Expr::mk_neg(u_expr.clone()),
+                op: RelOp::Ge,
+                rhs: Expr::int(0),
+            });
+            let mut pos_q_prob = neg_u_prob.clone();
+            pos_q_prob.assumptions.push(Relation {
+                lhs: q_expr.clone(),
+                op: RelOp::Ge,
+                rhs: Expr::int(0),
+            });
+            let sq2_cert = solve_radfree_poly_cert(&pos_q_prob, &sq2_poly, is_strict, limits)?;
+            if sq2_cert.case_split.is_some() {
+                return None;
+            }
+
+            // Branch `U >= 0`: `U + V1*M1 + V2*M2 >= 0` directly!
+            let b_u_pos = {
+                let mut bp = clone_builder(&probe_builder);
+                let mut bud_p = 4usize;
+                let u_a = bp.push_step(L0Rule::Assume(problem.assumptions.len()));
+                let s_v1 = prove_poly_inline(&mut bp, problem, v1, false, &mut bud_p, limits)?;
+                let s_v2 = prove_poly_inline(&mut bp, problem, v2, false, &mut bud_p, limits)?;
+                let (_, m1_nn, _, _, _) = rad_monom_sq_data(sig1, &lift_infos, &mut bp, limits)?;
+                let (_, m2_nn, _, _, _) = rad_monom_sq_data(sig2, &lift_infos, &mut bp, limits)?;
+                let t1 = bp.push_step(L0Rule::MulNonNeg(s_v1, m1_nn));
+                let t2 = bp.push_step(L0Rule::MulNonNeg(s_v2, m2_nn));
+                let s12 = bp.push_step(L0Rule::AddNonNeg(t1, t2));
+                let sum_s = bp.push_step(L0Rule::AddNonNeg(u_a, s12));
+                let p_s = bp.push_step(L0Rule::PolyIdentity {
+                    target: p_red.to_expr(),
+                    base: Some(sum_s),
+                    ideal_terms: vec![],
+                });
+                finalize_target(&mut bp, p_s, None)
+            };
+
+            let build_neg_u_leaf = |q_is_nonneg: bool| -> Option<ProofCert> {
+                let mut bn = clone_builder(&probe_builder);
+                let mut bud_n = 6usize;
+                let neg_u_a = bn.push_step(L0Rule::Assume(problem.assumptions.len()));
+                let q_a = bn.push_step(L0Rule::Assume(problem.assumptions.len() + 1));
+                let s_v1 = prove_poly_inline(&mut bn, problem, v1, false, &mut bud_n, limits)?;
+                let s_v2 = prove_poly_inline(&mut bn, problem, v2, false, &mut bud_n, limits)?;
+                let (_, m1_nn, _, _, id1) = rad_monom_sq_data(sig1, &lift_infos, &mut bn, limits)?;
+                let (_, m2_nn, _, _, id2) = rad_monom_sq_data(sig2, &lift_infos, &mut bn, limits)?;
+                let t1 = bn.push_step(L0Rule::MulNonNeg(s_v1, m1_nn));
+                let t2 = bn.push_step(L0Rule::MulNonNeg(s_v2, m2_nn));
+                let b_nn = bn.push_step(L0Rule::AddNonNeg(t1, t2)); // `V1*M1 + V2*M2 >= 0`
+                let two_pos = bn.push_step(L0Rule::ConstPos(BigRational::from_integer(2.into())));
+                let t12 = bn.push_step(L0Rule::MulNonNeg(t1, t2));
+                let cross_nn = bn.push_step(L0Rule::MulNonNeg(two_pos, t12)); // `2*V1*V2*M1*M2 >= 0`
+                let mut homog = None;
+                let sq1_step = if q_is_nonneg {
+                    let (sq2_s, h) = splice_leaf_cert(&mut bn, &sq2_cert)?;
+                    homog = h;
+                    let two_v1v2_m1m2 = v1
+                        .mul(v2, limits)
+                        .ok()?
+                        .mul(&m1, limits)
+                        .ok()?
+                        .mul(&m2, limits)
+                        .ok()?
+                        .scale(&BigRational::from_integer(2.into()));
+                    let diff2 = two_v1v2_m1m2
+                        .pow(2, limits)
+                        .ok()?
+                        .sub(&q_poly.pow(2, limits).ok()?, limits)
+                        .ok()?;
+                    // `4*V1^2*V2^2*(M1^2*M2^2 - N1*N2) == 4*V1^2*V2^2*(M2^2*(M1^2 - N1) + N1*(M2^2 - N2))`
+                    let four_v12v22 = v1
+                        .pow(2, limits)
+                        .ok()?
+                        .mul(&v2.pow(2, limits).ok()?, limits)
+                        .ok()?
+                        .scale(&BigRational::from_integer(4.into()));
+                    let m22 = m2.pow(2, limits).ok()?;
+                    let mut id_all: Vec<(Expr, usize)> = Vec::new();
+                    for (he, sid) in &id1 {
+                        let hp = Poly::from_expr(he, limits).ok()?;
+                        id_all.push((
+                            four_v12v22
+                                .mul(&m22, limits)
+                                .ok()?
+                                .mul(&hp, limits)
+                                .ok()?
+                                .to_expr(),
+                            *sid,
+                        ));
+                    }
+                    for (he, sid) in &id2 {
+                        let hp = Poly::from_expr(he, limits).ok()?;
+                        id_all.push((
+                            four_v12v22
+                                .mul(&n1_m, limits)
+                                .ok()?
+                                .mul(&hp, limits)
+                                .ok()?
+                                .to_expr(),
+                            *sid,
+                        ));
+                    }
+                    let sq2_aligned = bn.push_step(L0Rule::PolyIdentity {
+                        target: diff2.to_expr(),
+                        base: Some(sq2_s),
+                        ideal_terms: id_all,
+                    });
+                    bn.push_step(L0Rule::NonNegSquareDiff {
+                        lhs_nonneg: cross_nn,
+                        rhs_nonneg: q_a,
+                        sq_diff: sq2_aligned,
+                    })
+                } else {
+                    bn.push_step(L0Rule::AddNonNeg(cross_nn, q_a))
+                };
+                // Link `2*V1*V2*M1*M2 - Q` to `(V1*M1 + V2*M2)^2 - U^2` via `V1^2*(M1^2-N1) + V2^2*(M2^2-N2)`.
+                let b_poly = v1
+                    .mul(&m1, limits)
+                    .ok()?
+                    .add(&v2.mul(&m2, limits).ok()?, limits)
+                    .ok()?;
+                let b2_minus_u2 = b_poly
+                    .pow(2, limits)
+                    .ok()?
+                    .sub(&u_poly.pow(2, limits).ok()?, limits)
+                    .ok()?;
+                let v12 = v1.pow(2, limits).ok()?;
+                let v22 = v2.pow(2, limits).ok()?;
+                let mut id_sq1: Vec<(Expr, usize)> = Vec::new();
+                for (he, sid) in &id1 {
+                    let hp = Poly::from_expr(he, limits).ok()?;
+                    id_sq1.push((v12.mul(&hp, limits).ok()?.to_expr(), *sid));
+                }
+                for (he, sid) in &id2 {
+                    let hp = Poly::from_expr(he, limits).ok()?;
+                    id_sq1.push((v22.mul(&hp, limits).ok()?.to_expr(), *sid));
+                }
+                let b2_u2_s = bn.push_step(L0Rule::PolyIdentity {
+                    target: b2_minus_u2.to_expr(),
+                    base: Some(sq1_step),
+                    ideal_terms: id_sq1,
+                });
+                let diff1 = bn.push_step(L0Rule::NonNegSquareDiff {
+                    lhs_nonneg: b_nn,
+                    rhs_nonneg: neg_u_a,
+                    sq_diff: b2_u2_s,
+                });
+                let p_s = bn.push_step(L0Rule::PolyIdentity {
+                    target: p_red.to_expr(),
+                    base: Some(diff1),
+                    ideal_terms: vec![],
+                });
+                Some(finalize_target(&mut bn, p_s, homog))
+            };
+
+            let b_q_pos = build_neg_u_leaf(true)?;
+            let b_q_neg = build_neg_u_leaf(false)?;
+            let neg_u_branch = ProofCert {
+                radical_lifts: vec![],
+                homogenization: None,
+                case_split: Some(Box::new(verify::CaseSplitCert {
+                    split_expr: q_expr,
+                    nonneg_branch: Box::new(b_q_pos),
+                    nonpos_branch: Box::new(b_q_neg),
+                })),
+                steps: vec![],
+                denom_guards: vec![],
+                conclusion: 0,
+            };
+            let full_cert = ProofCert {
+                radical_lifts: vec![],
+                homogenization: None,
+                case_split: Some(Box::new(verify::CaseSplitCert {
+                    split_expr: u_expr,
+                    nonneg_branch: Box::new(b_u_pos),
+                    nonpos_branch: Box::new(neg_u_branch),
+                })),
+                steps: vec![],
+                denom_guards: vec![],
+                conclusion: 0,
+            };
+            if verify_proof(problem, &full_cert, limits).is_ok() {
+                return Some(full_cert);
+            }
+            return None;
+        }
+
+        // Subcase 2b: `W1 = -V1 >= 0, W2 = -V2 >= 0` -> `U >= W1*M1 + W2*M2` (ZERO CaseSplit!).
+        if v1_neg && v2_neg {
+            let w1 = v1.neg();
+            let w2 = v2.neg();
+            let q_poly = u_poly
+                .pow(2, limits)
+                .ok()?
+                .sub(&w1.pow(2, limits).ok()?.mul(&n1_m, limits).ok()?, limits)
+                .ok()?
+                .sub(&w2.pow(2, limits).ok()?.mul(&n2_m, limits).ok()?, limits)
+                .ok()?;
+            let sq2_poly = q_poly
+                .pow(2, limits)
+                .ok()?
+                .sub(
+                    &w1.pow(2, limits)
+                        .ok()?
+                        .mul(&w2.pow(2, limits).ok()?, limits)
+                        .ok()?
+                        .mul(&n1_m, limits)
+                        .ok()?
+                        .mul(&n2_m, limits)
+                        .ok()?
+                        .scale(&BigRational::from_integer(4.into())),
+                    limits,
+                )
+                .ok()?;
+            if sq2_poly.degree() > 14 {
+                return None;
+            }
+            let u_cert = solve_radfree_poly_cert(problem, &u_poly, false, limits)?;
+            let q_cert = solve_radfree_poly_cert(problem, &q_poly, false, limits)?;
+            let sq2_cert = solve_radfree_poly_cert(problem, &sq2_poly, is_strict, limits)?;
+            if u_cert.case_split.is_some()
+                || u_cert.homogenization.is_some()
+                || q_cert.case_split.is_some()
+                || q_cert.homogenization.is_some()
+                || sq2_cert.case_split.is_some()
+            {
+                return None;
+            }
+            let mut bn = clone_builder(&probe_builder);
+            let mut bud_n = 6usize;
+            let s_w1 = prove_poly_inline(&mut bn, problem, &w1, false, &mut bud_n, limits)?;
+            let s_w2 = prove_poly_inline(&mut bn, problem, &w2, false, &mut bud_n, limits)?;
+            let (_, m1_nn, _, _, id1) = rad_monom_sq_data(sig1, &lift_infos, &mut bn, limits)?;
+            let (_, m2_nn, _, _, id2) = rad_monom_sq_data(sig2, &lift_infos, &mut bn, limits)?;
+            let t1 = bn.push_step(L0Rule::MulNonNeg(s_w1, m1_nn));
+            let t2 = bn.push_step(L0Rule::MulNonNeg(s_w2, m2_nn));
+            let a_nn = bn.push_step(L0Rule::AddNonNeg(t1, t2));
+            let two_pos = bn.push_step(L0Rule::ConstPos(BigRational::from_integer(2.into())));
+            let t12 = bn.push_step(L0Rule::MulNonNeg(t1, t2));
+            let cross_nn = bn.push_step(L0Rule::MulNonNeg(two_pos, t12));
+            let (u_nn, _) = splice_leaf_cert(&mut bn, &u_cert)?;
+            let (q_nn, _) = splice_leaf_cert(&mut bn, &q_cert)?;
+            let (sq2_s, homog) = splice_leaf_cert(&mut bn, &sq2_cert)?;
+            let two_w1w2_m1m2 = w1
+                .mul(&w2, limits)
+                .ok()?
+                .mul(&m1, limits)
+                .ok()?
+                .mul(&m2, limits)
+                .ok()?
+                .scale(&BigRational::from_integer(2.into()));
+            let diff2 = q_poly
+                .pow(2, limits)
+                .ok()?
+                .sub(&two_w1w2_m1m2.pow(2, limits).ok()?, limits)
+                .ok()?;
+            let neg_four_w12w22 = w1
+                .pow(2, limits)
+                .ok()?
+                .mul(&w2.pow(2, limits).ok()?, limits)
+                .ok()?
+                .scale(&BigRational::from_integer(BigInt::from(-4)));
+            let m22 = m2.pow(2, limits).ok()?;
+            let mut id_all: Vec<(Expr, usize)> = Vec::new();
+            for (he, sid) in &id1 {
+                let hp = Poly::from_expr(he, limits).ok()?;
+                id_all.push((
+                    neg_four_w12w22
+                        .mul(&m22, limits)
+                        .ok()?
+                        .mul(&hp, limits)
+                        .ok()?
+                        .to_expr(),
+                    *sid,
+                ));
+            }
+            for (he, sid) in &id2 {
+                let hp = Poly::from_expr(he, limits).ok()?;
+                id_all.push((
+                    neg_four_w12w22
+                        .mul(&n1_m, limits)
+                        .ok()?
+                        .mul(&hp, limits)
+                        .ok()?
+                        .to_expr(),
+                    *sid,
+                ));
+            }
+            let sq2_aligned = bn.push_step(L0Rule::PolyIdentity {
+                target: diff2.to_expr(),
+                base: Some(sq2_s),
+                ideal_terms: id_all,
+            });
+            let q_minus_cross = bn.push_step(L0Rule::NonNegSquareDiff {
+                lhs_nonneg: q_nn,
+                rhs_nonneg: cross_nn,
+                sq_diff: sq2_aligned,
+            });
+            let a_poly = w1
+                .mul(&m1, limits)
+                .ok()?
+                .add(&w2.mul(&m2, limits).ok()?, limits)
+                .ok()?;
+            let u2_minus_a2 = u_poly
+                .pow(2, limits)
+                .ok()?
+                .sub(&a_poly.pow(2, limits).ok()?, limits)
+                .ok()?;
+            let neg_w12 = w1.pow(2, limits).ok()?.neg();
+            let neg_w22 = w2.pow(2, limits).ok()?.neg();
+            let mut id_sq1: Vec<(Expr, usize)> = Vec::new();
+            for (he, sid) in &id1 {
+                let hp = Poly::from_expr(he, limits).ok()?;
+                id_sq1.push((neg_w12.mul(&hp, limits).ok()?.to_expr(), *sid));
+            }
+            for (he, sid) in &id2 {
+                let hp = Poly::from_expr(he, limits).ok()?;
+                id_sq1.push((neg_w22.mul(&hp, limits).ok()?.to_expr(), *sid));
+            }
+            let u2_a2_s = bn.push_step(L0Rule::PolyIdentity {
+                target: u2_minus_a2.to_expr(),
+                base: Some(q_minus_cross),
+                ideal_terms: id_sq1,
+            });
+            let diff1 = bn.push_step(L0Rule::NonNegSquareDiff {
+                lhs_nonneg: u_nn,
+                rhs_nonneg: a_nn,
+                sq_diff: u2_a2_s,
+            });
+            let p_s = bn.push_step(L0Rule::PolyIdentity {
+                target: p_red.to_expr(),
+                base: Some(diff1),
+                ideal_terms: vec![],
+            });
+            let cert = finalize_target(&mut bn, p_s, homog);
+            if verify_proof(problem, &cert, limits).is_ok() {
+                return Some(cert);
+            }
+            return None;
+        }
+
+        // Subcase 2c: `U == 0` and opposite signs `V1*M1 - W2*M2 >= 0` -> single squaring!
+        if u_poly.is_zero() && ((v1_pos && v2_neg) || (v1_neg && v2_pos)) {
+            let (s_pos_i, vp, n_p, m_p, s_neg_i, wn, n_n, m_n) = if v1_pos {
+                (sig1, v1.clone(), n1_m, m1, sig2, v2.neg(), n2_m, m2)
+            } else {
+                (sig2, v2.clone(), n2_m, m2, sig1, v1.neg(), n1_m, m1)
+            };
+            let sq_poly = vp
+                .pow(2, limits)
+                .ok()?
+                .mul(&n_p, limits)
+                .ok()?
+                .sub(&wn.pow(2, limits).ok()?.mul(&n_n, limits).ok()?, limits)
+                .ok()?;
+            if sq_poly.degree() > 14 {
+                return None;
+            }
+            let sq_cert = solve_radfree_poly_cert(problem, &sq_poly, is_strict, limits)?;
+            return lift_case_split_cert(problem, &sq_cert, limits, &|leaf_prob, leaf_sq| {
+                let mut bn = clone_builder(&probe_builder);
+                let mut bud_n = 6usize;
+                let svp = prove_poly_inline(&mut bn, leaf_prob, &vp, false, &mut bud_n, limits)?;
+                let swn = prove_poly_inline(&mut bn, leaf_prob, &wn, false, &mut bud_n, limits)?;
+                let (_, mp_nn, _, _, idp) =
+                    rad_monom_sq_data(s_pos_i, &lift_infos, &mut bn, limits)?;
+                let (_, mn_nn, _, _, idn) =
+                    rad_monom_sq_data(s_neg_i, &lift_infos, &mut bn, limits)?;
+                let lhs_nn = bn.push_step(L0Rule::MulNonNeg(svp, mp_nn));
+                let rhs_nn = bn.push_step(L0Rule::MulNonNeg(swn, mn_nn));
+                let (sq_s, homog) = splice_leaf_cert(&mut bn, leaf_sq)?;
+                let diff2 = vp
+                    .mul(&m_p, limits)
+                    .ok()?
+                    .pow(2, limits)
+                    .ok()?
+                    .sub(&wn.mul(&m_n, limits).ok()?.pow(2, limits).ok()?, limits)
+                    .ok()?;
+                let vp2 = vp.pow(2, limits).ok()?;
+                let neg_wn2 = wn.pow(2, limits).ok()?.neg();
+                let mut id_all: Vec<(Expr, usize)> = Vec::new();
+                for (he, sid) in &idp {
+                    let hp = Poly::from_expr(he, limits).ok()?;
+                    id_all.push((vp2.mul(&hp, limits).ok()?.to_expr(), *sid));
+                }
+                for (he, sid) in &idn {
+                    let hp = Poly::from_expr(he, limits).ok()?;
+                    id_all.push((neg_wn2.mul(&hp, limits).ok()?.to_expr(), *sid));
+                }
+                let sq_aligned = bn.push_step(L0Rule::PolyIdentity {
+                    target: diff2.to_expr(),
+                    base: Some(sq_s),
+                    ideal_terms: id_all,
+                });
+                let diff_s = bn.push_step(L0Rule::NonNegSquareDiff {
+                    lhs_nonneg: lhs_nn,
+                    rhs_nonneg: rhs_nn,
+                    sq_diff: sq_aligned,
+                });
+                let p_s = bn.push_step(L0Rule::PolyIdentity {
+                    target: p_red.to_expr(),
+                    base: Some(diff_s),
+                    ideal_terms: vec![],
+                });
+                let c = finalize_target(&mut bn, p_s, homog);
+                verify_proof(leaf_prob, &c, limits).ok()?;
+                Some(c)
+            });
+        }
+        return None;
+    }
+
+    // --- CASE 3: Triangle 3-sqrt `V1*M1 + V2*M2 >= W3*M3` (`U == 0`, polynomial radicands `D_i = 1`) ---
+    if rad_terms.len() == 3 && u_poly.is_zero() {
+        let mut b_probe = clone_builder(&probe_builder);
+        let mut bud = 6usize;
+        let mut pos_terms: Vec<(usize, Poly, Poly, Poly)> = Vec::new();
+        let mut neg_terms: Vec<(usize, Poly, Poly, Poly)> = Vec::new();
+        for (idx, (sig, vp)) in rad_terms.iter().enumerate() {
+            let (m, _, nm, dm, _) = rad_monom_sq_data(sig, &lift_infos, &mut b_probe, limits)?;
+            if dm != Poly::one() {
+                return None;
+            }
+            if prove_poly_inline(&mut b_probe, problem, vp, false, &mut bud, limits).is_some() {
+                pos_terms.push((idx, vp.clone(), m, nm));
+            } else if prove_poly_inline(&mut b_probe, problem, &vp.neg(), false, &mut bud, limits)
+                .is_some()
+            {
+                neg_terms.push((idx, vp.neg(), m, nm));
+            } else {
+                return None;
+            }
+        }
+        // `V1*M1 + V2*M2 >= W3*M3`
+        if pos_terms.len() == 2 && neg_terms.len() == 1 {
+            let (i1, v1, m1, n1_m) = pos_terms.remove(0);
+            let (i2, v2, m2, n2_m) = pos_terms.remove(0);
+            let (i3, w3, m3, n3_m) = neg_terms.remove(0);
+            let sig1 = &rad_terms[i1].0;
+            let sig2 = &rad_terms[i2].0;
+            let sig3 = &rad_terms[i3].0;
+            let q_poly = w3
+                .pow(2, limits)
+                .ok()?
+                .mul(&n3_m, limits)
+                .ok()?
+                .sub(&v1.pow(2, limits).ok()?.mul(&n1_m, limits).ok()?, limits)
+                .ok()?
+                .sub(&v2.pow(2, limits).ok()?.mul(&n2_m, limits).ok()?, limits)
+                .ok()?;
+            let sq2_poly = v1
+                .pow(2, limits)
+                .ok()?
+                .mul(&v2.pow(2, limits).ok()?, limits)
+                .ok()?
+                .mul(&n1_m, limits)
+                .ok()?
+                .mul(&n2_m, limits)
+                .ok()?
+                .scale(&BigRational::from_integer(4.into()))
+                .sub(&q_poly.pow(2, limits).ok()?, limits)
+                .ok()?;
+            if sq2_poly.degree() > 12 {
+                return None;
+            }
+            let q_expr = q_poly.to_expr();
+            let mut pos_q_prob = problem.clone();
+            pos_q_prob.assumptions.push(Relation {
+                lhs: q_expr.clone(),
+                op: RelOp::Ge,
+                rhs: Expr::int(0),
+            });
+            let sq2_cert = solve_radfree_poly_cert(&pos_q_prob, &sq2_poly, is_strict, limits)?;
+            if sq2_cert.case_split.is_some() {
+                return None;
+            }
+            let build_tri_leaf = |q_is_nonneg: bool| -> Option<ProofCert> {
+                let mut bn = clone_builder(&probe_builder);
+                let mut bud_n = 6usize;
+                let q_a = bn.push_step(L0Rule::Assume(problem.assumptions.len()));
+                let s_v1 = prove_poly_inline(&mut bn, problem, &v1, false, &mut bud_n, limits)?;
+                let s_v2 = prove_poly_inline(&mut bn, problem, &v2, false, &mut bud_n, limits)?;
+                let s_w3 = prove_poly_inline(&mut bn, problem, &w3, false, &mut bud_n, limits)?;
+                let (_, m1_nn, _, _, id1) = rad_monom_sq_data(sig1, &lift_infos, &mut bn, limits)?;
+                let (_, m2_nn, _, _, id2) = rad_monom_sq_data(sig2, &lift_infos, &mut bn, limits)?;
+                let (_, m3_nn, _, _, id3) = rad_monom_sq_data(sig3, &lift_infos, &mut bn, limits)?;
+                let t1 = bn.push_step(L0Rule::MulNonNeg(s_v1, m1_nn));
+                let t2 = bn.push_step(L0Rule::MulNonNeg(s_v2, m2_nn));
+                let b_nn = bn.push_step(L0Rule::AddNonNeg(t1, t2));
+                let a_nn = bn.push_step(L0Rule::MulNonNeg(s_w3, m3_nn));
+                let two_pos = bn.push_step(L0Rule::ConstPos(BigRational::from_integer(2.into())));
+                let t12 = bn.push_step(L0Rule::MulNonNeg(t1, t2));
+                let cross_nn = bn.push_step(L0Rule::MulNonNeg(two_pos, t12));
+                let mut homog = None;
+                let sq1_step = if q_is_nonneg {
+                    let (sq2_s, h) = splice_leaf_cert(&mut bn, &sq2_cert)?;
+                    homog = h;
+                    let two_v1v2_m1m2 = v1
+                        .mul(&v2, limits)
+                        .ok()?
+                        .mul(&m1, limits)
+                        .ok()?
+                        .mul(&m2, limits)
+                        .ok()?
+                        .scale(&BigRational::from_integer(2.into()));
+                    let diff2 = two_v1v2_m1m2
+                        .pow(2, limits)
+                        .ok()?
+                        .sub(&q_poly.pow(2, limits).ok()?, limits)
+                        .ok()?;
+                    let four_v12v22 = v1
+                        .pow(2, limits)
+                        .ok()?
+                        .mul(&v2.pow(2, limits).ok()?, limits)
+                        .ok()?
+                        .scale(&BigRational::from_integer(4.into()));
+                    let m22 = m2.pow(2, limits).ok()?;
+                    let mut id_all: Vec<(Expr, usize)> = Vec::new();
+                    for (he, sid) in &id1 {
+                        let hp = Poly::from_expr(he, limits).ok()?;
+                        id_all.push((
+                            four_v12v22
+                                .mul(&m22, limits)
+                                .ok()?
+                                .mul(&hp, limits)
+                                .ok()?
+                                .to_expr(),
+                            *sid,
+                        ));
+                    }
+                    for (he, sid) in &id2 {
+                        let hp = Poly::from_expr(he, limits).ok()?;
+                        id_all.push((
+                            four_v12v22
+                                .mul(&n1_m, limits)
+                                .ok()?
+                                .mul(&hp, limits)
+                                .ok()?
+                                .to_expr(),
+                            *sid,
+                        ));
+                    }
+                    let sq2_aligned = bn.push_step(L0Rule::PolyIdentity {
+                        target: diff2.to_expr(),
+                        base: Some(sq2_s),
+                        ideal_terms: id_all,
+                    });
+                    bn.push_step(L0Rule::NonNegSquareDiff {
+                        lhs_nonneg: cross_nn,
+                        rhs_nonneg: q_a,
+                        sq_diff: sq2_aligned,
+                    })
+                } else {
+                    bn.push_step(L0Rule::AddNonNeg(cross_nn, q_a))
+                };
+                let b_poly = v1
+                    .mul(&m1, limits)
+                    .ok()?
+                    .add(&v2.mul(&m2, limits).ok()?, limits)
+                    .ok()?;
+                let a_poly = w3.mul(&m3, limits).ok()?;
+                let b2_minus_a2 = b_poly
+                    .pow(2, limits)
+                    .ok()?
+                    .sub(&a_poly.pow(2, limits).ok()?, limits)
+                    .ok()?;
+                let v12 = v1.pow(2, limits).ok()?;
+                let v22 = v2.pow(2, limits).ok()?;
+                let neg_w32 = w3.pow(2, limits).ok()?.neg();
+                let mut id_sq1: Vec<(Expr, usize)> = Vec::new();
+                for (he, sid) in &id1 {
+                    let hp = Poly::from_expr(he, limits).ok()?;
+                    id_sq1.push((v12.mul(&hp, limits).ok()?.to_expr(), *sid));
+                }
+                for (he, sid) in &id2 {
+                    let hp = Poly::from_expr(he, limits).ok()?;
+                    id_sq1.push((v22.mul(&hp, limits).ok()?.to_expr(), *sid));
+                }
+                for (he, sid) in &id3 {
+                    let hp = Poly::from_expr(he, limits).ok()?;
+                    id_sq1.push((neg_w32.mul(&hp, limits).ok()?.to_expr(), *sid));
+                }
+                let b2_a2_s = bn.push_step(L0Rule::PolyIdentity {
+                    target: b2_minus_a2.to_expr(),
+                    base: Some(sq1_step),
+                    ideal_terms: id_sq1,
+                });
+                let diff1 = bn.push_step(L0Rule::NonNegSquareDiff {
+                    lhs_nonneg: b_nn,
+                    rhs_nonneg: a_nn,
+                    sq_diff: b2_a2_s,
+                });
+                let p_s = bn.push_step(L0Rule::PolyIdentity {
+                    target: p_red.to_expr(),
+                    base: Some(diff1),
+                    ideal_terms: vec![],
+                });
+                Some(finalize_target(&mut bn, p_s, homog))
+            };
+            let b_pos = build_tri_leaf(true)?;
+            let b_neg = build_tri_leaf(false)?;
+            let full_cert = ProofCert {
+                radical_lifts: vec![],
+                homogenization: None,
+                case_split: Some(Box::new(verify::CaseSplitCert {
+                    split_expr: q_expr,
+                    nonneg_branch: Box::new(b_pos),
+                    nonpos_branch: Box::new(b_neg),
+                })),
+                steps: vec![],
+                denom_guards: vec![],
+                conclusion: 0,
+            };
+            if verify_proof(problem, &full_cert, limits).is_ok() {
+                return Some(full_cert);
+            }
+        }
+    }
+
     None
 }

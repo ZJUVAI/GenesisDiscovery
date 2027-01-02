@@ -64,6 +64,18 @@ pub(super) fn solve_weighted_sos_multipoint_facial(
     for n in [1, 2, 3] {
         push_perms(&mut cand_pts, rat(n, 1), rat(0, 1), rat(0, 1));
     }
+    // Asymmetric boundary edge rays (e.g. `(4, 1, 0)` on `a^4*b+b^4*c+c^4*a <= 256/3125`):
+    for (p, q) in [(2, 1), (3, 1), (4, 1), (5, 1), (3, 2)] {
+        push_perms(&mut cand_pts, rat(p, 1), rat(q, 1), rat(0, 1));
+        push_perms(&mut cand_pts, rat(p, p + q), rat(q, p + q), rat(0, 1));
+    }
+    // Pair-equal interior rays (e.g. `(3, 1, 1)` on `567_neq_P90`, `(2, 1, 1)`, `(1, 1, 1)`):
+    push_perms(&mut cand_pts, rat(1, 1), rat(1, 1), rat(1, 1));
+    push_perms(&mut cand_pts, rat(2, 1), rat(1, 1), rat(1, 1));
+    push_perms(&mut cand_pts, rat(3, 1), rat(1, 1), rat(1, 1));
+    push_perms(&mut cand_pts, rat(4, 1), rat(1, 1), rat(1, 1));
+    push_perms(&mut cand_pts, rat(2, 1), rat(2, 1), rat(1, 1));
+    push_perms(&mut cand_pts, rat(3, 1), rat(3, 1), rat(1, 1));
     push_perms(&mut cand_pts, rat(2, 1), rat(2, 1), rat(-1, 1));
     push_perms(&mut cand_pts, rat(1, 1), rat(1, 1), rat(-1, 1));
     push_perms(&mut cand_pts, rat(1, 1), rat(1, 1), rat(-2, 1));
@@ -173,10 +185,26 @@ pub(super) fn solve_weighted_sos_dynamic_facial(
         active_pts.push(pt);
     };
 
-    // Include `(c, ..., c)` for common rational `c` (`1, 1/2, 1/3, 2`).
+    // Include `(c, ..., c)` for common rational `c` (`1, 1/2, 1/3, 2`, plus `0` for
+    // inhomogeneous polynomials where `(0, ..., 0)` is a nontrivial zero!).
+    if target.is_homogeneous().is_none() {
+        try_add_pt(vec![BigRational::zero(); nv]);
+    }
     for (num, den) in [(1i64, 1i64), (1, 2), (1, 3), (2, 1)] {
         let r = BigRational::new(BigInt::from(num), BigInt::from(den));
         try_add_pt(vec![r; nv]);
+    }
+    // For 2-variable inhomogeneous problems (e.g., orthant polynomials vanishing at `(0, 0)`
+    // or small integer lattice points), scan `[-2..=2]^2` (25 points, < 0.02 ms).
+    if nv == 2 && target.is_homogeneous().is_none() {
+        for a in -2..=2i64 {
+            for b in -2..=2i64 {
+                try_add_pt(vec![
+                    BigRational::from_integer(BigInt::from(a)),
+                    BigRational::from_integer(BigInt::from(b)),
+                ]);
+            }
+        }
     }
     // For 3-variable problems (e.g., sphere `a^2+b^2+c^2 = 9` with zeros `(-1, 2, 2)`),
     // scan the tiny `[-2..=2]^3` integer lattice (125 points, < 0.1 ms)!

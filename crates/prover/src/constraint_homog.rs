@@ -1356,18 +1356,36 @@ pub fn prove_via_rat_eq_homog(
     config: &ProverConfig,
     limits: PolyLimits,
 ) -> Option<ProofCert> {
-    if !matches!(problem.goal.op, RelOp::Ge | RelOp::Le) {
+    if !matches!(
+        problem.goal.op,
+        RelOp::Ge | RelOp::Gt | RelOp::Le | RelOp::Lt
+    ) {
         return None;
     }
-    if problem.goal.lhs.has_radicals() || problem.goal.rhs.has_radicals() {
+    if problem.goal.lhs.has_transcendental() || problem.goal.rhs.has_transcendental() {
         return None;
     }
-    let dl = homog_degree(&problem.goal.lhs, limits)?;
-    let dr = homog_degree(&problem.goal.rhs, limits)?;
-    if dl == dr {
-        return None;
+    if matches!(problem.goal.op, RelOp::Ge | RelOp::Le)
+        && !problem.goal.lhs.has_radicals()
+        && !problem.goal.rhs.has_radicals()
+        && let Some(dl) = homog_degree(&problem.goal.lhs, limits)
+        && let Some(dr) = homog_degree(&problem.goal.rhs, limits)
+        && dl != dr
+        && let Some(cert) = prove_via_rat_eq_homog_direct(problem, dl, dr, strategy, config, limits)
+    {
+        return Some(cert);
     }
+    prove_via_deg2_odd_square_homog(problem, strategy, config, limits)
+}
 
+fn prove_via_rat_eq_homog_direct(
+    problem: &Problem,
+    dl: i32,
+    dr: i32,
+    strategy: &dyn Strategy,
+    config: &ProverConfig,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
     // Find an equality assumption clearing to `P_high = P_low` with `deg(P_high) > deg(P_low)`.
     let mut found: Option<(usize, Poly, Poly, i32)> = None;
     for (idx, a) in problem.assumptions.iter().enumerate() {
@@ -1428,12 +1446,30 @@ pub fn prove_via_rat_eq_homog(
 
     let mut keep_assums = Vec::new();
     let mut index_map = Vec::new();
+    let mut has_nonstrict_var = false;
     for (idx, a) in problem.assumptions.iter().enumerate() {
         if is_simple_var_sign(a, &problem.variables) {
+            if matches!(a.op, RelOp::Ge | RelOp::Le) {
+                has_nonstrict_var = true;
+            }
             keep_assums.push(a.clone());
             index_map.push(idx);
         }
     }
+    // When variables only have non-strict `>= 0` and `P_high = K > 0`, include `P_high > 0` in
+    // `homog_prob` so denominators like `(8/5)*a^2 + b*c` stay provably positive (`567_neq_P22`)!
+    let extra_ph_pos_idx: Option<usize> =
+        if has_nonstrict_var && p_low.as_constant().is_some_and(|c| c.is_positive()) {
+            let idx = keep_assums.len();
+            keep_assums.push(Relation {
+                lhs: p_high.to_expr(),
+                op: RelOp::Gt,
+                rhs: Expr::int(0),
+            });
+            Some(idx)
+        } else {
+            None
+        };
     let homog_prob = Problem {
         variables: problem.variables.clone(),
         assumptions: keep_assums,
@@ -1502,8 +1538,16 @@ pub fn prove_via_rat_eq_homog(
     lift_case_split_cert(problem, &homog_cert, limits, &|leaf_prob, leaf_cert| {
         let mut builder = CertBuilder::new(limits);
         builder.seed_assumptions(leaf_prob);
-        if !builder.guard_all_denominators(&leaf_prob.goal.lhs)
-            || !builder.guard_all_denominators(&leaf_prob.goal.rhs)
+        let mut guard_budget = 8usize;
+        let mut guard_helper = |ob: &proof::DomainObligation| {
+            crate::sos::prove_domain_obligation(ob, &mut guard_budget, limits)
+        };
+        if !builder.guard_all_denominators_with(leaf_prob, &leaf_prob.goal.lhs, &mut guard_helper)
+            || !builder.guard_all_denominators_with(
+                leaf_prob,
+                &leaf_prob.goal.rhs,
+                &mut guard_helper,
+            )
         {
             return None;
         }
@@ -1537,18 +1581,33 @@ pub fn prove_via_rat_eq_homog(
         }
 
         let mut leaf_index_map = index_map.clone();
+        if extra_ph_pos_idx.is_some() {
+            // Sentinel index `usize::MAX` replaced with `ph_pos` below.
+            leaf_index_map.push(usize::MAX);
+        }
         for extra in problem.assumptions.len()..leaf_prob.assumptions.len() {
             leaf_index_map.push(extra);
         }
-        let remapped = remap_cert_assumptions(leaf_cert, &leaf_index_map);
         let offset = builder.steps.len();
-        for rule in &remapped.steps {
-            builder.push_step(shift_rule(rule, offset));
+        for rule in &leaf_cert.steps {
+            let mapped = match rule {
+                L0Rule::Assume(i) => match leaf_index_map.get(*i).copied() {
+                    Some(usize::MAX) => L0Rule::PolyIdentity {
+                        target: p_high.to_expr(),
+                        base: Some(ph_pos),
+                        ideal_terms: vec![],
+                    },
+                    Some(orig_i) => L0Rule::Assume(orig_i),
+                    None => return None,
+                },
+                other => shift_rule(other, offset),
+            };
+            builder.push_step(mapped);
         }
-        for (g_expr, g_step) in &remapped.denom_guards {
+        for (g_expr, g_step) in &leaf_cert.denom_guards {
             builder.denom_guards.push((g_expr.clone(), g_step + offset));
         }
-        let hom_concl = remapped.conclusion + offset;
+        let hom_concl = leaf_cert.conclusion + offset;
 
         let prod_step = builder.push_step(L0Rule::PolyIdentity {
             target: target_prod.to_expr(),
@@ -1566,6 +1625,434 @@ pub fn prove_via_rat_eq_homog(
         }
         None
     })
+}
+
+/// Pure-L0 Odd-Parity Squaring Homogenization for degree-2 positive equality constraints
+/// `P_high(x) = K` (`K > 0`, e.g. `a*b + b*c + c*a = 1`, `a^2 + b^2 + c^2 = 1`, `a^2 + b^2 + c^2 = 14`).
+/// Handles BOTH:
+/// - Homogeneous odd-degree rational goals (`1/(a+b) + 1/(b+c) + 1/(c+a) >= 5/2`,
+///   `a^5 + b^5/8 + c^5/27 >= 14`, including `Gt`/`Lt` and a constant `sqrt(d)` on one side), AND
+/// - Mixed-odd-degree goals vs constant / `c*sqrt(d)` (`a + b + c - a*b*c <= 8*sqrt(3)/9`,
+///   `a + b + c + 1/(a*b*c) >= 4*sqrt(3)`).
+///
+/// Squares both sides so every term has even degree, homogenizes every degree-`2*k` slice by
+/// `(P_high / K)^(M - k)`, solves the resulting denominator-free homogeneous polynomial, and
+/// links back in pure L0 via `NonNegSquareDiff` (+ `CaseSplit` when smaller side is unsigned).
+fn prove_via_deg2_odd_square_homog(
+    problem: &Problem,
+    _strategy: &dyn Strategy,
+    config: &ProverConfig,
+    limits: PolyLimits,
+) -> Option<ProofCert> {
+    if crate::search::deadline_exceeded() {
+        return None;
+    }
+    let is_strict = matches!(problem.goal.op, RelOp::Gt | RelOp::Lt);
+    let (big_expr, small_expr) = match problem.goal.op {
+        RelOp::Ge | RelOp::Gt => (&problem.goal.lhs, &problem.goal.rhs),
+        RelOp::Le | RelOp::Lt => (&problem.goal.rhs, &problem.goal.lhs),
+        _ => return None,
+    };
+
+    // Find a degree-2 homogeneous positive-constant equality `P_high = K` (`K > 0`).
+    let mut found: Option<(usize, Poly, BigRational, Poly)> = None;
+    for (idx, a) in problem.assumptions.iter().enumerate() {
+        if a.op != RelOp::Eq || a.lhs.has_radicals() || a.rhs.has_radicals() {
+            continue;
+        }
+        let (Ok((nl, dl)), Ok((nr, dr))) = (
+            Poly::rational_from_expr(&a.lhs, limits),
+            Poly::rational_from_expr(&a.rhs, limits),
+        ) else {
+            continue;
+        };
+        if dl != Poly::one() || dr != Poly::one() {
+            continue;
+        }
+        let Ok(eq_poly) = nl.sub(&nr, limits) else {
+            continue;
+        };
+        if nl.is_homogeneous() == Some(2)
+            && let Some(k) = nr.as_constant()
+            && k.is_positive()
+        {
+            found = Some((idx, nl, k, eq_poly));
+            break;
+        }
+        if nr.is_homogeneous() == Some(2)
+            && let Some(k) = nl.as_constant()
+            && k.is_positive()
+        {
+            found = Some((idx, nr, k, eq_poly));
+            break;
+        }
+    }
+    let (assump_idx, p_high, k_const, eq_poly) = found?;
+
+    // Lift at most one constant `sqrt(d)` (e.g. `8*sqrt(3)/9`, `4*sqrt(3)`, `9*sqrt(2)/4`).
+    let mut probe_b = CertBuilder::new(limits);
+    probe_b.seed_assumptions(problem);
+    let mut g_bud = 12usize;
+    let mut g_helper =
+        |ob: &proof::DomainObligation| crate::sos::prove_domain_obligation(ob, &mut g_bud, limits);
+    let (mut lift_b, lifted_lhs, lifted_rhs) =
+        proof::lift_roots_with(problem, limits, false, &mut g_helper)?;
+    if lift_b.radical_lifts.len() > 1
+        || lift_b
+            .radical_lifts
+            .iter()
+            .any(|l| l.degree != 2 || !l.radicand.free_vars().is_empty())
+        || lifted_lhs.has_radicals()
+        || lifted_rhs.has_radicals()
+    {
+        return None;
+    }
+    if !lift_b.guard_all_denominators_with(problem, &lifted_lhs, &mut g_helper)
+        || !lift_b.guard_all_denominators_with(problem, &lifted_rhs, &mut g_helper)
+    {
+        return None;
+    }
+    let (lifted_big, lifted_small) = match problem.goal.op {
+        RelOp::Ge | RelOp::Gt => (&lifted_lhs, &lifted_rhs),
+        RelOp::Le | RelOp::Lt => (&lifted_rhs, &lifted_lhs),
+        _ => return None,
+    };
+    let (nb, db) = Poly::rational_from_expr(lifted_big, limits).ok()?;
+    let (ns, ds) = Poly::rational_from_expr(lifted_small, limits).ok()?;
+    if db.is_zero() || ds.is_zero() {
+        return None;
+    }
+    let big_prod = nb.mul(&ds, limits).ok()?;
+    let small_prod = ns.mul(&db, limits).ok()?;
+
+    // Reduce `(big_prod)^2 - (small_prod)^2` modulo constant radical `r0^2 = c_rad` if present.
+    let mut sq_diff_poly = big_prod
+        .pow(2, limits)
+        .ok()?
+        .sub(&small_prod.pow(2, limits).ok()?, limits)
+        .ok()?;
+    let mut rad_ideal_info: Option<(Poly, usize, Poly)> = None;
+    if let Some(rl) = lift_b.radical_lifts.first().cloned() {
+        let r_val = rl.radicand.eval_rational(&BTreeMap::new()).ok()?;
+        let r_var = rl.var.clone();
+        // Substitute `r_var^2 -> r_val`; bail if any odd power of `r_var` survives!
+        let mut red = Poly::zero();
+        for (m, c) in sq_diff_poly.terms() {
+            let e = m.powers().get(&r_var).copied().unwrap_or(0);
+            if !e.is_multiple_of(2) {
+                return None;
+            }
+            let mut new_m = m.powers().clone();
+            new_m.remove(&r_var);
+            let scale = c * r_val.pow((e / 2) as i32);
+            let mut mp = Poly::one();
+            for (v, &pw) in &new_m {
+                mp = mp.mul(&Poly::var(v).pow(pw, limits).ok()?, limits).ok()?;
+            }
+            red = red.add(&mp.scale(&scale), limits).ok()?;
+        }
+        let r_eq_poly = Poly::var(&r_var)
+            .pow(2, limits)
+            .ok()?
+            .sub(&Poly::constant(r_val), limits)
+            .ok()?;
+        let gap = sq_diff_poly.sub(&red, limits).ok()?;
+        let q_r = exact_poly_div(&gap, &r_eq_poly, limits)?;
+        rad_ideal_info = Some((q_r, 0usize, r_eq_poly));
+        sq_diff_poly = red;
+    }
+
+    // Require every term of `sq_diff_poly` to have EVEN degree (so `P_high / K` homogenizes it!),
+    // and not already homogeneous (otherwise direct SOS/homog already handles it).
+    if sq_diff_poly.is_zero() || sq_diff_poly.is_homogeneous().is_some() {
+        return None;
+    }
+    let mut max_deg = 0u32;
+    for m in sq_diff_poly.terms().keys() {
+        let d = m.degree();
+        if !d.is_multiple_of(2) {
+            return None;
+        }
+        if d > max_deg {
+            max_deg = d;
+        }
+    }
+    if max_deg == 0 || max_deg > 10 {
+        return None;
+    }
+
+    // Homogenize `sq_diff_poly` to homogeneous degree `max_deg`:
+    // `hom_poly = sum_{d=2k} K^k * P_high^{(max_deg - 2k)/2} * slice_{2k}` (equals `K^{max_deg/2} * sq_diff_poly` mod `P_high - K`)!
+    let mut by_deg: BTreeMap<u32, Poly> = BTreeMap::new();
+    for (m, c) in sq_diff_poly.terms() {
+        let d = m.degree();
+        let mut mp = Poly::one();
+        for (v, &pw) in m.powers() {
+            mp = mp.mul(&Poly::var(v).pow(pw, limits).ok()?, limits).ok()?;
+        }
+        let entry = by_deg.entry(d).or_insert_with(Poly::zero);
+        *entry = entry.add(&mp.scale(c), limits).ok()?;
+    }
+    let half_max = max_deg / 2;
+    let mut hom_poly = Poly::zero();
+    for (d, slice) in by_deg {
+        let k_pow = d / 2;
+        let p_pow = half_max - k_pow;
+        let factor = p_high
+            .pow(p_pow, limits)
+            .ok()?
+            .scale(&k_const.pow(k_pow as i32));
+        hom_poly = hom_poly
+            .add(&slice.mul(&factor, limits).ok()?, limits)
+            .ok()?;
+    }
+    if hom_poly.is_zero() || hom_poly.is_homogeneous() != Some(max_deg) {
+        return None;
+    }
+
+    // Check `K^{half_max} * sq_diff_poly - hom_poly` is exactly divisible by `eq_poly`.
+    let k_scale = k_const.pow(half_max as i32);
+    let scaled_sq_diff = sq_diff_poly.scale(&k_scale);
+    let gap_eq = scaled_sq_diff.sub(&hom_poly, limits).ok()?;
+    let h_ideal = exact_poly_div(&gap_eq, &eq_poly, limits)?;
+
+    // Build denominator-free homogeneous problem on the original simple variable-sign assumptions.
+    let mut keep_assums = Vec::new();
+    let mut index_map = Vec::new();
+    for (idx, a) in problem.assumptions.iter().enumerate() {
+        if is_simple_var_sign(a, &problem.variables) {
+            keep_assums.push(a.clone());
+            index_map.push(idx);
+        }
+    }
+    let homog_prob = Problem {
+        variables: problem.variables.clone(),
+        assumptions: keep_assums,
+        goal: Relation {
+            lhs: hom_poly.to_expr(),
+            op: if is_strict { RelOp::Gt } else { RelOp::Ge },
+            rhs: Expr::int(0),
+        },
+    };
+    if find_counterexample(&homog_prob, 256).is_some() {
+        return None;
+    }
+
+    // Solve `homog_prob` quickly (Buffalo Way -> Symmetry SOS -> Sparse Newton SOS -> SOS, <= 1200ms).
+    let homog_cert = {
+        let _hg =
+            crate::search::DeadlineGuard::enter_duration(std::time::Duration::from_millis(1200));
+        crate::buffalo::prove_via_buffalo_way(&homog_prob, false, limits)
+            .or_else(|| crate::sos::prove_via_sparse_newton_sos(&homog_prob, limits))
+            .or_else(|| crate::sparse_sos::prove_via_symmetry_sos(&homog_prob, limits))
+            .or_else(|| {
+                crate::sos::prove_inequality_sos_no_homog(
+                    &homog_prob,
+                    config.max_multiplier_degree,
+                    max_deg.max(config.max_sos_degree),
+                    config.max_sos_vars.max(homog_prob.variables.len()),
+                    limits,
+                )
+            })
+            .or_else(|| crate::buffalo::prove_via_buffalo_way(&homog_prob, true, limits))
+    }?;
+    if !homog_cert.radical_lifts.is_empty() || homog_cert.homogenization.is_some() {
+        return None;
+    }
+
+    // Register lifted constant radical `r0 >= 0` in `lift_b` before checking sign of `big_prod`/`small_prod`.
+    if let Some(rl) = lift_b.radical_lifts.first().cloned() {
+        let r_nn = lift_b.push_step(L0Rule::RadicalNonNeg(0));
+        lift_b.nonneg_steps.insert(Poly::var(&rl.var), r_nn);
+    }
+    // Determine whether `small_prod >= 0` is directly provable or needs a `CaseSplit` on `small_prod`.
+    let big_nn_ok = lift_b.prove_nonneg(&big_prod.to_expr()).is_some();
+    if !big_nn_ok {
+        return None;
+    }
+    let small_nn_direct = lift_b.prove_nonneg(&small_prod.to_expr()).is_some();
+    let orig_target_poly = big_prod.sub(&small_prod, limits).ok()?;
+    let need_case_split = !small_nn_direct && !is_strict;
+    if !small_nn_direct && is_strict {
+        return None;
+    }
+
+    // Helper to replay a single leaf (`leaf_prob` has `small_prod >= 0` either directly or as split assumption).
+    let build_nonneg_leaf = |leaf_prob: &Problem,
+                             leaf_cert: &ProofCert,
+                             split_small_idx: Option<usize>|
+     -> Option<ProofCert> {
+        let mut g_b = 12usize;
+        let mut gh = |ob: &proof::DomainObligation| {
+            crate::sos::prove_domain_obligation(ob, &mut g_b, limits)
+        };
+        let (mut b, l_lhs, l_rhs) = proof::lift_roots_with(leaf_prob, limits, false, &mut gh)?;
+        if !b.guard_all_denominators_with(leaf_prob, &l_lhs, &mut gh)
+            || !b.guard_all_denominators_with(leaf_prob, &l_rhs, &mut gh)
+        {
+            return None;
+        }
+        let eq_step = b.push_step(L0Rule::Assume(assump_idx));
+        let rad_eq_step = if let Some(rl) = b.radical_lifts.first().cloned() {
+            let r_nn = b.push_step(L0Rule::RadicalNonNeg(0));
+            b.nonneg_steps.insert(Poly::var(&rl.var), r_nn);
+            Some(b.push_step(L0Rule::RadicalEq(0)))
+        } else {
+            None
+        };
+        let big_nn = b.prove_nonneg(&big_prod.to_expr())?;
+        let small_nn = if let Some(sidx) = split_small_idx {
+            b.push_step(L0Rule::Assume(sidx))
+        } else {
+            b.prove_nonneg(&small_prod.to_expr())?
+        };
+        let mut leaf_index_map = index_map.clone();
+        let base_assump_len = if split_small_idx.is_some() {
+            problem.assumptions.len() + 1
+        } else {
+            problem.assumptions.len()
+        };
+        for extra in base_assump_len..leaf_prob.assumptions.len() {
+            leaf_index_map.push(extra);
+        }
+        let remapped = remap_cert_assumptions(leaf_cert, &leaf_index_map);
+        let offset = b.steps.len();
+        for rule in &remapped.steps {
+            b.push_step(shift_rule(rule, offset));
+        }
+        for (g_e, g_s) in &remapped.denom_guards {
+            b.denom_guards.push((g_e.clone(), g_s + offset));
+        }
+        let hom_concl = remapped.conclusion + offset;
+        let scaled_step = b.push_step(L0Rule::PolyIdentity {
+            target: scaled_sq_diff.to_expr(),
+            base: Some(hom_concl),
+            ideal_terms: vec![(h_ideal.to_expr(), eq_step)],
+        });
+        let k_pos = b.push_step(L0Rule::ConstPos(k_scale.clone()));
+        let sq_red_step = b.push_step(L0Rule::DivPosFactor {
+            product_step: scaled_step,
+            pos_factor_step: k_pos,
+            quotient: sq_diff_poly.to_expr(),
+        });
+        let full_sq_diff = big_prod
+            .pow(2, limits)
+            .ok()?
+            .sub(&small_prod.pow(2, limits).ok()?, limits)
+            .ok()?;
+        let sq_diff_step = if let (Some((q_r, _, _)), Some(re_s)) = (&rad_ideal_info, rad_eq_step) {
+            b.push_step(L0Rule::PolyIdentity {
+                target: full_sq_diff.to_expr(),
+                base: Some(sq_red_step),
+                ideal_terms: vec![(q_r.to_expr(), re_s)],
+            })
+        } else {
+            sq_red_step
+        };
+        let diff_step = b.push_step(L0Rule::NonNegSquareDiff {
+            lhs_nonneg: big_nn,
+            rhs_nonneg: small_nn,
+            sq_diff: sq_diff_step,
+        });
+        let concl = b.push_step(L0Rule::PolyIdentity {
+            target: orig_target_poly.to_expr(),
+            base: Some(diff_step),
+            ideal_terms: vec![],
+        });
+        let cert = b.finish(concl);
+        if verify_proof(leaf_prob, &cert, limits).is_ok() {
+            return Some(cert);
+        }
+        None
+    };
+
+    if !need_case_split {
+        return lift_case_split_cert(problem, &homog_cert, limits, &|leaf_prob, leaf_cert| {
+            build_nonneg_leaf(leaf_prob, leaf_cert, None)
+        });
+    }
+
+    // `CaseSplit` on `small_prod` (must be radical-free so split_expr is valid on `problem`).
+    if small_expr.has_radicals()
+        || big_expr.has_radicals()
+            && !lift_b
+                .radical_lifts
+                .iter()
+                .all(|l| l.radicand.free_vars().is_empty())
+    {
+        // Check `small_prod` uses only original variables.
+        if !small_prod
+            .to_expr()
+            .free_vars()
+            .iter()
+            .all(|v| problem.variables.contains(v))
+        {
+            return None;
+        }
+    }
+    let split_e = small_prod.to_expr();
+    let split_idx = problem.assumptions.len();
+    let mut pos_prob = problem.clone();
+    pos_prob.assumptions.push(Relation {
+        lhs: split_e.clone(),
+        op: RelOp::Ge,
+        rhs: Expr::int(0),
+    });
+    let pos_branch =
+        lift_case_split_cert(&pos_prob, &homog_cert, limits, &|leaf_prob, leaf_cert| {
+            build_nonneg_leaf(leaf_prob, leaf_cert, Some(split_idx))
+        })?;
+
+    let mut neg_prob = problem.clone();
+    neg_prob.assumptions.push(Relation {
+        lhs: Expr::mk_neg(split_e.clone()),
+        op: RelOp::Ge,
+        rhs: Expr::int(0),
+    });
+    let neg_branch = {
+        let mut g_b = 12usize;
+        let mut gh = |ob: &proof::DomainObligation| {
+            crate::sos::prove_domain_obligation(ob, &mut g_b, limits)
+        };
+        let (mut bn, l_lhs, l_rhs) = proof::lift_roots_with(&neg_prob, limits, false, &mut gh)?;
+        if !bn.guard_all_denominators_with(&neg_prob, &l_lhs, &mut gh)
+            || !bn.guard_all_denominators_with(&neg_prob, &l_rhs, &mut gh)
+        {
+            return None;
+        }
+        if let Some(rl) = bn.radical_lifts.first().cloned() {
+            let r_nn = bn.push_step(L0Rule::RadicalNonNeg(0));
+            bn.nonneg_steps.insert(Poly::var(&rl.var), r_nn);
+        }
+        let big_nn = bn.prove_nonneg(&big_prod.to_expr())?;
+        let neg_small = bn.push_step(L0Rule::Assume(split_idx));
+        let sum_nn = bn.push_step(L0Rule::AddNonNeg(big_nn, neg_small));
+        let concl = bn.push_step(L0Rule::PolyIdentity {
+            target: orig_target_poly.to_expr(),
+            base: Some(sum_nn),
+            ideal_terms: vec![],
+        });
+        let cert = bn.finish(concl);
+        verify_proof(&neg_prob, &cert, limits).ok()?;
+        cert
+    };
+
+    let full = ProofCert {
+        radical_lifts: vec![],
+        homogenization: None,
+        case_split: Some(Box::new(verify::CaseSplitCert {
+            split_expr: split_e,
+            nonneg_branch: Box::new(pos_branch),
+            nonpos_branch: Box::new(neg_branch),
+        })),
+        steps: vec![],
+        denom_guards: vec![],
+        conclusion: 0,
+    };
+    if verify_proof(problem, &full, limits).is_ok() {
+        return Some(full);
+    }
+    None
 }
 
 /// Check if a certificate tree contains any `Homogenization` or `RadicalLift` in any leaf.

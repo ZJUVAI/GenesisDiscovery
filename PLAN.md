@@ -352,18 +352,22 @@ Detailed logs are archived in [docs/HISTORY.md](docs/HISTORY.md).
   - Audited all `80` families against `9` full-text arXiv sources + live OEIS queries: `0` new `L2-Confirmed` (`67` `Known-Equivalent` + `13` `Known`, `5` cumulative inherited), identifying that reducible 2x2/3x3 trajectories, $k$-contractions, and classical Lambert/Gauss equivalence transforms are saturated in literature.
   - Audited by GPT 6.3 Astra strict read-only review (`0 High, 3 Medium, 4 Low`: M1–M3 and L1–L4 resolved and verified; `531` workspace release tests passing, `0` failed).
 
-### Phase II (Stage 11) — Irreducible Track B Discovery & Prover Core Wave 2 (Next)
-- **Stage 11 (Next)**:
-  - **Track A (Prover Core Wave 2)**: Diagnose the remaining `938` `unknown` items on the frozen 5,000-item benchmark and implement general pure-symbolic prover upgrades (cyclic radical elimination, homogenized parametric shifts, automated piecewise convexity/monotonicity, stronger symmetry-reduced SOS) to reach **≥ 3,820 proved (≥ 76.4%)** with 0 false proofs.
-  - **Track B (Irreducible Families)**: Target genuinely non-classical, non-reducible families (irreducible 3x3 CMFs / 3-term recurrences, non-contraction coboundaries, non-terminating WZ/PSLQs) and sharp $K \ge 4$ Track A theorems to advance toward **≥ 15 cumulative independent L2 results**.
+### Stage 11 — Prover Core Wave 2 & Irreducible Track B L2 Discovery (Done)
+**Deliverables.**
+- **Prover Core Upgrade Wave 2 ([PROVER_STAGE11_WAVE2.md](docs/PROVER_STAGE11_WAVE2.md))**:
+  - Upgraded `crates/prover/` (`subst.rs`, `bound_rel.rs`, `bound_rel/high_arity.rs`, `rad_env.rs`, `sos/`, `sparse_sos.rs`, `constraint_homog.rs`, `search.rs`, `search/theories.rs`) with `prod = k^n` symmetry/Newton SOS routing, compact weighted `(3/2, 3)` radical Hölder, 1/2-radical squaring, Ravi triangle substitution, cube-root lifting, Artin multipliers, odd-exponent orthant `CaseSplit`, pure-L0 Aczél, Maclaurin (`n <= 6, k <= 4`), algebraic equality solver, and Suite 2 `bound`/`relation` Nelder–Mead + tightest-first routing.
+  - Full 5,000-item pure-symbolic benchmark (`--threads 32 --timeout 15`, **`4,235/4,235` (`100%`) offline replay**, **0 false proofs**): **`3,858` proved (`77.16%`, `+173` net over Wave 1 / `+338` over Stage 9)**, `377` disproved (`7.54%`), **`4,235` solved (`84.70%`)**, `765` unknown (`15.30%`), `time_budget_exceeded` reduced `79 -> 13`.
+- **Track B Stage 11 Irreducible Discovery ([track_b_stage11.rs](crates/discover/src/bin/track_b_stage11.rs), [TRACK_B_STAGE11_DISCOVERIES.md](docs/TRACK_B_STAGE11_DISCOVERIES.md), `95.35 s`)**:
+  - **`14` `EvidenceLevel::Proved` headline independent families** (`5` Lane 11B asymmetric 2D deformed & shift-deformed WZ transcendental series over `R[s,t]/(s^5,t^4)` and `R[s]/(s^5)` orders `1..=4` + `9` Lane 11C higher-order `p in {6, 7}` & non-unit `C(P*n, Q*n)` L0 polynomial Beta-differential core families), plus `6` Lane 11A `Proved` degree-2 cleared `MatrixGauge` PCFs filtered out by the exact `Q(p)` `L_new == L_old` asymptotic rate gate.
+  - Programmatic structural classical-reduction rejectors (`9/9` self-tests, `18` logged rejections, zero `f64` acceptance) and **`204/204` negative mutations rejected (`100%`, `0` accepted)**.
+- **L2 Audit & Astra Review ([STAGE11_L2_AUDIT.md](docs/STAGE11_L2_AUDIT.md))**:
+  - Audited against `17` full-text arXiv e-prints + `61` live OEIS JSON API queries: `14` new `L2-Confirmed` (corpus-qualified pending paywalled/unreachable Chu–Zhang 2014, Wang–Li–Xu 2022, Li–Chu 2025/2026), bringing cumulative `L2-Confirmed` to **`19`** (`3` unqualified + `16` corpus-qualified; `6` conservative collapsed method-families).
+  - Audited by GPT 6.3 Astra strict read-only review (`NO_HIGH_OR_MEDIUM_FINDINGS` for Prover Core Wave 2; all `9` Track B / doc findings `H1–H2`, `M1–M4`, `L1–L3` resolved and verified; `544` workspace release tests passing, `0` failed, zero C deps in `verify`, zero `benchmarks/` leaks in `discover`).
 
-### Phase III (Stages 12–13) — Autonomous Pure-Symbolic Loop & Final Acceptance (Planned)
-- **Stage 12 (Planned)**:
-  - **Track B (70%)**: Integrate PSLQ/LLL → symbolic identification → CMF/WZ/hypergeometric
-    pure-Rust proof → `TrackBRegistry` deduplication → L1/L2 audit into a unified autonomous
-    pure-symbolic discovery pipeline; reach **≥ 25 cumulative independent L2 results**.
-  - **Track A (30%)**: Discover L2-verified non-reducible sharp theorems and export new
-    parametric lemma families.
+### Phase III (Stages 12–13) — Autonomous Pure-Symbolic Loop & Final Acceptance (Next)
+- **Stage 12 (Next)**:
+  - **Track A (Prover Core Wave 3)**: Push from **`3,858 / 5,000`** to **`>= 4,000 / 5,000` proved (`>= 80.0%`, `+142` net)** with `0%` false proofs and `100%` offline replay by targeting the remaining `765` unknowns (`Suite 2` `409`, `Suite 6` `222`, `Suite 4` `72`, `Suite 5` `57`).
+  - **Track B (70%)**: Add **>= 6** genuinely new `L2-Confirmed` `EvidenceLevel::Proved` families (target **`>= 25` cumulative `L2-Confirmed`**) via irreducible higher-order/multi-shift/WZ/CMF mechanisms.
 - **Stage 13 (Planned)**:
   - **Full Acceptance Audit**: Merge all pure-symbolic prover upgrades and leak-free `LemmaBank`
     families, run the full frozen 5,000-item benchmark and offline `verify` replay to reach

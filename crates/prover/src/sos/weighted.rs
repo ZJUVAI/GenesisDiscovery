@@ -93,7 +93,16 @@ pub(crate) fn solve_weighted_sos(
             }
         })
         .or_else(|| {
-            if (1..=4).contains(&vars.len()) && sos_deg <= 8 {
+            let facial_cap = if vars.len() <= 2 {
+                10
+            } else if vars.len() == 3 && norm_target.is_homogeneous().is_some() {
+                12
+            } else if vars.len() == 4 && norm_target.is_homogeneous().is_some() {
+                10
+            } else {
+                8
+            };
+            if (1..=4).contains(&vars.len()) && sos_deg <= facial_cap {
                 solve_weighted_sos_dynamic_facial(
                     &norm_target,
                     sos_deg,
@@ -162,7 +171,16 @@ pub(crate) fn solve_weighted_sos(
     // Pure fallback 2 (0% regression risk, 0ms cost on already-solved items):
     // Dynamically discover exact rational zeros (including asymmetric zeros like `(2, 4, 8)`,
     // `(4/5, 1/5, 0)`, `(1/6, 1/6, 2/3)`, `(1, 1, 1)`) and run exact rational Facial Reduction!
-    if (1..=4).contains(&vars.len()) && sos_deg <= 8 {
+    let facial_cap = if vars.len() <= 2 {
+        10
+    } else if vars.len() == 3 && target.is_homogeneous().is_some() {
+        12
+    } else if vars.len() == 4 && target.is_homogeneous().is_some() {
+        10
+    } else {
+        8
+    };
+    if (1..=4).contains(&vars.len()) && sos_deg <= facial_cap {
         return solve_weighted_sos_dynamic_facial(
             target,
             sos_deg,
@@ -251,9 +269,9 @@ fn solve_weighted_sos_unscaled(
     }
 
     // Multi-point Exact Rational Facial Reduction at boundary/pair-symmetric zeros
-    // (e.g., `(1,1,0)` on `x^2+y^2+z^2=2`, `(2,2,-1)` on `a^2+b^2+c^2=9`, `(1/2,1/2,0)` on `x+y+z=1`).
+    // (e.g., `(1,1,0)` on `x^2+y^2+z^2=2`, `(2,2,-1)` on `a^2+b^2+c^2=9`, `(3,1,1)` on `567_neq_P90`).
     if vars.len() == 3
-        && sos_deg <= 6
+        && sos_deg <= 8
         && let Some(res) = solve_weighted_sos_multipoint_facial(
             target,
             sos_deg,

@@ -688,6 +688,173 @@ fn numerical_opt_bound_with_min(problem: &Problem, is_ge: bool, min_pos: f64) ->
             }
         });
     }
+
+    // Nelder-Mead projected simplex polish (f64 search only!) starting from the best coordinate-descent
+    // solution to resolve curved-ridge and asymmetric optima to ~1e-11 before algebraic snapping.
+    if (2..=5).contains(&n) && best.is_some() {
+        // Re-collect top 3 distinct feasible starts from a quick seeded pass (incl. simplex edge points).
+        let mut nm_seeds: Vec<(f64, Vec<f64>)> = Vec::new();
+        let mut extra_pts: Vec<Vec<f64>> = Vec::new();
+        if is_pos || is_nonneg {
+            if n == 3 {
+                extra_pts.push(vec![0.8, 0.2, min_pos.max(1e-5)]);
+                extra_pts.push(vec![0.5, 0.5, min_pos.max(1e-5)]);
+                extra_pts.push(vec![0.2, 0.8, min_pos.max(1e-5)]);
+                extra_pts.push(vec![0.95, 0.05, min_pos.max(1e-5)]);
+            } else if n == 2 {
+                extra_pts.push(vec![0.95, 0.05]);
+                extra_pts.push(vec![0.05, 0.95]);
+                extra_pts.push(vec![0.75, 0.25]);
+            }
+        }
+        for mut pt in extra_pts {
+            if project(&mut pt)
+                && let Some(v) = eval_pt(&pt)
+                && v.is_finite()
+            {
+                nm_seeds.push((v, pt));
+            }
+        }
+        for _ in 0..24 {
+            let mut pt: Vec<f64> = (0..n)
+                .map(|i| {
+                    let u = rng.next_f64();
+                    if let (Some(lo), Some(hi)) = (lower_bounds[i], upper_bounds[i]) {
+                        lo + (hi - lo) * u
+                    } else if is_pos || is_nonneg {
+                        10.0_f64.powf(u * 2.4 - 1.2)
+                    } else {
+                        (u - 0.5) * 6.0
+                    }
+                })
+                .collect();
+            if project(&mut pt)
+                && let Some(v) = eval_pt(&pt)
+                && v.is_finite()
+            {
+                nm_seeds.push((v, pt));
+            }
+        }
+        if is_ge {
+            nm_seeds.sort_by(|a, b| a.0.total_cmp(&b.0));
+        } else {
+            nm_seeds.sort_by(|a, b| b.0.total_cmp(&a.0));
+        }
+        nm_seeds.truncate(3);
+
+        for (init_v, init_x) in nm_seeds {
+            // Build `n + 1` simplex vertices around `init_x`.
+            let mut simplex: Vec<(f64, Vec<f64>)> = Vec::with_capacity(n + 1);
+            simplex.push((init_v, init_x.clone()));
+            for d in 0..n {
+                let mut vx = init_x.clone();
+                let delta = 0.08 * (1.0 + vx[d].abs());
+                vx[d] += delta;
+                if !project(&mut vx) || eval_pt(&vx).is_none() {
+                    vx = init_x.clone();
+                    vx[d] -= delta;
+                    if !project(&mut vx) {
+                        continue;
+                    }
+                }
+                if let Some(vv) = eval_pt(&vx)
+                    && vv.is_finite()
+                {
+                    simplex.push((vv, vx));
+                }
+            }
+            if simplex.len() < 3 {
+                continue;
+            }
+            let obj = |v: f64| if is_ge { v } else { -v };
+            for _iter in 0..60 {
+                simplex.sort_by(|a, b| obj(a.0).total_cmp(&obj(b.0)));
+                let m = simplex.len();
+                let f_best = obj(simplex[0].0);
+                let f_worst = obj(simplex[m - 1].0);
+                if (f_worst - f_best).abs() < 1e-12 {
+                    break;
+                }
+                // Centroid of all vertices except the worst.
+                let mut centroid = vec![0.0f64; n];
+                for (_, vx) in &simplex[..m - 1] {
+                    for d in 0..n {
+                        centroid[d] += vx[d];
+                    }
+                }
+                let inv_cnt = 1.0 / ((m - 1) as f64);
+                for c in &mut centroid {
+                    *c *= inv_cnt;
+                }
+                let worst_x = simplex[m - 1].1.clone();
+                // Reflection `xr = centroid + (centroid - worst_x)`.
+                let mut xr: Vec<f64> = (0..n).map(|d| 2.0 * centroid[d] - worst_x[d]).collect();
+                let mut replaced = false;
+                if project(&mut xr)
+                    && let Some(vr) = eval_pt(&xr)
+                    && vr.is_finite()
+                {
+                    let fr = obj(vr);
+                    if fr < f_best {
+                        // Expansion `xe = centroid + 2 * (xr - centroid)`.
+                        let mut xe: Vec<f64> = (0..n)
+                            .map(|d| centroid[d] + 2.0 * (xr[d] - centroid[d]))
+                            .collect();
+                        if project(&mut xe)
+                            && let Some(ve) = eval_pt(&xe)
+                            && ve.is_finite()
+                            && obj(ve) < fr
+                        {
+                            simplex[m - 1] = (ve, xe);
+                        } else {
+                            simplex[m - 1] = (vr, xr);
+                        }
+                        replaced = true;
+                    } else if fr < obj(simplex[m - 2].0) {
+                        simplex[m - 1] = (vr, xr);
+                        replaced = true;
+                    }
+                }
+                if !replaced {
+                    // Contraction `xc = 0.5 * (centroid + worst_x)`.
+                    let mut xc: Vec<f64> =
+                        (0..n).map(|d| 0.5 * (centroid[d] + worst_x[d])).collect();
+                    if project(&mut xc)
+                        && let Some(vc) = eval_pt(&xc)
+                        && vc.is_finite()
+                        && obj(vc) < f_worst
+                    {
+                        simplex[m - 1] = (vc, xc);
+                    } else {
+                        // Shrink toward best vertex.
+                        let best_x = simplex[0].1.clone();
+                        for item in simplex.iter_mut().skip(1) {
+                            let mut xs: Vec<f64> =
+                                (0..n).map(|d| 0.5 * (best_x[d] + item.1[d])).collect();
+                            if project(&mut xs)
+                                && let Some(vs) = eval_pt(&xs)
+                                && vs.is_finite()
+                            {
+                                *item = (vs, xs);
+                            }
+                        }
+                    }
+                }
+            }
+            simplex.sort_by(|a, b| obj(a.0).total_cmp(&obj(b.0)));
+            let nm_v = simplex[0].0;
+            best = Some(match best {
+                None => nm_v,
+                Some(b) => {
+                    if is_ge {
+                        b.min(nm_v)
+                    } else {
+                        b.max(nm_v)
+                    }
+                }
+            });
+        }
+    }
     best
 }
 
@@ -749,7 +916,7 @@ fn snap_algebraic_constants(v: f64) -> Vec<Expr> {
     let v2 = v * v;
     if v2 > 1e-8
         && v2 < 1e6
-        && let Some(snapped) = snap_rational(v2, 64)
+        && let Some(snapped) = snap_rational(v2, 128)
         && let Some(sf) = snapped.to_f64()
         && (sf - v2).abs() < 1e-5 * (1.0 + v2)
         && let (Some(num), Some(den)) = (snapped.numer().to_i64(), snapped.denom().to_i64())
@@ -758,7 +925,7 @@ fn snap_algebraic_constants(v: f64) -> Vec<Expr> {
         && let Some(prod) = num.checked_mul(den)
     {
         let (s, d) = square_free_decomp(prod);
-        if d > 1 && d <= 200 {
+        if d > 1 && d <= 300 {
             let signed_s = if v < 0.0 { -s } else { s };
             let coeff = BigRational::new(BigInt::from(signed_s), BigInt::from(den));
             out.push(build_sqrt_multiple(coeff, d));
@@ -821,14 +988,14 @@ fn snap_algebraic_constants(v: f64) -> Vec<Expr> {
         }
     }
 
-    // 4. Pure cube root `(p/q)^(1/3)` via `v^3` (check BEFORE broad `r0 + r1*sqrt(d)` so exact
-    // cube roots like `3 * 2^(1/3) = 54^(1/3)` are never mis-snapped to a quadratic irrational!).
-    if out.is_empty() && v > 1e-3 {
+    // 4. Pure cube root `(p/q)^(1/3)` via `v^3` (tight 1e-7 tol so quadratic irrationals like
+    // `(9 - 3*sqrt(3))/2` never falsely match a nearby cube root!).
+    if v > 1e-3 {
         let v3 = v * v * v;
-        if v3 < 1e5
-            && let Some(snapped) = snap_rational(v3, 32)
+        if v3 < 1e6
+            && let Some(snapped) = snap_rational(v3, 128)
             && let Some(sf) = snapped.to_f64()
-            && (sf - v3).abs() < 1e-5 * (1.0 + v3)
+            && (sf - v3).abs() < 1e-7 * (1.0 + v3)
             && snapped.is_positive()
         {
             out.push(Expr::mk_pow(
@@ -838,21 +1005,23 @@ fn snap_algebraic_constants(v: f64) -> Vec<Expr> {
         }
     }
 
-    // 4b. Direct linear quadratic-irrational recognizer `r0 + r1 * sqrt(d)` for small square-free
-    // `d` and small rational `r0, r1` (handles constants like `1 + 3*sqrt(3)/4` whose minimal
-    // polynomial `16*v^2 - 32*v - 11 = 0` exceeds the small-`a` loop above).
-    if out.is_empty() {
+    // 4b. Direct linear quadratic-irrational recognizer `r0 + r1 * sqrt(d)` for wider square-free
+    // `d` and rational `r0, r1` (handles constants like `1 + 3*sqrt(3)/4`, `(9 - 3*sqrt(3))/2`,
+    // `(9*sqrt(2))/4`, etc.). Always check so a bogus `v^2`/`v^3` snap never shadows an exact match.
+    {
         let mut best_lin: Option<(i64, Expr)> = None;
-        for d in [2i64, 3, 5, 6, 7, 10, 11, 13, 14, 15] {
+        for d in [
+            2i64, 3, 5, 6, 7, 10, 11, 13, 14, 15, 17, 19, 21, 22, 23, 26, 29, 30,
+        ] {
             let sd = (d as f64).sqrt();
-            for q in [1i64, 2, 3, 4, 6] {
-                for num in -12..=12i64 {
+            for q in [1i64, 2, 3, 4, 6, 8, 9, 12, 16] {
+                for num in -16..=16i64 {
                     if num == 0 {
                         continue;
                     }
                     let r1_f = (num as f64) / (q as f64);
                     let rem = v - r1_f * sd;
-                    if let Some(r0) = snap_rational(rem, 8)
+                    if let Some(r0) = snap_rational(rem, 16)
                         && let Some(r0_f) = r0.to_f64()
                         && (r0_f + r1_f * sd - v).abs() < 1e-7 * (1.0 + v.abs())
                     {
@@ -879,11 +1048,12 @@ fn snap_algebraic_constants(v: f64) -> Vec<Expr> {
         }
     }
 
-    // 5. Fallback high-denominator rational (e.g., `1/2401`, `256/3125`) only when no radical matched!
+    // 5. Fallback high-denominator rational (e.g., `1/2401`, `256/3125`) with tight 1e-8 check
+    //    only when no simpler algebraic constant matched (so `1405/4443` never shadows `1/sqrt(10)`!).
     if out.is_empty()
         && let Some(snapped) = snap_rational(v, 5000)
         && let Some(sf) = snapped.to_f64()
-        && (sf - v).abs() < 1e-9 * (1.0 + v.abs())
+        && (sf - v).abs() < 1e-8 * (1.0 + v.abs())
     {
         out.push(Expr::Num(snapped));
     }
@@ -1087,15 +1257,40 @@ pub fn solve_bound(
         }
     }
 
-    // Sort so tightest constant (smallest for `>=`, largest for `<=`) is tried first, cap to top 4!
+    // Filter out candidates immediately refuted by exact counterexamples (< 0.2 ms each),
+    // then sort TIGHTEST FIRST (largest lower bound for `>=`, smallest upper bound for `<=`)
+    // so we never prove a loose trivial bound like `>= 0` when a sharper bound `>= 27` holds!
+    candidates.retain(|(cand_expr, _, _)| {
+        let mut sub = BTreeMap::new();
+        sub.insert("C".to_string(), cand_expr.clone());
+        let inst = Problem {
+            variables: problem.variables.clone(),
+            assumptions: problem.assumptions.clone(),
+            goal: Relation {
+                lhs: problem.goal.lhs.substitute(&sub),
+                op: problem.goal.op,
+                rhs: problem.goal.rhs.substitute(&sub),
+            },
+        };
+        find_counterexample(&inst, 256).is_none()
+    });
     if is_ge {
-        candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
-    } else {
         candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+    } else {
+        candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
     }
-    candidates.truncate(4);
+    candidates.truncate(5);
 
-    for (cand_expr, cf, witness) in candidates {
+    let num_cands = candidates.len().max(1);
+    let total_ms = if config.timeout > 0 {
+        config.timeout.saturating_mul(1000)
+    } else {
+        60_000
+    };
+    for (cand_idx, (cand_expr, cf, witness)) in candidates.into_iter().enumerate() {
+        if crate::search::deadline_exceeded() {
+            break;
+        }
         // Guard against proving a loose bound when numerical optimizer found a strictly tighter value!
         // Never discard a witness-backed candidate (since a verified feasible witness proves the true
         // optimum is at least as extreme as `cf`).
@@ -1132,7 +1327,20 @@ pub fn solve_bound(
                 rhs: problem.goal.rhs.substitute(&sub),
             },
         };
-        if let Some(cert) = checked_proof(strategy, &inst_problem, config) {
+        let cand_budget_ms = if num_cands == 1 {
+            total_ms
+        } else if cand_idx == 0 {
+            (total_ms * 55 / 100).max(3000)
+        } else {
+            (total_ms / (num_cands as u64)).max(2000)
+        };
+        let cert_opt = {
+            let _cg = crate::search::DeadlineGuard::enter_duration(
+                std::time::Duration::from_millis(cand_budget_ms),
+            );
+            checked_proof(strategy, &inst_problem, config)
+        };
+        if let Some(cert) = cert_opt {
             let verified_witness = witness
                 .filter(|pt| {
                     is_exact_equality_witness(problem, &cand_expr, pt)
@@ -1394,30 +1602,58 @@ pub fn solve_relation(
         };
     }
 
+    let total_ms = if config.timeout > 0 {
+        config.timeout.saturating_mul(1000)
+    } else {
+        60_000
+    };
     // 1. Test equality `=` only if numerical probe did not witness a nonzero gap.
     let maybe_eq = match (min_diff, max_diff) {
         (Some(mn), Some(mx)) => mn.abs() < 1e-4 && mx.abs() < 1e-4,
         _ => true,
     };
-    if maybe_eq && let Some(cert) = checked_proof(strategy, &make_prob(RelOp::Eq), config) {
-        return RelationOutcome {
-            relation: Some("=".to_string()),
-            evidence: EvidenceLevel::Proved,
-            proofs: vec![cert],
-            counterexamples: vec![],
-            reason: None,
+    if maybe_eq {
+        let eq_cert = {
+            let _eg = crate::search::DeadlineGuard::enter_duration(
+                std::time::Duration::from_millis((total_ms / 4).clamp(1500, 3000)),
+            );
+            checked_proof(strategy, &make_prob(RelOp::Eq), config)
         };
+        if let Some(cert) = eq_cert {
+            return RelationOutcome {
+                relation: Some("=".to_string()),
+                evidence: EvidenceLevel::Proved,
+                proofs: vec![cert],
+                counterexamples: vec![],
+                reason: None,
+            };
+        }
     }
 
     // Decide whether to test `Le` or `Ge` first based on numerical orientation.
+    // NEVER rule out a direction purely from approximate `f64` optimization (which can violate
+    // non-linear constraints); only skip a direction if an EXACT counterexample refutes it!
     let prefer_le_first = match (min_diff, max_diff) {
         (Some(mn), Some(mx)) => mn < -1e-5 && mx <= 1e-4,
         (Some(mn), None) => mn < -1e-5,
         _ => false,
     };
+    let ge_ruled_out = find_counterexample(&ge_prob, 256).is_some();
+    let le_ruled_out = find_counterexample(&le_prob, 256).is_some();
+    let primary_ms = (total_ms * 75 / 100).max(5000);
+    let strict_ms = (total_ms * 40 / 100).max(3000);
+    let secondary_ms = (total_ms * 50 / 100).max(3000);
 
-    let try_ge = || -> Option<RelationOutcome> {
-        let ge_cert = checked_proof(strategy, &ge_prob, config)?;
+    let try_ge = |budget_ms: u64| -> Option<RelationOutcome> {
+        if crate::search::deadline_exceeded() {
+            return None;
+        }
+        let ge_cert = {
+            let _g = crate::search::DeadlineGuard::enter_duration(
+                std::time::Duration::from_millis(budget_ms),
+            );
+            checked_proof(strategy, &ge_prob, config)?
+        };
         let gt_prob = make_prob(RelOp::Gt);
         if let Some(gt_cert) =
             crate::rad_lower::prove_strict_2var_sqrt_amgm(&gt_prob, expr::PolyLimits::default())
@@ -1431,17 +1667,22 @@ pub fn solve_relation(
                 reason: None,
             });
         }
-        if !has_near_equality_point(&gt_prob)
-            && find_counterexample(&gt_prob, 256).is_none()
-            && let Some(gt_cert) = checked_proof(strategy, &gt_prob, config)
-        {
-            return Some(RelationOutcome {
-                relation: Some(">".to_string()),
-                evidence: EvidenceLevel::Proved,
-                proofs: vec![gt_cert],
-                counterexamples: vec![],
-                reason: None,
-            });
+        if !has_near_equality_point(&gt_prob) && find_counterexample(&gt_prob, 256).is_none() {
+            let gt_opt = {
+                let _sg = crate::search::DeadlineGuard::enter_duration(
+                    std::time::Duration::from_millis(strict_ms),
+                );
+                checked_proof(strategy, &gt_prob, config)
+            };
+            if let Some(gt_cert) = gt_opt {
+                return Some(RelationOutcome {
+                    relation: Some(">".to_string()),
+                    evidence: EvidenceLevel::Proved,
+                    proofs: vec![gt_cert],
+                    counterexamples: vec![],
+                    reason: None,
+                });
+            }
         }
         Some(RelationOutcome {
             relation: Some(">=".to_string()),
@@ -1452,8 +1693,16 @@ pub fn solve_relation(
         })
     };
 
-    let try_le = || -> Option<RelationOutcome> {
-        let le_cert = checked_proof(strategy, &le_prob, config)?;
+    let try_le = |budget_ms: u64| -> Option<RelationOutcome> {
+        if crate::search::deadline_exceeded() {
+            return None;
+        }
+        let le_cert = {
+            let _g = crate::search::DeadlineGuard::enter_duration(
+                std::time::Duration::from_millis(budget_ms),
+            );
+            checked_proof(strategy, &le_prob, config)?
+        };
         let lt_prob = make_prob(RelOp::Lt);
         if let Some(lt_cert) =
             crate::rad_lower::prove_strict_2var_sqrt_amgm(&lt_prob, expr::PolyLimits::default())
@@ -1467,17 +1716,22 @@ pub fn solve_relation(
                 reason: None,
             });
         }
-        if !has_near_equality_point(&lt_prob)
-            && find_counterexample(&lt_prob, 256).is_none()
-            && let Some(lt_cert) = checked_proof(strategy, &lt_prob, config)
-        {
-            return Some(RelationOutcome {
-                relation: Some("<".to_string()),
-                evidence: EvidenceLevel::Proved,
-                proofs: vec![lt_cert],
-                counterexamples: vec![],
-                reason: None,
-            });
+        if !has_near_equality_point(&lt_prob) && find_counterexample(&lt_prob, 256).is_none() {
+            let lt_opt = {
+                let _sg = crate::search::DeadlineGuard::enter_duration(
+                    std::time::Duration::from_millis(strict_ms),
+                );
+                checked_proof(strategy, &lt_prob, config)
+            };
+            if let Some(lt_cert) = lt_opt {
+                return Some(RelationOutcome {
+                    relation: Some("<".to_string()),
+                    evidence: EvidenceLevel::Proved,
+                    proofs: vec![lt_cert],
+                    counterexamples: vec![],
+                    reason: None,
+                });
+            }
         }
         Some(RelationOutcome {
             relation: Some("<=".to_string()),
@@ -1490,17 +1744,17 @@ pub fn solve_relation(
 
     // 2 & 3. Test preferred direction first, then the opposite direction (if not numerically ruled out).
     if prefer_le_first {
-        if let Some(out) = try_le() {
+        if !le_ruled_out && let Some(out) = try_le(primary_ms) {
             return out;
         }
-        if let Some(out) = try_ge() {
+        if !ge_ruled_out && let Some(out) = try_ge(secondary_ms) {
             return out;
         }
     } else {
-        if let Some(out) = try_ge() {
+        if !ge_ruled_out && let Some(out) = try_ge(primary_ms) {
             return out;
         }
-        if let Some(out) = try_le() {
+        if !le_ruled_out && let Some(out) = try_le(secondary_ms) {
             return out;
         }
     }
@@ -1605,9 +1859,13 @@ pub fn prove_via_box_affine_reduction(
     if !(2..=4).contains(&problem.variables.len()) {
         return None;
     }
-    if !matches!(problem.goal.op, RelOp::Ge | RelOp::Le) {
+    if !matches!(
+        problem.goal.op,
+        RelOp::Ge | RelOp::Gt | RelOp::Le | RelOp::Lt
+    ) {
         return None;
     }
+    let is_strict = matches!(problem.goal.op, RelOp::Gt | RelOp::Lt);
     if problem.goal.lhs.has_radicals()
         || problem.goal.rhs.has_radicals()
         || problem.goal.lhs.has_transcendental()
@@ -1639,7 +1897,7 @@ pub fn prove_via_box_affine_reduction(
         .ok()?
         .sub(&n2.mul(&d1, limits).ok()?, limits)
         .ok()?;
-    let raw_target = if (problem.goal.op == RelOp::Le) ^ neg_denom {
+    let raw_target = if matches!(problem.goal.op, RelOp::Le | RelOp::Lt) ^ neg_denom {
         raw_diff.neg()
     } else {
         raw_diff
@@ -1664,7 +1922,7 @@ pub fn prove_via_box_affine_reduction(
         return None;
     }
 
-    // Recursively build an L0 step proving `poly >= 0` over `affine_vars[idx..]`!
+    // Recursively build an L0 step proving `poly >= 0` (and whether strictly `> 0`) over `affine_vars[idx..]`.
     fn prove_face_rec(
         poly: &Poly,
         affine_vars: &[String],
@@ -1673,17 +1931,17 @@ pub fn prove_via_box_affine_reduction(
         builder: &mut CertBuilder,
         config: &ProverConfig,
         limits: PolyLimits,
-    ) -> Option<usize> {
+    ) -> Option<(usize, bool)> {
         if crate::search::deadline_exceeded() {
             return None;
         }
         if affine_vars.is_empty() {
-            // Base case: prove `poly >= 0` on the remaining variables' box constraints!
-            if let Some(s) = builder
-                .prove_pos(&poly.to_expr())
-                .or_else(|| builder.prove_nonneg(&poly.to_expr()))
-            {
-                return Some(s);
+            // Base case: prove `poly > 0` (preferred) or `poly >= 0` on remaining variables.
+            if let Some(s) = builder.prove_pos(&poly.to_expr()) {
+                return Some((s, true));
+            }
+            if let Some(s) = builder.prove_nonneg(&poly.to_expr()) {
+                return Some((s, false));
             }
             let free: Vec<String> = poly.to_expr().free_vars().into_iter().collect();
             let mut face_assumps = Vec::new();
@@ -1730,7 +1988,7 @@ pub fn prove_via_box_affine_reduction(
                 };
                 builder.push_step(mapped);
             }
-            return Some(cert.conclusion + offset);
+            return Some((cert.conclusion + offset, false));
         }
 
         let v = &affine_vars[0];
@@ -1741,22 +1999,40 @@ pub fn prove_via_box_affine_reduction(
         let (lo, lo_idx, hi, hi_idx) = boxes.get(v)?;
         let f_lo = subst_var_in_poly(poly, v, lo, limits)?;
         let f_hi = subst_var_in_poly(poly, v, hi, limits)?;
-        let s_lo = prove_face_rec(&f_lo, rest, boxes, problem, builder, config, limits)?;
-        let s_hi = prove_face_rec(&f_hi, rest, boxes, problem, builder, config, limits)?;
+        let (s_lo, lo_strict) =
+            prove_face_rec(&f_lo, rest, boxes, problem, builder, config, limits)?;
+        let (s_hi, hi_strict) =
+            prove_face_rec(&f_hi, rest, boxes, problem, builder, config, limits)?;
 
         // `(U - L) * F(v) == (U - v) * F(L) + (v - L) * F(U)`
-        let a_lo = builder.push_step(L0Rule::Assume(*lo_idx)); // `v - L >= 0`
-        let a_hi = builder.push_step(L0Rule::Assume(*hi_idx)); // `U - v >= 0`
-        let t1 = builder.push_step(L0Rule::MulNonNeg(a_hi, s_lo));
-        let t2 = builder.push_step(L0Rule::MulNonNeg(a_lo, s_hi));
+        let a_lo = builder.push_step(L0Rule::Assume(*lo_idx)); // `v - L >= 0` (or `> 0`)
+        let a_hi = builder.push_step(L0Rule::Assume(*hi_idx)); // `U - v >= 0` (or `> 0`)
+        let a_lo_strict = matches!(problem.assumptions[*lo_idx].op, RelOp::Gt | RelOp::Lt);
+        let a_hi_strict = matches!(problem.assumptions[*hi_idx].op, RelOp::Gt | RelOp::Lt);
+        let t1_strict = a_hi_strict && lo_strict;
+        let t2_strict = a_lo_strict && hi_strict;
+        let t1 = if t1_strict {
+            builder.push_step(L0Rule::MulPos(a_hi, s_lo))
+        } else {
+            builder.push_step(L0Rule::MulNonNeg(a_hi, s_lo))
+        };
+        let t2 = if t2_strict {
+            builder.push_step(L0Rule::MulPos(a_lo, s_hi))
+        } else {
+            builder.push_step(L0Rule::MulNonNeg(a_lo, s_hi))
+        };
         let sum = builder.push_step(L0Rule::AddNonNeg(t1, t2));
+        let res_strict = t1_strict || t2_strict;
         let span = hi - lo;
         if span.is_one() {
-            Some(builder.push_step(L0Rule::PolyIdentity {
-                target: poly.to_expr(),
-                base: Some(sum),
-                ideal_terms: vec![],
-            }))
+            Some((
+                builder.push_step(L0Rule::PolyIdentity {
+                    target: poly.to_expr(),
+                    base: Some(sum),
+                    ideal_terms: vec![],
+                }),
+                res_strict,
+            ))
         } else {
             let scaled = poly.scale(&span);
             let aligned = builder.push_step(L0Rule::PolyIdentity {
@@ -1765,15 +2041,18 @@ pub fn prove_via_box_affine_reduction(
                 ideal_terms: vec![],
             });
             let span_pos = builder.push_step(L0Rule::ConstPos(span));
-            Some(builder.push_step(L0Rule::DivPosFactor {
-                product_step: aligned,
-                pos_factor_step: span_pos,
-                quotient: poly.to_expr(),
-            }))
+            Some((
+                builder.push_step(L0Rule::DivPosFactor {
+                    product_step: aligned,
+                    pos_factor_step: span_pos,
+                    quotient: poly.to_expr(),
+                }),
+                res_strict,
+            ))
         }
     }
 
-    let mut concl = prove_face_rec(
+    let (mut concl, concl_strict) = prove_face_rec(
         &target,
         &affine_vars,
         &boxes,
@@ -1782,8 +2061,15 @@ pub fn prove_via_box_affine_reduction(
         config,
         limits,
     )?;
+    if is_strict && !concl_strict {
+        return None;
+    }
     if let Some(pos_s) = stripped_pos {
-        let mul_s = builder.push_step(L0Rule::MulNonNeg(concl, pos_s));
+        let mul_s = if is_strict {
+            builder.push_step(L0Rule::MulPos(concl, pos_s))
+        } else {
+            builder.push_step(L0Rule::MulNonNeg(concl, pos_s))
+        };
         concl = builder.push_step(L0Rule::PolyIdentity {
             target: raw_target.to_expr(),
             base: Some(mul_s),
@@ -1799,8 +2085,9 @@ pub fn prove_via_box_affine_reduction(
 
 mod high_arity;
 pub use high_arity::{
-    prove_via_box_separable_l0, prove_via_holder_power_l0, prove_via_minkowski_cauchy_l0,
-    prove_via_radon_titu_l0, prove_via_schur_even_l0,
+    prove_via_aczel_l0, prove_via_box_separable_l0, prove_via_holder_power_l0,
+    prove_via_minkowski_cauchy_l0, prove_via_radon_titu_l0, prove_via_schur_even_l0,
+    prove_via_weighted_radical_holder_l0, prove_via_young_power_popoviciu_stengle_l0,
 };
 
 #[cfg(test)]

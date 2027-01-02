@@ -46,7 +46,7 @@ use algebra::rational_nullspace_basis;
 
 mod basis;
 use basis::{build_weight_blocks, eval_poly_at_ones, monomial_to_poly};
-pub(crate) use basis::{gen_monomials, rational_ldlt};
+pub(crate) use basis::{gen_monomials, prune_monomial_weights_newton, rational_ldlt};
 
 mod reduction;
 pub(crate) use reduction::strip_lcm_excess_factor;

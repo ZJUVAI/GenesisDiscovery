@@ -180,7 +180,8 @@ pub(crate) fn schedule(
             .chain([&problem.goal])
             .any(|r| r.lhs.has_abs() || r.rhs.has_abs());
     if direct {
-        actions.push(Action::Named("prove_equality_cert"))
+        actions.push(Action::Named("prove_equality_cert"));
+        actions.push(Action::Named("theories::prove_algebraic_equality"));
     }
     if !equality {
         if !minimal {
@@ -205,6 +206,7 @@ pub(crate) fn schedule(
             actions.push(Action::Named(SPLIT_ABS.name));
             if equality {
                 actions.push(Action::Named("prove_equality_cert"));
+                actions.push(Action::Named("theories::prove_algebraic_equality"));
             }
         }
     }
@@ -294,6 +296,7 @@ const SPLIT_ABS: Tactic = Tactic {
 };
 const AUXILIARY: &[Tactic] = &[
     tactic!(prove_equality_cert, direct),
+    tactic!(theories::prove_algebraic_equality, direct),
     tactic!(structural_sign, direct),
     tactic!(proof::prove_order_cert, direct),
     tactic!(crate::lemma_bank::try_prove, direct),
